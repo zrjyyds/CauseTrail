@@ -3,7 +3,12 @@ import assert from 'node:assert/strict'
 import {
   extractSelectedText,
   getTranscriptMaxScrollOffset,
+  getTranscriptPageScrollAmount,
+  jumpTranscriptOffset,
+  preserveTranscriptScrollOffsetAfterChange,
+  renderTranscript,
   renderTranscriptLines,
+  scrollTranscriptOffset,
   type TranscriptEntry,
   type TranscriptSelection,
 } from '../src/tui/transcript.ts'
@@ -92,6 +97,139 @@ describe('transcript wrapping', () => {
     const offset = withTerminalWidth(60, () => getTranscriptMaxScrollOffset(entries, 4))
 
     assert.equal(offset, 1)
+  })
+
+  it('scrolls by page increments and clamps to the transcript bounds', () => {
+    const entries: TranscriptEntry[] = Array.from({ length: 8 }, (_, index) => ({
+      id: index + 1,
+      kind: 'assistant',
+      body: `message ${index + 1}`,
+    }))
+
+    const page = getTranscriptPageScrollAmount(4)
+    const firstPage = withTerminalWidth(60, () => scrollTranscriptOffset(entries, 0, page, 4))
+    const secondPage = withTerminalWidth(60, () => scrollTranscriptOffset(entries, firstPage, page, 4))
+    const backDown = withTerminalWidth(60, () => scrollTranscriptOffset(entries, secondPage, -page, 4))
+    const bottom = withTerminalWidth(60, () => scrollTranscriptOffset(entries, backDown, -999, 4))
+
+    assert.equal(page, 3)
+    assert.equal(firstPage, 3)
+    assert.equal(secondPage > firstPage, true)
+    assert.equal(secondPage <= getTranscriptMaxScrollOffset(entries, 4), true)
+    assert.equal(backDown, Math.max(0, secondPage - page))
+    assert.equal(bottom, 0)
+  })
+
+  it('jumps to oldest and latest transcript positions', () => {
+    const entries: TranscriptEntry[] = Array.from({ length: 6 }, (_, index) => ({
+      id: index + 1,
+      kind: 'assistant',
+      body: `message ${index + 1}`,
+    }))
+
+    const top = withTerminalWidth(60, () => jumpTranscriptOffset(entries, 'top', 4))
+    const bottom = withTerminalWidth(60, () => jumpTranscriptOffset(entries, 'bottom', 4))
+
+    assert.equal(top, getTranscriptMaxScrollOffset(entries, 4))
+    assert.equal(bottom, 0)
+  })
+
+  it('keeps users away from bottom when new transcript entries arrive', () => {
+    const entries: TranscriptEntry[] = [
+      { id: 1, kind: 'assistant', body: 'one' },
+      { id: 2, kind: 'assistant', body: 'two' },
+      { id: 3, kind: 'assistant', body: 'three' },
+      { id: 4, kind: 'assistant', body: 'four' },
+    ]
+    const previousLineCount = withTerminalWidth(60, () => renderTranscriptLines(entries).length)
+    const nextEntries = [
+      ...entries,
+      { id: 5, kind: 'assistant' as const, body: 'new message below' },
+    ]
+    const nextLineCount = withTerminalWidth(60, () => renderTranscriptLines(nextEntries).length)
+
+    const preserved = preserveTranscriptScrollOffsetAfterChange({
+      currentOffset: 2,
+      previousLineCount,
+      nextLineCount,
+      maxOffset: getTranscriptMaxScrollOffset(nextEntries, 4),
+    })
+
+    assert.equal(preserved > 0, true)
+    assert.equal(preserveTranscriptScrollOffsetAfterChange({
+      currentOffset: 0,
+      previousLineCount,
+      nextLineCount,
+      maxOffset: getTranscriptMaxScrollOffset(nextEntries, 4),
+    }), 0)
+  })
+
+  it('preserves scroll lock when compact or progress entries are appended', () => {
+    const entries: TranscriptEntry[] = [
+      { id: 1, kind: 'assistant', body: 'one' },
+      { id: 2, kind: 'assistant', body: 'two' },
+      { id: 3, kind: 'assistant', body: 'three' },
+      { id: 4, kind: 'assistant', body: 'four' },
+    ]
+    const previousLineCount = withTerminalWidth(60, () => renderTranscriptLines(entries).length)
+    const withCompactAndProgress: TranscriptEntry[] = [
+      ...entries,
+      { id: 5, kind: 'assistant', body: 'Context auto-compressed: 12 messages summarized.' },
+      { id: 6, kind: 'progress', body: 'Snipped earlier context: removed 5 messages.' },
+    ]
+    const nextLineCount = withTerminalWidth(60, () => renderTranscriptLines(withCompactAndProgress).length)
+    const maxOffset = getTranscriptMaxScrollOffset(withCompactAndProgress, 4)
+
+    const scrolledAway = preserveTranscriptScrollOffsetAfterChange({
+      currentOffset: 2,
+      previousLineCount,
+      nextLineCount,
+      maxOffset,
+    })
+    const atBottom = preserveTranscriptScrollOffsetAfterChange({
+      currentOffset: 0,
+      previousLineCount,
+      nextLineCount,
+      maxOffset,
+    })
+
+    assert.notEqual(scrolledAway, 0)
+    assert.equal(atBottom, 0)
+  })
+
+  it('renders a discoverable transcript navigation hint while scrolled away from bottom', () => {
+    const entries: TranscriptEntry[] = Array.from({ length: 5 }, (_, index) => ({
+      id: index + 1,
+      kind: 'assistant',
+      body: `message ${index + 1}`,
+    }))
+
+    const rendered = withTerminalWidth(60, () => renderTranscript(entries, 2, 4))
+
+    assert.match(rendered.replace(/\u001b\[[\d;]*[A-Za-z]/g, ''), /End to latest/)
+  })
+
+  it('preserves scroll offset using wrapped visual rows including CJK text', () => {
+    const entries: TranscriptEntry[] = [
+      { id: 1, kind: 'assistant', body: `你好${'长文本'.repeat(30)}` },
+      { id: 2, kind: 'assistant', body: 'bottom' },
+    ]
+    const previousLineCount = withTerminalWidth(24, () => renderTranscriptLines(entries).length)
+    const nextEntries = [
+      ...entries,
+      { id: 3, kind: 'assistant' as const, body: `新增${'内容'.repeat(20)}` },
+    ]
+    const nextLineCount = withTerminalWidth(24, () => renderTranscriptLines(nextEntries).length)
+    const preserved = withTerminalWidth(24, () =>
+      preserveTranscriptScrollOffsetAfterChange({
+        currentOffset: 1,
+        previousLineCount,
+        nextLineCount,
+        maxOffset: getTranscriptMaxScrollOffset(nextEntries, 4),
+      }),
+    )
+
+    assert.equal(preserved > 1, true)
   })
 
   it('extracts text from a wrapped continuation row', () => {

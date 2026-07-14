@@ -52,6 +52,10 @@ import {
   renderToolPanel,
   renderTranscript,
   getTranscriptMaxScrollOffset,
+  getTranscriptPageScrollAmount,
+  scrollTranscriptOffset,
+  jumpTranscriptOffset,
+  preserveTranscriptScrollOffsetAfterChange,
   showCursor,
   extractSelectedText,
   renderTranscriptLines,
@@ -161,6 +165,11 @@ type TranscriptEntryDraft =
   | Omit<Extract<TranscriptEntry, { kind: 'assistant' }>, 'id'>
   | Omit<Extract<TranscriptEntry, { kind: 'progress' }>, 'id'>
   | Omit<Extract<TranscriptEntry, { kind: 'tool' }>, 'id'>
+
+export type AssistantTextStream = {
+  entryId: number | null
+  buffer: string
+}
 
 export const WELCOME_CHEW_FRAMES = [
   String.raw`       (\__/)     
@@ -329,13 +338,6 @@ function getTranscriptBodyLines(args: TtyAppArgs, state: ScreenState): number {
   return Math.max(6, remaining)
 }
 
-function getMaxTranscriptScrollOffset(args: TtyAppArgs, state: ScreenState): number {
-  return getTranscriptMaxScrollOffset(
-    state.transcript,
-    getTranscriptBodyLines(args, state),
-  )
-}
-
 function screenToAbsoluteLineIndex(
   _args: TtyAppArgs,
   state: ScreenState,
@@ -392,12 +394,11 @@ function scrollTranscriptBy(
   state: ScreenState,
   delta: number,
 ): boolean {
-  const nextOffset = Math.max(
-    0,
-    Math.min(
-      getMaxTranscriptScrollOffset(args, state),
-      state.transcriptScrollOffset + delta,
-    ),
+  const nextOffset = scrollTranscriptOffset(
+    state.transcript,
+    state.transcriptScrollOffset,
+    delta,
+    getTranscriptBodyLines(args, state),
   )
 
   if (nextOffset === state.transcriptScrollOffset) {
@@ -413,8 +414,11 @@ function jumpTranscriptToEdge(
   state: ScreenState,
   target: 'top' | 'bottom',
 ): boolean {
-  const nextOffset =
-    target === 'top' ? getMaxTranscriptScrollOffset(args, state) : 0
+  const nextOffset = jumpTranscriptOffset(
+    state.transcript,
+    target,
+    getTranscriptBodyLines(args, state),
+  )
   if (nextOffset === state.transcriptScrollOffset) {
     return false
   }
@@ -511,8 +515,15 @@ function pushTranscriptEntry(
   state: ScreenState,
   entry: TranscriptEntryDraft,
 ): number {
+  const previousLineCount = renderTranscriptLines(state.transcript).length
   const id = state.nextEntryId++
   state.transcript.push({ id, ...entry })
+  state.transcriptScrollOffset = preserveTranscriptScrollOffsetAfterChange({
+    currentOffset: state.transcriptScrollOffset,
+    previousLineCount,
+    nextLineCount: renderTranscriptLines(state.transcript).length,
+    maxOffset: getTranscriptMaxScrollOffset(state.transcript, state.transcriptBodyLines),
+  })
   return id
 }
 
@@ -530,7 +541,9 @@ function updateAssistantEntryBody(
   state: ScreenState,
   entryId: number,
   body: string,
+  metadata?: { workedForSeconds?: number },
 ): void {
+  const previousLineCount = renderTranscriptLines(state.transcript).length
   const entry = state.transcript.find(
     item => item.id === entryId && item.kind === 'assistant',
   )
@@ -538,6 +551,47 @@ function updateAssistantEntryBody(
     return
   }
   entry.body = body
+  if (metadata && metadata.workedForSeconds !== undefined) {
+    entry.workedForSeconds = metadata.workedForSeconds
+  }
+  state.transcriptScrollOffset = preserveTranscriptScrollOffsetAfterChange({
+    currentOffset: state.transcriptScrollOffset,
+    previousLineCount,
+    nextLineCount: renderTranscriptLines(state.transcript).length,
+    maxOffset: getTranscriptMaxScrollOffset(state.transcript, state.transcriptBodyLines),
+  })
+}
+
+export function applyAssistantTextDeltaToTranscript(
+  state: Pick<ScreenState, 'transcript' | 'transcriptScrollOffset' | 'nextEntryId' | 'transcriptBodyLines'>,
+  stream: AssistantTextStream,
+  delta: string,
+): string {
+  if (!delta) return stream.buffer
+  stream.buffer += delta
+  if (stream.entryId === null) {
+    stream.entryId = pushTranscriptEntry(state as ScreenState, {
+      kind: 'assistant',
+      body: stream.buffer,
+    })
+  } else {
+    updateAssistantEntryBody(state as ScreenState, stream.entryId, stream.buffer)
+  }
+  return stream.buffer
+}
+
+export function finalizeAssistantTextStreamInTranscript(
+  state: Pick<ScreenState, 'transcript' | 'transcriptScrollOffset' | 'nextEntryId' | 'transcriptBodyLines'>,
+  stream: AssistantTextStream,
+  content: string,
+  metadata?: { workedForSeconds?: number },
+): boolean {
+  if (stream.entryId === null) return false
+  stream.buffer = content
+  updateAssistantEntryBody(state as ScreenState, stream.entryId, content, metadata)
+  stream.entryId = null
+  stream.buffer = ''
+  return true
 }
 
 export function pushWelcomeAnimation(state: ScreenState): void {
@@ -604,6 +658,7 @@ function updateToolEntry(
   status: 'running' | 'success' | 'error',
   body: string,
 ): void {
+  const previousLineCount = renderTranscriptLines(state.transcript).length
   const entry = state.transcript.find(
     item => item.id === entryId && item.kind === 'tool',
   )
@@ -617,6 +672,12 @@ function updateToolEntry(
   entry.collapsed = false
   entry.collapsedSummary = undefined
   entry.collapsePhase = undefined
+  state.transcriptScrollOffset = preserveTranscriptScrollOffsetAfterChange({
+    currentOffset: state.transcriptScrollOffset,
+    previousLineCount,
+    nextLineCount: renderTranscriptLines(state.transcript).length,
+    maxOffset: getTranscriptMaxScrollOffset(state.transcript, state.transcriptBodyLines),
+  })
 }
 
 function collapseToolEntry(
@@ -624,6 +685,7 @@ function collapseToolEntry(
   entryId: number,
   summary: string,
 ): void {
+  const previousLineCount = renderTranscriptLines(state.transcript).length
   const entry = state.transcript.find(
     item => item.id === entryId && item.kind === 'tool',
   )
@@ -633,6 +695,12 @@ function collapseToolEntry(
   entry.collapsePhase = undefined
   entry.collapsed = true
   entry.collapsedSummary = summary
+  state.transcriptScrollOffset = preserveTranscriptScrollOffsetAfterChange({
+    currentOffset: state.transcriptScrollOffset,
+    previousLineCount,
+    nextLineCount: renderTranscriptLines(state.transcript).length,
+    maxOffset: getTranscriptMaxScrollOffset(state.transcript, state.transcriptBodyLines),
+  })
 }
 
 function getRunningToolEntries(state: ScreenState): Array<Extract<TranscriptEntry, { kind: 'tool' }>> {
@@ -1393,6 +1461,7 @@ async function handleInput(
   const pendingToolEntries = new Map<string, number[]>()
   const aggregatedEditByKey = new Map<string, AggregatedEditProgress>()
   const aggregatedEditByEntryId = new Map<number, AggregatedEditProgress>()
+  const assistantTextStream: AssistantTextStream = { entryId: null, buffer: '' }
   const turnStartedAt = Date.now()
 
   args.permissions.beginTurn()
@@ -1429,7 +1498,6 @@ async function handleInput(
           retainedMessagesAfterCompact(result),
         )
         args.alreadySavedCount = result.messages.length - 1
-        state.transcriptScrollOffset = 0
         setTimeout(() => {
           state.compressionStatus = null
           rerender()
@@ -1456,7 +1524,6 @@ async function handleInput(
           kind: 'assistant',
           body: `Snipped earlier context: removed ${result.removedMessageIds.length} messages, freed ~${Math.round(result.tokensFreed)} tokens.`,
         })
-        state.transcriptScrollOffset = 0
         setTimeout(() => {
           state.compressionStatus = null
           rerender()
@@ -1466,12 +1533,23 @@ async function handleInput(
         const workedForSeconds = metadata?.final
           ? Math.max(0, Math.floor((Date.now() - turnStartedAt) / 1000))
           : undefined
-        pushTranscriptEntry(state, {
-          kind: 'assistant',
-          body: content,
-          ...(workedForSeconds === undefined ? {} : { workedForSeconds }),
-        })
-        state.transcriptScrollOffset = 0
+        const consumedStream = finalizeAssistantTextStreamInTranscript(
+          state,
+          assistantTextStream,
+          content,
+          workedForSeconds === undefined ? undefined : { workedForSeconds },
+        )
+        if (!consumedStream) {
+          pushTranscriptEntry(state, {
+            kind: 'assistant',
+            body: content,
+            ...(workedForSeconds === undefined ? {} : { workedForSeconds }),
+          })
+        }
+        rerender()
+      },
+      onAssistantTextDelta(delta) {
+        applyAssistantTextDeltaToTranscript(state, assistantTextStream, delta)
         rerender()
       },
       onProgressMessage(content) {
@@ -1479,7 +1557,6 @@ async function handleInput(
           kind: 'progress',
           body: content,
         })
-        state.transcriptScrollOffset = 0
         rerender()
       },
       onToolStart(toolName, toolInput) {
@@ -1532,7 +1609,6 @@ async function handleInput(
         const pending = pendingToolEntries.get(toolName) ?? []
         pending.push(entryId)
         pendingToolEntries.set(toolName, pending)
-        state.transcriptScrollOffset = 0
         rerender()
       },
       onToolResult(toolName, output, isError) {
@@ -2326,16 +2402,50 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
         }
 
         if (event.kind === 'key' && event.name === 'pageup') {
-          if (scrollTranscriptBy(permissionArgs, state, 8)) {
+          if (scrollTranscriptBy(
+            permissionArgs,
+            state,
+            getTranscriptPageScrollAmount(getTranscriptBodyLines(permissionArgs, state)),
+          )) {
             scheduleRender()
           }
           return
         }
 
         if (event.kind === 'key' && event.name === 'pagedown') {
-          if (scrollTranscriptBy(permissionArgs, state, -8)) {
+          if (scrollTranscriptBy(
+            permissionArgs,
+            state,
+            -getTranscriptPageScrollAmount(getTranscriptBodyLines(permissionArgs, state)),
+          )) {
             scheduleRender()
           }
+          return
+        }
+
+        if (event.kind === 'key' && event.name === 'home') {
+          if (!state.input) {
+            if (jumpTranscriptToEdge(permissionArgs, state, 'top')) {
+              scheduleRender()
+            }
+            return
+          }
+
+          state.cursorOffset = 0
+          scheduleRender()
+          return
+        }
+
+        if (event.kind === 'key' && event.name === 'end') {
+          if (!state.input) {
+            if (jumpTranscriptToEdge(permissionArgs, state, 'bottom')) {
+              scheduleRender()
+            }
+            return
+          }
+
+          state.cursorOffset = state.input.length
+          scheduleRender()
           return
         }
 

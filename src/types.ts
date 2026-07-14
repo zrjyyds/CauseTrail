@@ -85,8 +85,12 @@ export type AgentStep =
       usage?: ProviderUsage
     }
 
+export type ModelRequestOptions = {
+  onTextDelta?: (delta: string) => void
+}
+
 export interface ModelAdapter {
-  next(messages: ChatMessage[]): Promise<AgentStep>
+  next(messages: ChatMessage[], options?: ModelRequestOptions): Promise<AgentStep>
 }
 
 export type CompressionResult = {

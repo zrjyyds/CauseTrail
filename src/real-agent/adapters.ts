@@ -3,6 +3,7 @@ import type {
   AgentStep,
   ChatMessage,
   ModelAdapter,
+  ModelRequestOptions,
   ProviderUsage,
   StepDiagnostics,
   ToolCall,
@@ -353,8 +354,8 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
     this.sleepImpl = options.sleep ?? sleep
   }
 
-  async next(messages: ChatMessage[]): Promise<AgentStep> {
-    if (this.options.config.stream) return this.nextStream(messages)
+  async next(messages: ChatMessage[], options?: ModelRequestOptions): Promise<AgentStep> {
+    if (this.options.config.stream) return this.nextStream(messages, options)
 
     const response = await postJsonWithRetries({
       url: `${this.options.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`,
@@ -403,7 +404,7 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
     })
   }
 
-  private async nextStream(messages: ChatMessage[]): Promise<AgentStep> {
+  private async nextStream(messages: ChatMessage[], options?: ModelRequestOptions): Promise<AgentStep> {
     const body: JsonObject = {
       model: this.options.config.model,
       messages: toOpenAiChatMessages(messages),
@@ -427,7 +428,9 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
         body: JSON.stringify(body),
         signal: controller.signal,
       })
-      const events = await readSseJsonEvents(response)
+      const events = await readSseJsonEvents(response, {
+        onEvent: event => emitOpenAiChatTextDelta(event.data, options?.onTextDelta),
+      })
       return openAiChatStepFromStreamEvents(events, this.options.config.streamToolCallIdPrefix)
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') throw new Error('SSE stream request timed out')
@@ -459,6 +462,21 @@ function normalizeStreamToolCallId(id: string, index: number, prefix?: string): 
   if (!prefix) return fallback
   const loosePrefix = prefix.endsWith('_') ? prefix.slice(0, -1) : prefix
   return fallback.startsWith(prefix) || fallback.startsWith(loosePrefix) ? fallback : `${prefix}${fallback}`
+}
+
+function emitOpenAiChatTextDelta(data: unknown, onTextDelta?: (delta: string) => void): void {
+  if (!onTextDelta || !data || typeof data !== 'object') return
+  const choices = (data as { choices?: unknown }).choices
+  if (!Array.isArray(choices)) return
+  for (const choice of choices) {
+    if (!choice || typeof choice !== 'object') continue
+    const delta = (choice as { delta?: unknown }).delta
+    if (!delta || typeof delta !== 'object') continue
+    const content = (delta as { content?: unknown }).content
+    if (typeof content === 'string' && content.length > 0) {
+      onTextDelta(content)
+    }
+  }
 }
 
 function openAiChatStepFromStreamEvents(events: Array<{ data: unknown }>, toolCallIdPrefix?: string): AgentStep {

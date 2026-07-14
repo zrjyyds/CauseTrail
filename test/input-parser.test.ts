@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { SLASH_COMMANDS, findMatchingSlashCommands } from '../src/cli-commands.js'
+import { SLASH_COMMANDS, findMatchingSlashCommands, formatSlashCommands } from '../src/cli-commands.js'
 import { parseInputChunk } from '../src/tui/input-parser.js'
 
 describe('parseInputChunk multiline paste', () => {
@@ -27,9 +27,30 @@ describe('parseInputChunk multiline paste', () => {
   })
 })
 
+describe('parseInputChunk transcript navigation keys', () => {
+  it('parses PageUp PageDown Home End and mouse wheel events', () => {
+    const result = parseInputChunk('', '\u001b[5~\u001b[6~\u001b[H\u001b[F\u001b[<64;1;1M\u001b[<65;1;1M')
+
+    assert.deepEqual(result.events, [
+      { kind: 'key', name: 'pageup', ctrl: false, meta: false },
+      { kind: 'key', name: 'pagedown', ctrl: false, meta: false },
+      { kind: 'key', name: 'home', ctrl: false, meta: false },
+      { kind: 'key', name: 'end', ctrl: false, meta: false },
+      { kind: 'wheel', direction: 'up' },
+      { kind: 'wheel', direction: 'down' },
+    ])
+  })
+})
+
 describe('slash commands', () => {
   it('registers /collapse', () => {
     assert.ok(SLASH_COMMANDS.some(command => command.usage === '/collapse'))
     assert.ok(findMatchingSlashCommands('/coll').includes('/collapse'))
+  })
+
+  it('documents transcript navigation shortcuts in help output', () => {
+    const help = SLASH_COMMANDS.map(command => command.usage).join('\n')
+    assert.ok(help.includes('/help'))
+    assert.match(formatSlashCommands(), /PageUp\/PageDown/)
   })
 })

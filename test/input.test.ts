@@ -39,7 +39,7 @@ describe('renderInputPrompt', () => {
     assert.equal(rendered.includes('\n'), false)
     assert.equal(
       rendered,
-      'mini-code prompt>   Enter send; /help commands; Esc clear; Ctrl+C exit',
+      'mini-code prompt>   Enter send; /help commands; PageUp/PageDown scroll; End latest',
     )
   })
 

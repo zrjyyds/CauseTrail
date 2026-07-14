@@ -199,6 +199,7 @@ describe('real agent adapters', () => {
   })
 
   it('parses streamed OpenAI Chat Completions text chunks', async () => {
+    const deltas: string[] = []
     const adapter = new OpenAIChatCompletionsRealAdapter({
       config: { ...resolved('openai-chat-completions'), stream: true },
       tools: tools(),
@@ -209,10 +210,15 @@ describe('real agent adapters', () => {
         done,
       ]),
     })
-    const step = await adapter.next(messages)
+    const step = await adapter.next(messages, {
+      onTextDelta(delta) {
+        deltas.push(delta)
+      },
+    })
     assert.equal(step.type, 'assistant')
     assert.equal(step.type === 'assistant' ? step.content : '', 'MINICODE_REAL_MODEL_OK')
     assert.equal(step.diagnostics?.stopReason, 'stop')
+    assert.deepEqual(deltas, ['MINICODE_', 'REAL_MODEL_OK'])
   })
 
   it('parses streamed events across network chunk boundaries', async () => {
@@ -277,6 +283,7 @@ describe('real agent adapters', () => {
   })
 
   it('aggregates streamed tool calls with fragmented name and arguments', async () => {
+    const deltas: string[] = []
     const adapter = new OpenAIChatCompletionsRealAdapter({
       config: { ...resolved('openai-chat-completions'), stream: true },
       tools: tools(),
@@ -287,10 +294,15 @@ describe('real agent adapters', () => {
         done,
       ]),
     })
-    const step = await adapter.next(messages)
+    const step = await adapter.next(messages, {
+      onTextDelta(delta) {
+        deltas.push(delta)
+      },
+    })
     assert.equal(step.type, 'tool_calls')
     assert.equal(step.type === 'tool_calls' ? step.calls[0].toolName : '', 'read_file')
     assert.deepEqual(step.type === 'tool_calls' ? step.calls[0].input : {}, { path: 'README.md' })
+    assert.deepEqual(deltas, [])
   })
 
   it('aggregates multiple streamed tool calls by index', async () => {

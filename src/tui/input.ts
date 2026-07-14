@@ -8,7 +8,7 @@ const REVERSE = '\u001b[7m'
 
 const INPUT_HINTS = [
   'Ask for code, files, tasks, or MCP tools',
-  'Enter send; /help commands; Esc clear; Ctrl+C exit',
+  'Enter send; /help commands; PageUp/PageDown scroll; End latest',
 ]
 
 function truncateHint(input: string, maxLength: number): string {

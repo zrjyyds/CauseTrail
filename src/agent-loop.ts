@@ -3,6 +3,7 @@ import type {
   ChatMessage,
   CompressionResult,
   ModelAdapter,
+  ModelRequestOptions,
   ProviderThinkingBlock,
   ProviderUsage,
 } from './types.js'
@@ -124,6 +125,7 @@ export async function runAgentTurn(args: {
   onToolStart?: (toolName: string, input: unknown) => void
   onToolResult?: (toolName: string, output: string, isError: boolean) => void
   onAssistantMessage?: (content: string, metadata?: { final?: boolean }) => void
+  onAssistantTextDelta?: (delta: string) => void
   onProgressMessage?: (content: string) => void
   onAutoCompact?: (result: CompressionResult) => void | Promise<void>
   onSnipCompact?: (result: SnipCompactResult) => void | Promise<void>
@@ -334,7 +336,18 @@ export async function runAgentTurn(args: {
       model_name: modelName,
       model_messages: modelMessages,
     })
-    const next = await args.model.next(modelMessages)
+    const modelOptions: ModelRequestOptions | undefined = args.onAssistantTextDelta
+      ? {
+          onTextDelta(delta) {
+            try {
+              args.onAssistantTextDelta?.(delta)
+            } catch {
+              // UI streaming hooks must not change model or agent-loop behavior.
+            }
+          },
+        }
+      : undefined
+    const next = await args.model.next(modelMessages, modelOptions)
     await emit({
       event_type: 'model_response',
       turn_index: lastTurnIndex,

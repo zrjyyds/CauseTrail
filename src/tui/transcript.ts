@@ -235,6 +235,41 @@ export function getTranscriptMaxScrollOffset(
   return Math.max(0, lines.length - getTranscriptWindowSize(windowSize))
 }
 
+export function getTranscriptPageScrollAmount(windowSize?: number): number {
+  return Math.max(1, getTranscriptWindowSize(windowSize) - 1)
+}
+
+export function scrollTranscriptOffset(
+  entries: TranscriptEntry[],
+  currentOffset: number,
+  delta: number,
+  windowSize?: number,
+): number {
+  return Math.max(
+    0,
+    Math.min(getTranscriptMaxScrollOffset(entries, windowSize), currentOffset + delta),
+  )
+}
+
+export function jumpTranscriptOffset(
+  entries: TranscriptEntry[],
+  target: 'top' | 'bottom',
+  windowSize?: number,
+): number {
+  return target === 'top' ? getTranscriptMaxScrollOffset(entries, windowSize) : 0
+}
+
+export function preserveTranscriptScrollOffsetAfterChange(args: {
+  currentOffset: number
+  previousLineCount: number
+  nextLineCount: number
+  maxOffset: number
+}): number {
+  if (args.currentOffset <= 0) return 0
+  const addedLines = Math.max(0, args.nextLineCount - args.previousLineCount)
+  return Math.max(0, Math.min(args.maxOffset, args.currentOffset + addedLines))
+}
+
 export function renderTranscript(
   entries: TranscriptEntry[],
   scrollOffset: number,
@@ -276,7 +311,7 @@ export function renderTranscript(
     return body
   }
 
-  return `${body}\n\n${DIM}scroll offset: ${offset}${RESET}`
+  return `${body}\n\n${DIM}↑ earlier messages · End to latest · scroll offset: ${offset}${RESET}`
 }
 
 export function extractSelectedText(

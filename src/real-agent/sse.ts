@@ -30,6 +30,10 @@ export type SseJsonEvent = {
   data: unknown
 }
 
+export type SseReadOptions = {
+  onEvent?: (event: SseJsonEvent) => void
+}
+
 function parseSseEvent(rawEvent: string): SseJsonEvent | 'done' | null {
   const dataLines: string[] = []
   for (const line of rawEvent.split('\n')) {
@@ -57,7 +61,10 @@ function normalizeSseBuffer(buffer: string): string {
   return `${body.replace(/\r\n/g, '\n').replace(/\r/g, '\n')}${trailingCr ? '\r' : ''}`
 }
 
-export async function readSseJsonEvents(response: Response): Promise<SseJsonEvent[]> {
+export async function readSseJsonEvents(
+  response: Response,
+  options: SseReadOptions = {},
+): Promise<SseJsonEvent[]> {
   if (!response.ok) {
     throw new Error(`SSE request failed: ${await readJsonError(response)}`)
   }
@@ -91,7 +98,10 @@ export async function readSseJsonEvents(response: Response): Promise<SseJsonEven
           sawDone = true
           break
         }
-        if (event) events.push(event)
+        if (event) {
+          events.push(event)
+          options.onEvent?.(event)
+        }
         boundary = buffer.indexOf('\n\n')
       }
       if (sawDone) break

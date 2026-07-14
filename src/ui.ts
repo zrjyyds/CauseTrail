@@ -4,8 +4,11 @@ export {
   exitAlternateScreen,
   getPermissionPromptMaxScrollOffset,
   getTranscriptMaxScrollOffset,
+  getTranscriptPageScrollAmount,
   getTranscriptWindowSize,
+  jumpTranscriptOffset,
   hideCursor,
+  preserveTranscriptScrollOffsetAfterChange,
   renderBanner,
   renderContextBadge,
   renderFooterBar,
@@ -22,6 +25,7 @@ export {
   showCursor,
   extractSelectedText,
   renderTranscriptLines,
+  scrollTranscriptOffset,
 } from './tui/index.js'
 
 export type { TranscriptEntry } from './tui/index.js'

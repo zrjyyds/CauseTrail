@@ -156,7 +156,14 @@ export const SLASH_COMMANDS: SlashCommand[] = [
 ]
 
 export function formatSlashCommands(): string {
-  return SLASH_COMMANDS.map(command => `${command.usage}  ${command.description}`).join('\n')
+  return [
+    ...SLASH_COMMANDS.map(command => `${command.usage}  ${command.description}`),
+    '',
+    'Keyboard shortcuts:',
+    'PageUp/PageDown  Scroll transcript',
+    'Home/End         Jump to oldest/latest when prompt is empty',
+    'Mouse wheel      Scroll transcript',
+  ].join('\n')
 }
 
 export function findMatchingSlashCommands(input: string): string[] {

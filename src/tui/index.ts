@@ -20,6 +20,16 @@ export {
   resetTerminalFrame,
   showCursor,
 } from './screen.js'
-export { renderTranscript, getTranscriptMaxScrollOffset, getTranscriptWindowSize, extractSelectedText, renderTranscriptLines } from './transcript.js'
+export {
+  renderTranscript,
+  getTranscriptMaxScrollOffset,
+  getTranscriptWindowSize,
+  getTranscriptPageScrollAmount,
+  scrollTranscriptOffset,
+  jumpTranscriptOffset,
+  preserveTranscriptScrollOffsetAfterChange,
+  extractSelectedText,
+  renderTranscriptLines,
+} from './transcript.js'
 export type { TranscriptEntry } from './types.js'
 export type { TranscriptSelection } from './transcript.js'

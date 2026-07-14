@@ -114,4 +114,61 @@ describe('agent loop observer', () => {
     assert.equal(messages.at(-1)?.role, 'assistant')
     assert.equal(messages.at(-1)?.role === 'assistant' ? messages.at(-1)?.content : '', 'survived')
   })
+
+  it('forwards visible assistant text deltas without duplicating the final message', async () => {
+    const observedBuffers: string[] = []
+    let visibleBuffer = ''
+    const messages = await runAgentTurn({
+      model: {
+        async next(_messages, options) {
+          for (const delta of ['Hel', 'lo', ' world']) {
+            options?.onTextDelta?.(delta)
+          }
+          return { type: 'assistant', content: 'Hello world' }
+        },
+      },
+      tools: new ToolRegistry([]),
+      messages: [{ role: 'user', content: 'hello' }],
+      cwd: process.cwd(),
+      onAssistantTextDelta(delta) {
+        visibleBuffer += delta
+        observedBuffers.push(visibleBuffer)
+      },
+    })
+
+    assert.deepEqual(observedBuffers, ['Hel', 'Hello', 'Hello world'])
+    assert.deepEqual(
+      messages.filter(message => message.role === 'assistant').map(message => message.content),
+      ['Hello world'],
+    )
+  })
+
+  it('does not append a completed assistant message when a streaming model fails', async () => {
+    let visibleBuffer = ''
+    const finalMessages: string[] = []
+
+    await assert.rejects(
+      () => runAgentTurn({
+        model: {
+          async next(_messages, options) {
+            options?.onTextDelta?.('partial')
+            throw new Error('stream failed')
+          },
+        },
+        tools: new ToolRegistry([]),
+        messages: [{ role: 'user', content: 'hello' }],
+        cwd: process.cwd(),
+        onAssistantTextDelta(delta) {
+          visibleBuffer += delta
+        },
+        onAssistantMessage(content) {
+          finalMessages.push(content)
+        },
+      }),
+      /stream failed/,
+    )
+
+    assert.equal(visibleBuffer, 'partial')
+    assert.deepEqual(finalMessages, [])
+  })
 })
