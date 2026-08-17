@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { isEnoentError } from './utils/errors.js'
@@ -19,9 +19,47 @@ type SkillSourceRoot = {
   source: SkillSummary['source']
 }
 
+type SkillDiscoveryOptions = {
+  homeDir?: string
+}
+
 type SkillScope = 'user' | 'project'
 
-function extractDescription(markdown: string): string {
+function parseFrontmatter(markdown: string): {
+  metadata: Record<string, string>
+  body: string
+} {
+  const normalized = markdown.replace(/\r\n/g, '\n')
+  const lines = normalized.split('\n')
+  if (lines[0]?.trim() !== '---') {
+    return { metadata: {}, body: normalized }
+  }
+
+  const closingIndex = lines.findIndex((line, index) =>
+    index > 0 && line.trim() === '---',
+  )
+  if (closingIndex === -1) {
+    return { metadata: {}, body: normalized }
+  }
+
+  const metadata: Record<string, string> = {}
+  for (const line of lines.slice(1, closingIndex)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const match = /^([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*)$/.exec(trimmed)
+    if (!match) {
+      continue
+    }
+    metadata[match[1]] = match[2].replace(/^['"]|['"]$/g, '').trim()
+  }
+
+  return {
+    metadata,
+    body: lines.slice(closingIndex + 1).join('\n'),
+  }
+}
+
+function extractMarkdownDescription(markdown: string): string | null {
   const normalized = markdown.replace(/\r\n/g, '\n')
   const paragraphs = normalized
     .split('\n\n')
@@ -43,25 +81,36 @@ function extractDescription(markdown: string): string {
     }
   }
 
-  return 'No description provided.'
+  return null
 }
 
-function getSkillRoots(cwd: string): SkillSourceRoot[] {
+function extractDescription(markdown: string): string {
+  const parsed = parseFrontmatter(markdown)
+  return parsed.metadata.description ||
+    extractMarkdownDescription(parsed.body) ||
+    'No description provided.'
+}
+
+function getSkillRoots(
+  cwd: string,
+  options: SkillDiscoveryOptions = {},
+): SkillSourceRoot[] {
+  const homeDir = options.homeDir ?? os.homedir()
   return [
     {
       root: path.join(cwd, '.mini-code', 'skills'),
       source: 'project',
     },
     {
-      root: path.join(os.homedir(), '.mini-code', 'skills'),
-      source: 'user',
-    },
-    {
       root: path.join(cwd, '.claude', 'skills'),
       source: 'compat_project',
     },
     {
-      root: path.join(os.homedir(), '.claude', 'skills'),
+      root: path.join(homeDir, '.mini-code', 'skills'),
+      source: 'user',
+    },
+    {
+      root: path.join(homeDir, '.claude', 'skills'),
       source: 'compat_user',
     },
   ]
@@ -73,26 +122,66 @@ function getManagedSkillRoot(scope: SkillScope, cwd: string): string {
     : path.join(os.homedir(), '.mini-code', 'skills')
 }
 
+function normalizeForPathCompare(input: string): string {
+  const resolved = path.resolve(input)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function isPathInside(parent: string, child: string): boolean {
+  const normalizedParent = normalizeForPathCompare(parent)
+  const normalizedChild = normalizeForPathCompare(child)
+  if (normalizedChild === normalizedParent) return true
+  const parentWithSeparator = normalizedParent.endsWith(path.sep)
+    ? normalizedParent
+    : `${normalizedParent}${path.sep}`
+  return normalizedChild.startsWith(parentWithSeparator)
+}
+
+function normalizeSkillName(name: string): string | null {
+  const normalized = name.trim()
+  if (!normalized || normalized === '.' || normalized === '..') return null
+  if (normalized.includes('\0')) return null
+  if (path.isAbsolute(normalized)) return null
+  if (normalized.includes('/') || normalized.includes('\\')) return null
+  return normalized
+}
+
+async function tryReadSkillFile(root: string, skillName: string): Promise<{
+  path: string
+  content: string
+} | null> {
+  const realRoot = await realpath(root)
+  const skillPath = path.join(realRoot, skillName, 'SKILL.md')
+  const realSkillPath = await realpath(skillPath)
+  if (!isPathInside(realRoot, realSkillPath)) {
+    return null
+  }
+  return {
+    path: path.normalize(skillPath),
+    content: await readFile(realSkillPath, 'utf8'),
+  }
+}
+
 async function listSkillDirs(root: SkillSourceRoot): Promise<LoadedSkill[]> {
   try {
-    const entries = await readdir(root.root, { withFileTypes: true })
+    const realRoot = await realpath(root.root)
+    const entries = await readdir(realRoot, { withFileTypes: true })
     const results: LoadedSkill[] = []
 
-    for (const entry of entries) {
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       if (!entry.isDirectory()) {
         continue
       }
 
-      const skillPath = path.join(root.root, entry.name, 'SKILL.md')
-
       try {
-        const content = await readFile(skillPath, 'utf8')
+        const loaded = await tryReadSkillFile(realRoot, entry.name)
+        if (!loaded) continue
         results.push({
           name: entry.name,
-          description: extractDescription(content),
-          path: skillPath,
+          description: extractDescription(loaded.content),
+          path: loaded.path,
           source: root.source,
-          content,
+          content: loaded.content,
         })
       } catch {
         // Ignore malformed or missing skills.
@@ -105,10 +194,13 @@ async function listSkillDirs(root: SkillSourceRoot): Promise<LoadedSkill[]> {
   }
 }
 
-export async function discoverSkills(cwd: string): Promise<SkillSummary[]> {
+export async function discoverSkills(
+  cwd: string,
+  options: SkillDiscoveryOptions = {},
+): Promise<SkillSummary[]> {
   const byName = new Map<string, LoadedSkill>()
 
-  for (const root of getSkillRoots(cwd)) {
+  for (const root of getSkillRoots(cwd, options)) {
     const skills = await listSkillDirs(root)
     for (const skill of skills) {
       if (!byName.has(skill.name)) {
@@ -128,22 +220,23 @@ export async function discoverSkills(cwd: string): Promise<SkillSummary[]> {
 export async function loadSkill(
   cwd: string,
   name: string,
+  options: SkillDiscoveryOptions = {},
 ): Promise<LoadedSkill | null> {
-  const normalizedName = name.trim()
+  const normalizedName = normalizeSkillName(name)
   if (!normalizedName) {
     return null
   }
 
-  for (const root of getSkillRoots(cwd)) {
-    const skillPath = path.join(root.root, normalizedName, 'SKILL.md')
+  for (const root of getSkillRoots(cwd, options)) {
     try {
-      const content = await readFile(skillPath, 'utf8')
+      const loaded = await tryReadSkillFile(root.root, normalizedName)
+      if (!loaded) continue
       return {
         name: normalizedName,
-        description: extractDescription(content),
-        path: skillPath,
+        description: extractDescription(loaded.content),
+        path: loaded.path,
         source: root.source,
-        content,
+        content: loaded.content,
       }
     } catch {
       // Keep searching lower-priority roots.

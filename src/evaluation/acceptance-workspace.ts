@@ -6,7 +6,7 @@ export async function createAcceptanceWorkspace(root: string): Promise<string> {
   await mkdir(path.join(workspace, 'src'), { recursive: true })
   await mkdir(path.join(workspace, 'tests'), { recursive: true })
   await mkdir(path.join(workspace, 'data'), { recursive: true })
-  await mkdir(path.join(workspace, 'skills', 'project-verification'), { recursive: true })
+  await mkdir(path.join(workspace, '.mini-code', 'skills', 'project-verification'), { recursive: true })
   await mkdir(path.join(workspace, 'outputs'), { recursive: true })
 
   await writeFile(path.join(workspace, 'MINI.md'), [
@@ -52,7 +52,7 @@ export async function createAcceptanceWorkspace(root: string): Promise<string> {
     '',
   ].join('\n'), 'utf8')
 
-  await writeFile(path.join(workspace, 'skills', 'project-verification', 'SKILL.md'), [
+  await writeFile(path.join(workspace, '.mini-code', 'skills', 'project-verification', 'SKILL.md'), [
     '---',
     'name: project-verification',
     'description: Use for acceptance-workspace verification tasks that require inspecting files, running tests, summarizing changes, and writing a report.',

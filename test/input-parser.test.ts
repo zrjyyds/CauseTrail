@@ -40,6 +40,17 @@ describe('parseInputChunk transcript navigation keys', () => {
       { kind: 'wheel', direction: 'down' },
     ])
   })
+
+  it('parses Windows Terminal SGR wheel sequences with modifier bits', () => {
+    const result = parseInputChunk('', '\u001b[<68;12;8M\u001b[<69;12;8M')
+
+    assert.deepEqual(result.events, [
+      { kind: 'wheel', direction: 'up' },
+      { kind: 'wheel', direction: 'down' },
+    ])
+    assert.equal(result.rest, '')
+  })
+
 })
 
 describe('slash commands', () => {

@@ -1,6 +1,11 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { renderPermissionSummaryLine, renderStatusLine } from '../src/tui/chrome.ts'
+import {
+  renderPermissionPrompt,
+  renderPermissionSummaryLine,
+  renderStatusLine,
+} from '../src/tui/chrome.ts'
+import type { PermissionRequest } from '../src/permissions.ts'
 
 function stripAnsi(value: string): string {
   return value.replace(/\u001b\[[\d;]*[A-Za-z]/g, '')
@@ -47,5 +52,34 @@ describe('renderPermissionSummaryLine', () => {
       stripAnsi(renderPermissionSummaryLine(summary)),
       'extra allowed dirs: none | dangerous allowlist: none',
     )
+  })
+})
+
+describe('renderPermissionPrompt', () => {
+  it('renders approval choices, details, and feedback mode without ANSI-dependent assertions', () => {
+    const request: PermissionRequest = {
+      kind: 'command',
+      summary: 'Run npm test',
+      details: ['cwd: D:\\repo', 'command: npm test'],
+      scope: 'turn',
+      choices: [
+        { key: 'y', label: 'Allow once', decision: 'allow_once' },
+        { key: 'n', label: 'Deny once', decision: 'deny_once' },
+      ],
+    }
+
+    const normal = stripAnsi(renderPermissionPrompt(request, { selectedChoiceIndex: 1 }))
+    assert.match(normal, /Approval Required/)
+    assert.match(normal, /Run npm test/)
+    assert.match(normal, /command: npm test/)
+    assert.match(normal, /> Deny once/)
+    assert.match(normal, /Esc deny once/)
+
+    const feedback = stripAnsi(renderPermissionPrompt(request, {
+      feedbackMode: true,
+      feedbackInput: 'use npm run check first',
+    }))
+    assert.match(feedback, /Reject With Guidance/)
+    assert.match(feedback, /> use npm run check first/)
   })
 })

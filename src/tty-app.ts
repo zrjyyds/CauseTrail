@@ -409,6 +409,25 @@ function scrollTranscriptBy(
   return true
 }
 
+export function applyTranscriptWheelScroll(
+  state: Pick<ScreenState, 'transcript' | 'transcriptScrollOffset' | 'transcriptBodyLines'>,
+  direction: 'up' | 'down',
+): boolean {
+  const nextOffset = scrollTranscriptOffset(
+    state.transcript,
+    state.transcriptScrollOffset,
+    direction === 'up' ? 3 : -3,
+    state.transcriptBodyLines,
+  )
+
+  if (nextOffset === state.transcriptScrollOffset) {
+    return false
+  }
+
+  state.transcriptScrollOffset = nextOffset
+  return true
+}
+
 function jumpTranscriptToEdge(
   args: TtyAppArgs,
   state: ScreenState,
@@ -525,6 +544,16 @@ function pushTranscriptEntry(
     maxOffset: getTranscriptMaxScrollOffset(state.transcript, state.transcriptBodyLines),
   })
   return id
+}
+
+export function appendUserPromptToTranscript(
+  state: Pick<ScreenState, 'transcript' | 'transcriptScrollOffset' | 'nextEntryId' | 'transcriptBodyLines'>,
+  input: string,
+): number {
+  return pushTranscriptEntry(state as ScreenState, {
+    kind: 'user',
+    body: input,
+  })
 }
 
 export function normalizeAsciiFrame(frame: string): string {
@@ -1448,11 +1477,7 @@ async function handleInput(
 
   await refreshSystemPrompt(args)
   args.messages.push({ role: 'user', content: input })
-  pushTranscriptEntry(state, {
-    kind: 'user',
-    body: input,
-  })
-  state.transcriptScrollOffset = 0
+  appendUserPromptToTranscript(state, input)
   startWelcomeEscapeAnimation(state)
   setStatus(state, 'Thinking...')
   state.isBusy = true
@@ -2183,11 +2208,7 @@ export async function runTtyApp(args: TtyAppArgs): Promise<void> {
         }
 
         if (event.kind === 'wheel') {
-          if (
-              event.direction === 'up'
-              ? scrollTranscriptBy(permissionArgs, state, 3)
-              : scrollTranscriptBy(permissionArgs, state, -3)
-          ) {
+          if (applyTranscriptWheelScroll(state, event.direction)) {
             scheduleRender()
           }
           return
