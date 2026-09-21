@@ -1,0 +1,37 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "review_id": "review-phase9-001",
+  "request_id": "request-phase9-001-r0-execution",
+  "idempotency_key": "review-v1/task-phase9-001/run-phase9-001/0/EXECUTION_REVIEW",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "revision_no": 0,
+  "review_stage": "EXECUTION_REVIEW",
+  "decision": "REVISE",
+  "summary": "Add the missing regression evidence before approval.",
+  "decided_at": "2026-09-20T01:10:00.000Z",
+  "revision_request": {
+    "schema_version": "minicode-supervisor-integration/v1",
+    "revision_id": "revision-phase9-001",
+    "parent_review_id": "review-phase9-001",
+    "task_id": "task-phase9-001",
+    "source_run_id": "run-phase9-001",
+    "source_review_stage": "EXECUTION_REVIEW",
+    "revision_no": 1,
+    "source_seal_state": "UNSEALED",
+    "continuation_mode": "CONTINUE_CURRENT_RUN",
+    "revision_reason": "Regression evidence is incomplete.",
+    "required_changes": [
+      "Add a deterministic regression test for duplicate review submission."
+    ],
+    "required_evidence": [
+      {
+        "criterion_id": "criterion-idempotency",
+        "kind": "TEST_RESULT",
+        "description": "Offline test output proving duplicate requests reuse one logical review."
+      }
+    ],
+    "budget_grant_id": "grant-revision-001",
+    "created_at": "2026-09-20T01:10:00.000Z"
+  }
+}

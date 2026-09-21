@@ -1,0 +1,13 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "failure_id": "failure-transport-001",
+  "kind": "TRANSPORT_FAILURE",
+  "origin": "TRANSPORT",
+  "code": "SUPERVISOR_UNAVAILABLE",
+  "message": "The review transport was unavailable before acceptance.",
+  "retryable": true,
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "request_id": "request-phase9-001-r0-execution",
+  "occurred_at": "2026-09-20T01:05:01.000Z"
+}

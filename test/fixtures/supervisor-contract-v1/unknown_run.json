@@ -1,0 +1,37 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "request_id": "request-unknown-run-001",
+  "idempotency_key": "review-v1/task-phase9-001/run-unknown-001/0/EXECUTION_REVIEW",
+  "task_id": "task-phase9-001",
+  "run_id": "run-unknown-001",
+  "agent": {
+    "agent_id": "agent-executor-001",
+    "agent_role": "EXECUTOR"
+  },
+  "task_contract_ref": {
+    "contract_id": "contract-phase9-001",
+    "digest": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "revision_no": 0,
+  "review_stage": "EXECUTION_REVIEW",
+  "execution_state": "COMPLETED",
+  "candidate_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+  "artifact_refs": [
+    {
+      "schema_version": "minicode-supervisor-integration/v1",
+      "artifact_id": "artifact-unknown-run-001",
+      "task_id": "task-phase9-001",
+      "run_id": "run-unknown-001",
+      "kind": "GENERATED_REPORT",
+      "relative_path": "artifacts/run-unknown-001/report.json",
+      "sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+      "size_bytes": 64,
+      "media_type": "application/json",
+      "created_at": "2026-09-20T01:00:00.000Z",
+      "producer": "MINICODE"
+    }
+  ],
+  "runtime_event_ids": [],
+  "budget_grant_id": "grant-initial-unknown",
+  "requested_at": "2026-09-20T01:05:00.000Z"
+}

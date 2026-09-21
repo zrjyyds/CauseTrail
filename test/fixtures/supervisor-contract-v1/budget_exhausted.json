@@ -1,0 +1,12 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "failure_id": "failure-budget-001",
+  "kind": "BUDGET_EXHAUSTED",
+  "origin": "BUDGET",
+  "code": "MAX_PROVIDER_ATTEMPTS_EXCEEDED",
+  "message": "The execution grant has no remaining provider attempts.",
+  "retryable": false,
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "occurred_at": "2026-09-20T01:04:59.000Z"
+}

@@ -1,0 +1,552 @@
+import { z } from 'zod'
+
+import {
+  ArtifactRefSchema,
+  type ArtifactRef,
+} from '../../integration/supervisor-contract-v1/index.js'
+import { redactTraceValue } from '../../debug/trace-redaction.js'
+import {
+  RUNTIME_AGENT_ROLES,
+  type ModelIdentity,
+  type RuntimeAgentRole,
+} from '../identity.js'
+import type {
+  ModelIdentity as ProviderModelIdentity,
+} from '../provider/model-types.js'
+import {
+  BUDGET_ACCOUNTING_QUALITIES,
+  BUDGET_USAGE_KEYS,
+  type BudgetAccountingQuality,
+  type BudgetRemaining,
+  type BudgetUsage,
+  type BudgetViolation,
+} from '../budget/budget-types.js'
+
+export const RUNTIME_TRACE_SCHEMA_VERSION = 2 as const
+
+export const RUNTIME_EVENT_TYPES = [
+  'RUN_STARTED',
+  'TASK_RECEIVED',
+  'MODEL_REQUESTED',
+  'MODEL_RESPONDED',
+  'TOOL_CALLED',
+  'TOOL_COMPLETED',
+  'CHECKPOINT_CREATED',
+  'STATE_CHANGED',
+  'ERROR_OCCURRED',
+  'RUN_COMPLETED',
+] as const
+
+export type RuntimeEventType = (typeof RUNTIME_EVENT_TYPES)[number]
+
+export const RUNTIME_EVENT_STATUSES = [
+  'OBSERVED',
+  'STARTED',
+  'SUCCEEDED',
+  'FAILED',
+  'BLOCKED',
+  'CANCELLED',
+] as const
+
+export type RuntimeEventStatus = (typeof RUNTIME_EVENT_STATUSES)[number]
+
+export type RuntimeErrorMetadata = Readonly<{
+  name: string
+  message: string
+  code?: string
+}>
+
+export const RUNTIME_BUDGET_EVENT_ACTIONS = [
+  'RESERVED',
+  'COMMITTED',
+  'RELEASED',
+  'CONSUMED',
+  'EXHAUSTED',
+] as const
+
+export type RuntimeBudgetEventAction =
+  (typeof RUNTIME_BUDGET_EVENT_ACTIONS)[number]
+
+/** Bounded accounting fact. It is Runtime telemetry, never Evidence. */
+export type RuntimeBudgetMetadata = Readonly<{
+  action: RuntimeBudgetEventAction
+  grant_id: string
+  operation_id: string
+  reservation_id?: string
+  delta: BudgetUsage
+  remaining: BudgetRemaining
+  accounting_quality?: BudgetAccountingQuality
+  violations?: readonly BudgetViolation[]
+}>
+
+export const RUNTIME_PERMISSION_EVENT_ACTIONS = [
+  'TOOL_PERMISSION_DENIED',
+  'TOOL_NOT_FOUND',
+] as const
+
+export type RuntimePermissionEventAction =
+  (typeof RUNTIME_PERMISSION_EVENT_ACTIONS)[number]
+
+export const RUNTIME_PERMISSION_REASONS = [
+  'EXPLICITLY_DENIED',
+  'NOT_ALLOWED',
+  'ROLE_CEILING',
+  'TOOL_NOT_FOUND',
+] as const
+
+export type RuntimePermissionReason =
+  (typeof RUNTIME_PERMISSION_REASONS)[number]
+
+/** Bounded authorization fact. It is Runtime telemetry, never Evidence. */
+export type RuntimePermissionMetadata = Readonly<{
+  action: RuntimePermissionEventAction
+  policy_version: string
+  reason: RuntimePermissionReason
+}>
+
+export type RuntimeEvent = Readonly<{
+  schema_version: typeof RUNTIME_TRACE_SCHEMA_VERSION
+  event_id: string
+  run_id: string
+  task_id: string
+  session_id: string
+  parent_run_id?: string
+  agent_id: string | null
+  agent_role: RuntimeAgentRole | null
+  event_type: RuntimeEventType
+  timestamp: string
+  sequence: number
+  status: RuntimeEventStatus
+  /** Logical Agent routing intent from AgentIdentity. */
+  model_identity?: ModelIdentity
+  /** Actual Provider/model selected for this dispatch, when Router-managed. */
+  provider_model_identity?: ProviderModelIdentity
+  tool_name?: string
+  tool_call_id?: string
+  artifact_refs: readonly Readonly<ArtifactRef>[]
+  error_metadata?: RuntimeErrorMetadata
+  budget_metadata?: RuntimeBudgetMetadata
+  permission_metadata?: RuntimePermissionMetadata
+}>
+
+const IdentifierSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/)
+
+const ModelIdentitySchema = z.object({
+  routing_profile: z.string().min(1).max(128),
+  preferred_target_id: z.string().min(1).max(128).optional(),
+}).strict()
+
+const ProviderModelIdentitySchema = z.object({
+  provider_id: IdentifierSchema,
+  model_id: z
+    .string()
+    .min(1)
+    .max(256)
+    .refine(value => !/[\u0000-\u001f\u007f]/.test(value)),
+  model_version: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(value => !/[\u0000-\u001f\u007f]/.test(value)),
+}).strict()
+
+const RuntimeErrorMetadataSchema = z.object({
+  name: z.string().min(1).max(128),
+  message: z.string().min(1).max(2048),
+  code: z.string().min(1).max(128).optional(),
+}).strict()
+
+const BudgetUsageSchema = z.object({
+  turns: z.number().int().nonnegative(),
+  tool_calls: z.number().int().nonnegative(),
+  input_tokens: z.number().int().nonnegative(),
+  output_tokens: z.number().int().nonnegative(),
+  cost_amount_micros: z.number().int().nonnegative(),
+  provider_attempts: z.number().int().nonnegative(),
+  agent_attempts: z.number().int().nonnegative(),
+  revisions: z.number().int().nonnegative(),
+}).strict()
+
+const BudgetRemainingSchema = z.object({
+  turns: z.number().int().nonnegative().nullable(),
+  tool_calls: z.number().int().nonnegative().nullable(),
+  input_tokens: z.number().int().nonnegative().nullable(),
+  output_tokens: z.number().int().nonnegative().nullable(),
+  cost_amount_micros: z.number().int().nonnegative().nullable(),
+  provider_attempts: z.number().int().nonnegative().nullable(),
+  agent_attempts: z.number().int().nonnegative().nullable(),
+  revisions: z.number().int().nonnegative().nullable(),
+}).strict()
+
+const BudgetViolationSchema = z.object({
+  code: z.string().min(1).max(128),
+  dimension: z.enum([...BUDGET_USAGE_KEYS, 'deadline']),
+  limit: z.union([z.number().int().nonnegative(), z.string().min(1)]),
+  consumed: z.number().int().nonnegative(),
+  reserved: z.number().int().nonnegative(),
+  requested: z.number().int().nonnegative(),
+}).strict()
+
+const RuntimeBudgetMetadataSchema = z.object({
+  action: z.enum(RUNTIME_BUDGET_EVENT_ACTIONS),
+  grant_id: IdentifierSchema,
+  operation_id: IdentifierSchema,
+  reservation_id: IdentifierSchema.optional(),
+  delta: BudgetUsageSchema,
+  remaining: BudgetRemainingSchema,
+  accounting_quality: z.enum(BUDGET_ACCOUNTING_QUALITIES).optional(),
+  violations: z.array(BudgetViolationSchema).optional(),
+}).strict().superRefine((metadata, context) => {
+  if (metadata.action === 'EXHAUSTED' && (metadata.violations?.length ?? 0) === 0) {
+    context.addIssue({
+      code: 'custom',
+      path: ['violations'],
+      message: 'EXHAUSTED budget event requires at least one violation',
+    })
+  }
+  if (metadata.action !== 'EXHAUSTED' && metadata.violations !== undefined) {
+    context.addIssue({
+      code: 'custom',
+      path: ['violations'],
+      message: 'violations are valid only for EXHAUSTED budget events',
+    })
+  }
+})
+
+const RuntimePermissionMetadataSchema = z.object({
+  action: z.enum(RUNTIME_PERMISSION_EVENT_ACTIONS),
+  policy_version: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine(value => !/[\u0000-\u001f\u007f]/.test(value)),
+  reason: z.enum(RUNTIME_PERMISSION_REASONS),
+}).strict().superRefine((metadata, context) => {
+  if (
+    metadata.action === 'TOOL_NOT_FOUND'
+    && metadata.reason !== 'TOOL_NOT_FOUND'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['reason'],
+      message: 'TOOL_NOT_FOUND action requires TOOL_NOT_FOUND reason',
+    })
+  }
+  if (
+    metadata.action === 'TOOL_PERMISSION_DENIED'
+    && metadata.reason === 'TOOL_NOT_FOUND'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['reason'],
+      message: 'TOOL_PERMISSION_DENIED cannot use TOOL_NOT_FOUND reason',
+    })
+  }
+})
+
+const AGENT_EVENT_TYPES = new Set<RuntimeEventType>([
+  'MODEL_REQUESTED',
+  'MODEL_RESPONDED',
+  'TOOL_CALLED',
+  'TOOL_COMPLETED',
+  'ERROR_OCCURRED',
+])
+
+const ROOT_EVENT_TYPES = new Set<RuntimeEventType>([
+  'RUN_STARTED',
+  'TASK_RECEIVED',
+  'RUN_COMPLETED',
+])
+
+const MODEL_EVENT_TYPES = new Set<RuntimeEventType>([
+  'MODEL_REQUESTED',
+  'MODEL_RESPONDED',
+])
+
+const TOOL_EVENT_TYPES = new Set<RuntimeEventType>([
+  'TOOL_CALLED',
+  'TOOL_COMPLETED',
+])
+
+const ALLOWED_EVENT_STATUSES: Readonly<
+  Record<RuntimeEventType, readonly RuntimeEventStatus[]>
+> = Object.freeze({
+  RUN_STARTED: ['STARTED'],
+  TASK_RECEIVED: ['OBSERVED'],
+  MODEL_REQUESTED: ['STARTED'],
+  MODEL_RESPONDED: ['SUCCEEDED', 'FAILED', 'CANCELLED'],
+  TOOL_CALLED: ['STARTED'],
+  TOOL_COMPLETED: ['SUCCEEDED', 'FAILED', 'BLOCKED', 'CANCELLED'],
+  CHECKPOINT_CREATED: ['SUCCEEDED'],
+  STATE_CHANGED: RUNTIME_EVENT_STATUSES,
+  ERROR_OCCURRED: ['FAILED'],
+  RUN_COMPLETED: ['SUCCEEDED', 'FAILED', 'BLOCKED', 'CANCELLED'],
+})
+
+export const RuntimeEventSchema = z.object({
+  schema_version: z.literal(RUNTIME_TRACE_SCHEMA_VERSION),
+  event_id: IdentifierSchema,
+  run_id: IdentifierSchema,
+  task_id: IdentifierSchema,
+  session_id: IdentifierSchema,
+  parent_run_id: IdentifierSchema.optional(),
+  agent_id: IdentifierSchema.nullable(),
+  agent_role: z.enum(RUNTIME_AGENT_ROLES).nullable(),
+  event_type: z.enum(RUNTIME_EVENT_TYPES),
+  timestamp: z.string().datetime({ offset: true }),
+  sequence: z.number().int().positive(),
+  status: z.enum(RUNTIME_EVENT_STATUSES),
+  model_identity: ModelIdentitySchema.optional(),
+  provider_model_identity: ProviderModelIdentitySchema.optional(),
+  tool_name: z.string().min(1).max(128).optional(),
+  tool_call_id: z.string().min(1).max(256).optional(),
+  artifact_refs: z.array(ArtifactRefSchema),
+  error_metadata: RuntimeErrorMetadataSchema.optional(),
+  budget_metadata: RuntimeBudgetMetadataSchema.optional(),
+  permission_metadata: RuntimePermissionMetadataSchema.optional(),
+}).strict().superRefine((event, context) => {
+  if (!ALLOWED_EVENT_STATUSES[event.event_type].includes(event.status)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: `${event.status} is not valid for ${event.event_type}`,
+    })
+  }
+
+  const hasAgentId = event.agent_id !== null
+  const hasAgentRole = event.agent_role !== null
+  if (hasAgentId !== hasAgentRole) {
+    context.addIssue({
+      code: 'custom',
+      path: ['agent_id'],
+      message: 'agent_id and agent_role must both be null or both be present',
+    })
+  }
+
+  if (AGENT_EVENT_TYPES.has(event.event_type) && !hasAgentId) {
+    context.addIssue({
+      code: 'custom',
+      path: ['agent_id'],
+      message: `${event.event_type} requires an Agent actor`,
+    })
+  }
+
+  if (ROOT_EVENT_TYPES.has(event.event_type) && hasAgentId) {
+    context.addIssue({
+      code: 'custom',
+      path: ['agent_id'],
+      message: `${event.event_type} is a root Runtime event and must not impersonate an Agent`,
+    })
+  }
+
+  if (MODEL_EVENT_TYPES.has(event.event_type) && !event.model_identity) {
+    context.addIssue({
+      code: 'custom',
+      path: ['model_identity'],
+      message: `${event.event_type} requires logical model_identity`,
+    })
+  }
+
+  if (
+    event.provider_model_identity
+    && !MODEL_EVENT_TYPES.has(event.event_type)
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['provider_model_identity'],
+      message: 'provider_model_identity is valid only for model events',
+    })
+  }
+
+  if (TOOL_EVENT_TYPES.has(event.event_type) && !event.tool_name) {
+    context.addIssue({
+      code: 'custom',
+      path: ['tool_name'],
+      message: `${event.event_type} requires tool_name`,
+    })
+  }
+
+  if (event.event_type === 'ERROR_OCCURRED' && !event.error_metadata) {
+    context.addIssue({
+      code: 'custom',
+      path: ['error_metadata'],
+      message: 'ERROR_OCCURRED requires error_metadata',
+    })
+  }
+
+  if (event.budget_metadata && event.event_type !== 'STATE_CHANGED') {
+    context.addIssue({
+      code: 'custom',
+      path: ['budget_metadata'],
+      message: 'budget_metadata is valid only for STATE_CHANGED',
+    })
+  }
+
+  if (
+    event.budget_metadata?.action === 'EXHAUSTED'
+    && event.status !== 'BLOCKED'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: 'EXHAUSTED budget event must use BLOCKED status',
+    })
+  }
+
+  if (event.permission_metadata && event.event_type !== 'STATE_CHANGED') {
+    context.addIssue({
+      code: 'custom',
+      path: ['permission_metadata'],
+      message: 'permission_metadata is valid only for STATE_CHANGED',
+    })
+  }
+
+  if (event.permission_metadata && (!hasAgentId || !event.tool_name)) {
+    context.addIssue({
+      code: 'custom',
+      path: ['permission_metadata'],
+      message: 'permission_metadata requires an Agent actor and tool_name',
+    })
+  }
+
+  if (
+    event.permission_metadata?.action === 'TOOL_PERMISSION_DENIED'
+    && event.status !== 'BLOCKED'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: 'TOOL_PERMISSION_DENIED event must use BLOCKED status',
+    })
+  }
+
+  if (
+    event.permission_metadata?.action === 'TOOL_NOT_FOUND'
+    && event.status !== 'FAILED'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: 'TOOL_NOT_FOUND event must use FAILED status',
+    })
+  }
+
+  event.artifact_refs.forEach((artifact, index) => {
+    if (artifact.task_id !== event.task_id || artifact.run_id !== event.run_id) {
+      context.addIssue({
+        code: 'custom',
+        path: ['artifact_refs', index],
+        message: 'artifact identity must match the Runtime event',
+      })
+    }
+  })
+})
+
+function freezeArtifactRef(artifact: ArtifactRef): Readonly<ArtifactRef> {
+  return Object.freeze({
+    schema_version: artifact.schema_version,
+    artifact_id: artifact.artifact_id,
+    task_id: artifact.task_id,
+    run_id: artifact.run_id,
+    kind: artifact.kind,
+    relative_path: artifact.relative_path,
+    sha256: artifact.sha256,
+    size_bytes: artifact.size_bytes,
+    media_type: artifact.media_type,
+    created_at: artifact.created_at,
+    producer: artifact.producer,
+  })
+}
+
+export function parseRuntimeEvent(value: unknown): RuntimeEvent {
+  const event = RuntimeEventSchema.parse(value)
+  const modelIdentity = event.model_identity
+    ? Object.freeze({ ...event.model_identity })
+    : undefined
+  const providerModelIdentity = event.provider_model_identity
+    ? Object.freeze({ ...event.provider_model_identity })
+    : undefined
+  const errorMetadata = event.error_metadata
+    ? Object.freeze({ ...event.error_metadata })
+    : undefined
+  const artifactRefs = Object.freeze(event.artifact_refs.map(freezeArtifactRef))
+  const budgetMetadata = event.budget_metadata === undefined
+    ? undefined
+    : Object.freeze({
+        ...event.budget_metadata,
+        delta: Object.freeze({ ...event.budget_metadata.delta }),
+        remaining: Object.freeze({ ...event.budget_metadata.remaining }),
+        ...(event.budget_metadata.violations === undefined
+          ? {}
+          : {
+              violations: Object.freeze(
+                event.budget_metadata.violations.map(item => Object.freeze({ ...item })),
+              ),
+            }),
+      })
+  const permissionMetadata = event.permission_metadata === undefined
+    ? undefined
+    : Object.freeze({ ...event.permission_metadata })
+
+  return Object.freeze({
+    schema_version: event.schema_version,
+    event_id: event.event_id,
+    run_id: event.run_id,
+    task_id: event.task_id,
+    session_id: event.session_id,
+    ...(event.parent_run_id === undefined
+      ? {}
+      : { parent_run_id: event.parent_run_id }),
+    agent_id: event.agent_id,
+    agent_role: event.agent_role,
+    event_type: event.event_type,
+    timestamp: event.timestamp,
+    sequence: event.sequence,
+    status: event.status,
+    ...(modelIdentity === undefined ? {} : { model_identity: modelIdentity }),
+    ...(providerModelIdentity === undefined
+      ? {}
+      : { provider_model_identity: providerModelIdentity }),
+    ...(event.tool_name === undefined ? {} : { tool_name: event.tool_name }),
+    ...(event.tool_call_id === undefined
+      ? {}
+      : { tool_call_id: event.tool_call_id }),
+    artifact_refs: artifactRefs,
+    ...(errorMetadata === undefined ? {} : { error_metadata: errorMetadata }),
+    ...(budgetMetadata === undefined ? {} : { budget_metadata: budgetMetadata }),
+    ...(permissionMetadata === undefined
+      ? {}
+      : { permission_metadata: permissionMetadata }),
+  })
+}
+
+function safeString(value: unknown, fallback: string): string {
+  const raw = typeof value === 'string' && value.length > 0 ? value : fallback
+  const redacted = String(redactTraceValue(raw))
+  return redacted.slice(0, 2048) || fallback
+}
+
+export function createRuntimeErrorMetadata(
+  error: unknown,
+  fallbackCode?: string,
+): RuntimeErrorMetadata {
+  const record = typeof error === 'object' && error !== null
+    ? error as Record<string, unknown>
+    : undefined
+  const name = safeString(record?.name, 'Error').slice(0, 128)
+  const message = safeString(record?.message ?? error, 'Runtime operation failed')
+  const rawCode = record?.code ?? fallbackCode
+  const code = typeof rawCode === 'string' && rawCode.length > 0
+    ? safeString(rawCode, fallbackCode ?? 'RUNTIME_ERROR').slice(0, 128)
+    : undefined
+
+  return Object.freeze({
+    name,
+    message,
+    ...(code === undefined ? {} : { code }),
+  })
+}

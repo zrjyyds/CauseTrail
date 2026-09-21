@@ -1,0 +1,37 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "review_id": "review-final-phase9-001",
+  "request_id": "request-phase9-001-r1-final",
+  "idempotency_key": "review-v1/task-phase9-001/run-phase9-001/1/FINAL_VALIDATION",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "revision_no": 1,
+  "review_stage": "FINAL_VALIDATION",
+  "decision": "REVISE",
+  "summary": "Final validation requires a child correction.",
+  "decided_at": "2026-09-20T01:30:00.000Z",
+  "revision_request": {
+    "schema_version": "minicode-supervisor-integration/v1",
+    "revision_id": "revision-final-phase9-002",
+    "parent_review_id": "review-final-phase9-001",
+    "task_id": "task-phase9-001",
+    "source_run_id": "run-phase9-001",
+    "source_review_stage": "FINAL_VALIDATION",
+    "revision_no": 2,
+    "source_seal_state": "UNSEALED",
+    "continuation_mode": "CREATE_CHILD_RUN",
+    "revision_reason": "The terminal validation path cannot reopen the current run.",
+    "required_changes": [
+      "Create a child correction run and address the final validation finding."
+    ],
+    "required_evidence": [
+      {
+        "criterion_id": "criterion-final-validation",
+        "kind": "GENERATED_REPORT",
+        "description": "Child-run report addressing the final validation finding."
+      }
+    ],
+    "budget_grant_id": "grant-child-002",
+    "created_at": "2026-09-20T01:30:00.000Z"
+  }
+}

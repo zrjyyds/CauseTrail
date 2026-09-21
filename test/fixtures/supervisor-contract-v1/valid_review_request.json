@@ -1,0 +1,41 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "request_id": "request-phase9-001-r0-execution",
+  "idempotency_key": "review-v1/task-phase9-001/run-phase9-001/0/EXECUTION_REVIEW",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "session_id": "session-phase9-001",
+  "agent": {
+    "agent_id": "agent-executor-001",
+    "agent_role": "EXECUTOR"
+  },
+  "task_contract_ref": {
+    "contract_id": "contract-phase9-001",
+    "digest": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  "revision_no": 0,
+  "review_stage": "EXECUTION_REVIEW",
+  "execution_state": "COMPLETED",
+  "candidate_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+  "artifact_refs": [
+    {
+      "schema_version": "minicode-supervisor-integration/v1",
+      "artifact_id": "artifact-diff-001",
+      "task_id": "task-phase9-001",
+      "run_id": "run-phase9-001",
+      "kind": "CODE_DIFF",
+      "relative_path": "artifacts/run-phase9-001/change.patch",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "size_bytes": 128,
+      "media_type": "text/x-diff",
+      "created_at": "2026-09-20T01:00:00.000Z",
+      "producer": "MINICODE"
+    }
+  ],
+  "runtime_event_ids": [
+    "event-artifact-001",
+    "event-candidate-001"
+  ],
+  "budget_grant_id": "grant-initial-001",
+  "requested_at": "2026-09-20T01:05:00.000Z"
+}

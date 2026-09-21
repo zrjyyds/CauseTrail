@@ -1,0 +1,13 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "artifact_id": "artifact-diff-001",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "kind": "CODE_DIFF",
+  "relative_path": "artifacts/run-phase9-001/change.patch",
+  "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "size_bytes": 128,
+  "media_type": "text/x-diff",
+  "created_at": "2026-09-20T01:00:00.000Z",
+  "producer": "MINICODE"
+}

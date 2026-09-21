@@ -1,0 +1,13 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "review_id": "review-phase9-001",
+  "request_id": "request-phase9-001-r0-execution",
+  "idempotency_key": "review-v1/task-phase9-001/run-phase9-001/0/EXECUTION_REVIEW",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "revision_no": 0,
+  "review_stage": "EXECUTION_REVIEW",
+  "decision": "APPROVED",
+  "summary": "The submitted candidate satisfies the current review gate.",
+  "decided_at": "2026-09-20T01:10:00.000Z"
+}

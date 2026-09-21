@@ -1,0 +1,1078 @@
+# Project Evolution Log
+
+## Phase 9 - MiniCode/Supervisor Integration Contract V1 Freeze
+
+Date: 2026-09-20
+Contract: `minicode-supervisor-integration/v1`
+Scope: types, schema, semantics, golden fixtures, and offline conformance only
+
+### Problem Register
+
+#### P001 - Trace vs Evidence
+
+**Symptom**
+
+MiniCode has multiple trace/event formats while Supervisor has review-input
+files and a formal Evidence Ledger. Event-like records could be treated as if
+they were verified acceptance evidence.
+
+**Root Cause**
+
+Observability, execution artifact, evidence-candidate, formal Evidence, and
+sealed governance history previously lacked a frozen cross-system boundary.
+
+**Risk**
+
+Unverified or secret-bearing telemetry could satisfy a criterion, overflow a
+review payload, or enter a seal package without integrity validation.
+
+**Decision**
+
+Keep internal Runtime Trace, `RuntimeEventEnvelope`, `ArtifactRef`,
+Supervisor Evidence, and formal ledger events as separate types. Promotion
+requires an allowlisted relative path and Supervisor hash/size verification.
+
+**Implementation**
+
+- Added bounded `RuntimeEventEnvelope` with a closed integration taxonomy.
+- Added an evidence-candidate allowlist.
+- Added content-addressed `ArtifactRef`; large payloads remain out-of-line.
+
+**Verification**
+
+- `valid_runtime_event` accepts an artifact-producing evidence candidate.
+- The same marker on `budget.acknowledged` is rejected.
+- `hash_mismatch` returns `HASH_MISMATCH`.
+
+**Lesson**
+
+Correlation makes telemetry useful; verification and governance authority make
+an artifact Evidence. Naming both “event” does not make them interchangeable.
+
+#### P002 - Execution / Review / Seal semantic confusion
+
+**Symptom**
+
+`COMPLETED`, `APPROVED`, and `SEALED` can be flattened into one apparent
+success state.
+
+**Root Cause**
+
+Execution lifecycle, review verdict, business acceptance, and immutable
+governance closure describe different facts but overlap in everyday wording.
+
+**Risk**
+
+A completed candidate could be reported as approved, approval as sealed, or a
+sealed failure history as successful execution.
+
+**Decision**
+
+Use independent Execution, Review, and Seal axes. Preserve
+`WAITING_HUMAN`/`REJECTED` review semantics and explicit projections.
+
+**Implementation**
+
+- Added distinct state enums and transition helpers.
+- Allowed `COMPLETED -> RUNNING` only for an unsealed revision.
+- Made `SEALED -> UNSEALED` illegal while allowing child-run creation.
+
+**Verification**
+
+Offline tests accept `COMPLETED + PENDING + UNSEALED` and
+`COMPLETED + APPROVED + UNSEALED`, reject contradictory non-terminal/unapproved
+sealed combinations, reject sealed mutation, and allow a new child.
+
+**Lesson**
+
+One external status may summarize a workflow, but authoritative lower-level
+axes must remain available and must never be overwritten by that projection.
+
+#### P003 - Cross-system identity collision
+
+**Symptom**
+
+MiniCode and Supervisor both use task/run/job/loop terms and could generate two
+unrelated IDs for one semantic execution or attach a valid review to the wrong
+candidate.
+
+**Root Cause**
+
+There was no shared creator/authority table or request/result equality rule.
+
+**Risk**
+
+Evidence, cost, revision, and seal history could be attributed to the wrong
+task/run, making audit and resume unsafe.
+
+**Decision**
+
+Assign one creator per field: Supervisor owns admitted `task_id` and accepted
+`review_id`; MiniCode owns `run_id`, `session_id`, Agent identity, and
+child `parent_run_id` assignment. Supervisor validates and records MiniCode
+run identity without regenerating it.
+
+**Implementation**
+
+- Added `AgentIdentity`, `RunIdentity`, and `IDENTITY_OWNERSHIP`.
+- Required task/run/artifact correlation and decision/request equality.
+- Added semantic rejection for unknown runs and stale revisions.
+
+**Verification**
+
+`valid_identity`, ownership tests, `unknown_run`,
+`stale_revision`, and decision mismatch tests pass offline.
+
+**Lesson**
+
+Mapping two same-named IDs after the fact is weaker than choosing one authority
+before either side persists state.
+
+#### P004 - Non-idempotent review retry
+
+**Symptom**
+
+A lost response, network retry, client retry, or Supervisor restart can submit
+the same candidate twice and create two reviewer turns.
+
+**Root Cause**
+
+Current Supervisor `start_review` generates a new random job each time, marks
+the operation non-idempotent, and does not rehydrate in-memory job ownership.
+
+**Risk**
+
+Duplicate cost, conflicting decisions, ambiguous governance history, and an
+unsafe retry loop.
+
+**Decision**
+
+MiniCode persists one `request_id` plus a deterministic key based on
+`task_id + run_id + revision_no + review_stage`. Supervisor must durably map
+the key and canonical request digest to one `review_id`. Same payload is a
+no-op; different payload under the key is a collision.
+
+**Implementation**
+
+- Added canonical JSON/SHA-256 request digest.
+- Added stable key generation and NEW/DUPLICATE/COLLISION classification.
+- Enforced the canonical key at request, replay, and decision boundaries.
+- Kept the helper storage-neutral; no transport or durable store was added.
+
+**Verification**
+
+`duplicate_review_request` is serialized/deserialized to simulate restart and
+returns the same `review_id`; changed payload under the same key is rejected,
+and an alternate forged key cannot create another logical review.
+
+**Lesson**
+
+Retry safety is a durable business invariant, not an HTTP/MCP hint and not an
+in-memory cache optimization.
+
+#### P005 - Multi-layer retry budget amplification
+
+**Symptom**
+
+Provider retry, Router fallback, Agent retry, review retry, and Supervisor
+revision can each appear to own a fresh limit.
+
+**Root Cause**
+
+Existing counters are local to different runtime/experimental paths and no
+shared immutable grant bound all physical execution attempts.
+
+**Risk**
+
+Token, cost, tool, and latency consumption grows multiplicatively even though
+each individual layer appears within its local maximum.
+
+**Decision**
+
+Supervisor issues an immutable root-bounded execution allocation. MiniCode is
+the actual execution accounting source. Provider/fallback/Agent attempts
+accumulate in the same grant; a revision or sealed child requires the next
+grant in one linear, non-overlapping root allocation chain. Supervisor must
+durably bind every task/run to one root and compare-and-advance one current
+head, so restart or racing requests cannot create a second root/sibling.
+
+**Implementation**
+
+- Added `BudgetGrant`, cost micro-units, deadline, and attempt dimensions.
+- Added immutable root ceiling, allocation sequence, cumulative reservation,
+  and persisted parent usage acknowledgement fields.
+- Added a Supervisor-owned offline allocation-ledger state/reducer with unique
+  run/root binding, exact-duplicate handling, and root head revision cursor.
+- Made the reducer validate untrusted ledger/grant schema inputs internally;
+  schema-invalid capacity cannot reach persisted admission state.
+- Added cross-index consistency validation so partial/corrupt rehydrated state
+  cannot return a false duplicate or advance a lineage.
+- Replays run admission across the full root lineage so a forged sealed-child
+  `A -> B -> A` history cannot reuse an old run after restart.
+- Required initial unique insert and derived atomic compare-and-swap on the
+  persisted head/revision; no database or transport was implemented.
+- Reject sibling allocation sequences, root-ceiling changes, cumulative
+  over-allocation, and deadline extension.
+- Did not add a pricing engine or connect existing runtime counters.
+
+**Verification**
+
+The offline combined-attempt case exceeds both
+`max_provider_attempts` and `max_cost`; a derived grant without a parent is
+schema-invalid, a bounded linear child is accepted, and sibling/deadline/root
+ceiling amplification is rejected. A locally schema-valid second root is
+rejected by the durable state model, and after one child advances the head a
+racing sibling is rejected as stale. Replaying a grant against a partial state
+with missing lineage/run binding fails closed instead of returning duplicate.
+A structurally complete rehydrated ledger containing `A -> B -> A` is also
+rejected as an invalid root lineage.
+
+**Lesson**
+
+Separate retry counters do not form a budget. Every physical attempt needs one
+root allocation lineage and one actual accounting path.
+
+### Architecture Decision Register
+
+#### D001 - Keep Trace and Evidence separate
+
+**Decision:** Internal Runtime Trace remains MiniCode observability.
+`RuntimeEventEnvelope` is a selected integration projection.
+`ArtifactRef` becomes formal Evidence only after Supervisor verification.
+
+**Reason:** Trace volume/trust/redaction and governance evidence integrity have
+different owners and guarantees.
+
+**Consequence:** Evidence promotion is explicit; no trace-only acceptance.
+
+#### D002 - Runtime owns execution budget accounting
+
+**Decision:** Supervisor provides policy/grants; MiniCode Runtime is source of
+truth for actual execution-side turns, tools, tokens, attempts, and cost
+observations.
+
+**Reason:** Only MiniCode observes all physical execution retries/fallbacks and
+tool dispatches.
+
+**Consequence:** Supervisor reviewer usage, when implemented, remains
+Supervisor-observed and cannot be attributed as MiniCode execution usage.
+Execution grant descendants share one immutable root ceiling and allocation
+lineage. Supervisor persists allocation uniqueness/head state; MiniCode alone
+persists authoritative physical consumption.
+
+#### D003 - Runtime owns enforcement of tool permission
+
+**Decision:** MiniCode Scoped Permission/Tool Runtime enforces before side
+effects. Supervisor may express policy but cannot bypass or replace the gate.
+
+**Reason:** Post-execution review cannot prevent an irreversible side effect.
+
+**Consequence:** Governance controls are never exposed as ordinary model tools.
+
+#### D004 - Use a transport-independent ReviewPort contract
+
+**Decision:** Freeze `ReviewPort.review(ReviewRequest): ReviewDecision` as a
+logical boundary. Defer MCP/HTTP drivers.
+
+**Reason:** Current MCP input is path-bound, narrow, non-idempotent, and not the
+complete governance workflow.
+
+**Consequence:** Offline semantics can stabilize before deployment choices.
+
+#### D005 - Keep repositories independent for V1
+
+**Decision:** MiniCode and Supervisor remain separate repositories. The V1
+contract and canonical fixtures live in MiniCode; future Supervisor tests
+consume a version/digest-pinned corpus.
+
+**Reason:** This preserves native baselines, ownership, and deployment
+isolation.
+
+**Consequence:** Fixture compatibility and drift checks are mandatory; there is
+no direct TypeScript source import into Supervisor.
+
+#### D006 - Sealed run is immutable; continuation uses a child run
+
+**Decision:** An unsealed ordinary review revision can append to the same run.
+`FINAL_VALIDATION` revision and all work after `SEALED` use a new child
+`run_id`; a sealed parent is never reopened.
+
+**Reason:** This matches Supervisor's no-outgoing-transition seal and preserves
+audit history.
+
+**Consequence:** Lineage metrics span run IDs, and child admission must verify
+parent existence/integrity without modifying parent bytes.
+
+### Phase Status
+
+The Contract V1 definition has no unresolved P0/P1 semantic decision. Current
+Supervisor request deduplication/restart recovery and sealed-parent admission
+remain explicit future transport-readiness implementation gates; this phase
+does not claim that those runtime capabilities already exist.
+
+## Phase 9.2.1 - Runtime Identity Implementation
+
+Date: 2026-09-20
+Scope: Agent identity, run/task/session correlation, immutable Runtime context,
+and a shadow compatibility facade only
+
+### Problem Register
+
+#### P006 - Identity injection boundary
+
+**Problem**
+
+The stable `runAgentTurn(args)` kernel has no task/run/session/Agent identity,
+while CLI/TTY, evaluation code, and tests call it directly. Adding identity to
+the kernel signature or inferring it from messages would either break existing
+callers or conflate unrelated lifecycles.
+
+**Context**
+
+The CLI/Session layer already owns `session_id`; Contract Admission owns a
+governed `task_id`; MiniCode Runtime must create the physical `run_id` and
+Agent instance `agent_id`. Phase 9.2.1 must keep default Single Agent behavior,
+Session JSONL, Agent Loop semantics, tools, permissions, and MCP unchanged.
+
+**Risk**
+
+A broad injection can silently change default execution behavior. A weak
+injection can instead create duplicate IDs below the composition boundary,
+treat `session_id` as `run_id`, lose correlation on retry, or let mutable
+identity leak between concurrent future Agents.
+
+**Decision**
+
+Add an immutable `AgentContext` and make `RuntimeContextFactory` the only
+Phase 9.2.1 boundary that fills missing Runtime-owned `run_id`/`agent_id`.
+Receive `task_id` and `session_id` from their authority unchanged. Carry the
+context through a shadow `AgentRuntime` facade whose legacy adapter invokes
+the existing `runAgentTurn(args)` without changing its signature or behavior.
+Keep all current CLI/TTY/evaluation callers on their existing direct path.
+
+**Verification**
+
+Offline tests prove default identity, deterministic uniqueness, explicit ID
+propagation, deep immutability, serialization, facade context propagation,
+Contract V1 projection, child lineage, and direct/facade message parity. The
+TypeScript check and complete regression suite are recorded in
+`docs/PHASE9.2.1_IDENTITY_IMPLEMENTATION.md`.
+
+**Lesson**
+
+Identity belongs at a composition boundary above a stable execution kernel.
+An explicit context value preserves correlation and future extensibility
+without turning conversation messages or global ambient state into authority.
+
+### Architecture Decision Register
+
+#### D007 - MiniCode owns Runtime execution identity
+
+**Decision:** MiniCode `RuntimeContextFactory` owns generation of `run_id` and
+`agent_id`. Task admission supplies `task_id`; the MiniCode Session owner
+supplies `session_id`; Supervisor later supplies `review_id`. A supplied
+persisted ID is validated and propagated rather than replaced.
+
+**Reason:** MiniCode is the system that starts and observes the physical
+execution and Agent instance. One authority per identity meaning prevents the
+two repositories from creating unjoinable aliases.
+
+**Consequence:** Missing Runtime-owned IDs may be generated only at the context
+factory. The default CLI is not migrated in this phase. Contract V1 receives a
+pure projection with `assistant -> SINGLE`; Runtime-only `model_identity` and
+`capabilities` do not become implicit wire fields or governance permissions.
+
+### Phase Status
+
+No Agent Loop, CLI, Session, tool, MCP, Provider, routing, Trace, budget, or
+Supervisor transport behavior was changed. Phase completion remains gated on
+the TypeScript check, new offline Identity tests, and the full MiniCode
+regression suite. All gates passed: TypeScript check, 10/10 Identity tests, and
+73 suites / 439/439 full tests against the 72-suite / 429/429 baseline.
+
+## Phase 9.2.2 - Runtime Trace Dual Write
+
+Date: 2026-09-20
+Scope: Identity-bound internal Runtime events, an in-memory run-scoped
+collector, and dual write at the shadow AgentRuntime boundary
+
+### Problem Register
+
+#### P007 - Trace ownership boundary
+
+**Problem**
+
+MiniCode has useful Harness, Multi-Agent, and Live Planner traces, but they
+have different schemas, identity coverage, producers, and consumers. Treating
+one legacy stream as the universal Runtime record, or exporting every internal
+event as Supervisor Evidence, would erase ownership and trust boundaries.
+
+**Context**
+
+Phase 9.2.1 added one immutable `AgentContext` above the stable Agent Loop.
+Harness v1 is callback-driven and best effort; Multi-Agent owns a StateStore
+JSONL stream; Live Planner owns a separate callback schema. The current CLI,
+tools, MCP, Session, and those legacy consumers must remain unchanged while a
+common Runtime envelope is introduced.
+
+**Risk**
+
+A broad replacement can break evaluators and golden readers. A weak adapter
+can fabricate task/Agent identity, leak prompts or large tool results, let a
+trace sink fail the task, or allow an unverified telemetry fact to bypass the
+Supervisor Evidence Ledger.
+
+**Decision**
+
+MiniCode Runtime owns internal `RuntimeEvent` v2 and a run-scoped
+`TraceCollector`. The Phase 9.2.1 `AgentRuntime` facade composes the caller's
+unchanged legacy observer with a bounded Agent Loop bridge; root lifecycle
+events go only to v2. Collection is best effort and reports incomplete health
+without changing kernel results. Multi-Agent and Planner remain on their
+legacy paths until their composition roots receive the authoritative shared
+identity; no identity is generated inside a trace producer.
+
+**Verification**
+
+Offline tests prove immutable event creation, identity propagation, run-local
+ordering, deterministic export, bounded/redacted mapping, direct/facade
+message parity, unchanged Harness v1 schema/reader behavior, non-blocking
+ordered sink delivery, observer/sink fault isolation, event/status semantics,
+failed model/tool/run closure, original-error preservation, ArtifactRef
+binding, and fail-closed Contract projection. Type checking and full regression
+results are recorded in `docs/PHASE9.2.2_TRACE_DUAL_WRITE_IMPLEMENTATION.md`.
+
+**Lesson**
+
+Unification starts with a shared envelope and identity-owning composition
+boundary, not by renaming unrelated JSONL files. Observability must remain
+loss-tolerant; governance Evidence must remain explicitly selected and
+verified.
+
+### Architecture Decision Register
+
+#### D008 - Runtime Trace and Evidence separation
+
+**Decision:** Runtime Trace belongs to MiniCode. Supervisor owns Evidence
+generation, verification, ledger admission, and governance interpretation.
+An internal RuntimeEvent may be explicitly projected to Contract V1, but all
+current projections are non-evidence candidates.
+
+**Reason:** Runtime telemetry is high-volume, best effort, and may be
+incomplete. Evidence has a different trust, integrity, retention, and review
+lifecycle. Conflating them would either make execution depend on telemetry or
+let unverified Runtime claims influence sealing.
+
+**Consequence:** Runtime events contain no Evidence fields. Large execution
+payloads are referenced through validated `ArtifactRef` metadata. A future
+integration layer may select candidates, but only Supervisor can verify them
+and create Evidence Ledger records. Trace sink failure never becomes task or
+review failure.
+
+### Phase Status
+
+The Runtime Trace implementation changes only the shadow `AgentRuntime`
+facade and new Runtime modules. The Agent Loop kernel, default CLI/TTY, tools,
+MCP, Session, Provider behavior, Multi-Agent trace, Planner trace, and
+Supervisor repository remain unchanged. Phase completion is gated on the
+TypeScript check, 15/15 offline Trace tests, and the complete MiniCode
+regression suite without reducing the 439-test baseline. All gates passed:
+TypeScript check, lint, 15/15 Trace tests, and 74 suites / 454/454 full tests.
+
+## Phase 9.2.3 - Durable Budget Foundation
+
+Date: 2026-09-21
+Scope: Contract V1 BudgetGrant ingestion, run-scoped consumption ledger,
+atomic reservation lifecycle, and optional shadow AgentRuntime accounting
+
+### Problem Register
+
+#### P008 - Budget ownership boundary
+
+**Problem**
+
+MiniCode has `maxSteps`, Multi-Agent counters, and a Live Planner budget, but
+no single run ledger spans Agent turns, model attempts, tokens, tools, retries,
+cost observations, and deadline. Treating Supervisor policy, Trace events, or
+an Agent-local counter as actual consumption authority would create competing
+truths and allow concurrent or retried work to multiply capacity.
+
+**Context**
+
+Integration Contract V1 freezes Supervisor ownership of `BudgetGrant` policy
+and MiniCode ownership of actual execution accounting. Phase 9.2.1 supplies
+immutable task/run/session/Agent identity and Phase 9.2.2 supplies best-effort
+Runtime Trace. The stable `runAgentTurn()` kernel and default CLI, Provider,
+Tool, and MCP behavior must remain unchanged.
+
+**Risk**
+
+Without an atomic pre-dispatch reservation, two concurrent operations can both
+observe the last unit. Without stable operation IDs, client retry or restart
+can double-charge. Without a root accounting rule, Provider retry, Router
+fallback, Agent retry, and Supervisor revision can multiply independent full
+budgets. If Trace becomes the ledger, a telemetry failure can either lose
+consumption or incorrectly stop execution.
+
+**Decision**
+
+Add a Runtime-owned `BudgetManager` backed by an atomic
+`BudgetLedgerStore.transact()` contract. Reuse the immutable Contract V1 grant;
+keep mutable `BudgetContext` snapshots outside `AgentContext`. Every known
+fact uses atomic `consume()`, and unknown/side-effecting work uses
+`reserve()` followed by `commit(actual)` or pre-dispatch `release()`. Stable
+operation IDs make exact replay idempotent; semantic collision fails closed.
+The optional `AgentRuntime` facade wraps model/tool arguments above the
+unchanged kernel. Ledger acknowledgement precedes dispatch, while Runtime
+Trace records only post-transaction facts.
+
+**Implementation**
+
+`src/runtime/budget/` contains frozen types, validated ledger snapshots, the
+store seam and reference in-memory atomic store, `BudgetManager`, and managed
+model/tool adapters. Budget exhaustion is a typed `BLOCKED` control outcome.
+The internal Runtime event schema accepts bounded `budget_metadata` only on
+`STATE_CHANGED`; it has no Evidence field. Default accounting is explicitly
+`LOGICAL_PARTIAL` because current Provider adapters do not expose internal
+physical retry attempts. No price calculation was added.
+
+**Verification**
+
+Twenty offline tests cover validation, consumption/remaining, reservation,
+commit, release, concurrent no-oversell, exhaustion, deadline, overage,
+idempotency and collision, serialization/rehydration, identity, Trace, managed
+model/tool boundaries, blocked pre-dispatch, completed-operation replay, and
+no-budget parity. TypeScript checking passed and the complete suite increased
+from 454/454 to 474/474 with no regression. Details are recorded in
+`docs/PHASE9.2.3_BUDGET_IMPLEMENTATION.md`.
+
+**Lesson**
+
+A limit object is policy, not accounting. Safe execution requires one
+identity-bound ledger, a write-ahead reservation before dispatch, exact replay
+identity, and an explicit distinction between durable control state and
+loss-tolerant telemetry.
+
+### Architecture Decision Register
+
+#### D009 - Runtime owns consumption accounting
+
+**Decision:** MiniCode Runtime is the only source of truth for execution-side
+consumed and reserved turns, tools, tokens, attempts, revisions, observed cost,
+and deadline admission. All mutations pass through the injected atomic ledger
+store; Runtime Trace is an optional projection only.
+
+**Reason:** Only the execution Runtime can gate dispatch and observe the model
+and tool boundaries. Supervisor policy and post-hoc Trace cannot atomically
+prevent concurrent overspend or reconcile a pending side effect.
+
+**Consequence:** A durable deployment must provide a crash-durable
+`BudgetLedgerStore` and restore pending reservations before dispatch. The
+included in-memory store is an offline atomic reference with export/rehydrate,
+not a production persistence claim. Hidden Provider retries remain
+`LOGICAL_PARTIAL` until an attempt hook exists.
+
+#### D010 - Supervisor owns budget grant policy
+
+**Decision:** Supervisor alone issues Contract V1 `BudgetGrant` policy and
+lineage allocations. MiniCode validates and enforces a supplied grant but does
+not enlarge limits, mint a new full budget on retry, derive revision grants, or
+calculate Provider prices.
+
+**Reason:** Governance allocation and execution accounting have different
+authority. Keeping one owner for each prevents duplicate roots and retry or
+revision amplification.
+
+**Consequence:** Provider retry, Router fallback, Agent retry, and tool retry
+consume the same Runtime ledger. Supervisor revision requires a lineage-valid
+derived grant and cannot reset accumulated root allocation. Supervisor review
+retry is not MiniCode execution consumption.
+
+### Phase Status
+
+The Budget implementation changes only new Runtime budget modules, the shadow
+`AgentRuntime` facade, its Trace bridge, and the optional internal Runtime
+budget metadata. `runAgentTurn()`, default CLI/TTY, Tool implementation, MCP,
+Provider adapters, legacy Multi-Agent/Planner paths, and Supervisor repository
+remain unchanged. All gates passed: TypeScript check, 20/20 Budget tests, and
+75 suites / 474/474 complete tests against the 74-suite / 454/454 baseline.
+
+## Phase 9.2.4 - Scoped Tool Permission Foundation
+
+Date: 2026-09-21
+Scope: Identity-bound Tool visibility, immutable role scope, execution-time
+enforcement, and Permission/Budget/Trace composition
+
+### Problem Register
+
+#### P009 - Tool permission boundary
+
+**Problem**
+
+The root `ToolRegistry` exposes every registered definition through `list()`
+and dispatches any known name through `execute()`. The existing
+`PermissionManager` only asks for path, edit, or command approval inside a tool;
+it is not Agent-role authorization. Filtering only Provider schemas would still
+allow a fabricated call to reach execution, while checking only execution would
+still disclose and invite disallowed tools.
+
+**Context**
+
+Phase 9.2.1 established immutable Agent/Run identity, Phase 9.2.2 established
+best-effort Runtime facts, and Phase 9.2.3 established a Runtime-owned Budget
+ledger. Provider adapters obtain schemas from the registry bound when they are
+constructed, and the stable Agent Loop calls `args.tools.execute()`. The Agent
+Loop, CLI, Tool implementations, MCP, and Provider code cannot change in this
+phase.
+
+**Risk**
+
+A model could see or forge a dangerous tool name, a Supervisor/Reviewer could
+receive mutation or shell authority, a late MCP tool could silently widen an
+active role, or a denied call could consume Budget before authorization. Using
+Agent capabilities or user approval as grants would create additional privilege
+escalation paths. Treating denial as a tool body failure would also erase the
+control-state distinction.
+
+**Decision**
+
+Add an immutable `PermissionContext`, catalog-bound functional `ToolScope`, and
+detached `ScopedToolRegistry` snapshot. One predicate drives `list`, `find`,
+`resolve`, and `execute`; explicit deny wins and unknown/late tools fail closed.
+The captured Tool definitions also form an independent execution snapshot, so a
+same-name root replacement cannot change the dispatched body. The scope is
+bound to the exact AgentContext and TraceCollector. Providers in strict mode
+must be created through the scoped model-factory seam; AgentRuntime rejects
+unpaired model/registry combinations. AgentRuntime places Budget inside the
+scope so permission is evaluated before tool-call reservation and dispatch.
+Existing resource approvals may only narrow an allowed call.
+
+**Verification**
+
+Twenty-five offline tests cover deterministic serialization, four-role defaults,
+role ceilings, visibility/execution equivalence, zero-side-effect denial,
+unknown-tool separation, identity-linked denial facts, blocked Runtime closure,
+Trace fault isolation, Permission/Budget order, exact successful accounting,
+bidirectional model/scope pairing, actual catalog drift, same-name replacement,
+snapshot immutability, disposer ownership, legacy parity, and unchanged root
+ToolRegistry behavior. TypeScript checking and lint pass; the complete
+regression result is recorded in
+`docs/PHASE9.2.4_SCOPED_TOOL_PERMISSION_IMPLEMENTATION.md`.
+
+**Lesson**
+
+Authorization is an execution policy, not a prompt hint, capability label, or
+post-execution review. Visibility and dispatch must share one frozen predicate,
+and that predicate must run before accounting and every side effect.
+
+### Architecture Decision Register
+
+#### D011 - Runtime owns permission enforcement
+
+**Decision:** MiniCode Runtime is the authority that evaluates tool scope and
+enforces it immediately before Budget/tool dispatch. A future Supervisor may
+issue high-level policy, but it cannot execute a tool or override Runtime
+denial. Agent capabilities, plan requests, and legacy user approvals cannot
+expand the Runtime role ceiling.
+
+**Reason:** MiniCode alone owns the local Provider schema and the physical
+`ToolDefinition.run` boundary. Only an in-process pre-dispatch gate can prevent
+a fabricated name, concurrent execution, or a downstream approval from
+bypassing Agent-role isolation.
+
+**Consequence:** PermissionContext remains an immutable Runtime sidecar bound to
+AgentIdentity rather than mutable state inside AgentContext. Permission denial
+is a non-retryable `BLOCKED` control outcome and a bounded Runtime fact, not
+Evidence or `TOOL_FAILURE`.
+
+#### D012 - Tool visibility and execution enforcement must both exist
+
+**Decision:** A strict role uses one immutable scoped catalog for Provider
+`list()` visibility and Runtime `execute()` authorization. The Provider must be
+constructed after MCP hydration with that scoped registry; replacing only the
+Agent Loop registry after Provider construction is invalid.
+
+**Reason:** Schema filtering alone is bypassable by a forged call, while an
+execution-only gate still exposes disallowed capabilities and encourages bad
+calls. Current adapters retain their construction-time registry, so lifecycle
+ordering is part of the security contract.
+
+**Consequence:** Scoped registries reject mutation, deny unknown/late additions,
+return defensive lists, execute captured definitions, and do not own root
+disposers. A scoped model session and execution registry must remain paired in
+both directions. The default CLI remains on its unchanged legacy path until a
+separately reviewed rollout composes the scope before model construction.
+
+#### D013 - Permission denial is a typed blocking control outcome
+
+**Decision:** In a strict managed scope, authorization rejection throws the
+typed, non-retryable `PermissionDenied` control outcome. This supersedes the
+Phase 9 Runtime Design Spec section 7.3 recommendation to return a compatible
+failed `ToolResult`. The unscoped legacy ToolRegistry continues returning its
+existing ToolResult values.
+
+**Reason:** The stable Agent Loop classifies every `ToolResult { ok: false }` as
+ordinary tool failure and may continue the model loop. Without changing the
+kernel, that representation cannot preserve the required distinction between
+`PERMISSION_DENIED` and `TOOL_FAILURE` or close the open Tool/Run as `BLOCKED`.
+
+**Consequence:** A denied strict-scope call produces a structured permission
+Runtime fact, terminates that managed run as `BLOCKED`, and does not append a
+tool-result message for model recovery. This semantic applies only when callers
+explicitly opt into `ScopedToolRegistry`; default CLI and legacy Agent behavior
+remain unchanged.
+
+### Phase Status
+
+The implementation changes only new Runtime permission modules, Runtime exports,
+the shadow `AgentRuntime` composition, offline tests, and documentation.
+`runAgentTurn()`, default CLI/TTY, Tool implementations, legacy
+`PermissionManager`, MCP, Provider adapters, and Supervisor repository remain
+unchanged. Completion is gated on `npm run check`, 25/25 Permission tests, and
+the complete suite without reducing the 474-test baseline. All post-review
+gates passed: TypeScript check, lint, 25/25 Permission tests, and 76 suites /
+499/499 complete tests against the 75-suite / 474/474 baseline.
+
+## Phase 9.2.5 - Provider Registry and Model Router Foundation
+
+Date: 2026-09-21
+Scope: transport-independent Provider abstraction, deterministic model
+registry/lifecycle, explicit Router, and optional AgentRuntime composition
+
+### Problem Register
+
+#### P010 - Model Provider boundary
+
+**Problem**
+
+The Agent kernel already consumes `ModelAdapter`, but the CLI composition root
+directly chooses and constructs a concrete protocol adapter. Provider
+execution, model selection, configuration, tool-schema binding, HTTP retry,
+and process lifecycle therefore meet at one boundary with no model registry or
+explicit Agent-role route.
+
+**Context**
+
+Phase 9.2.1 established logical Agent model-routing identity, Phase 9.2.2 added
+identity-bound Runtime Trace, Phase 9.2.3 added authoritative Budget
+accounting, and Phase 9.2.4 added scoped Tool visibility/enforcement. The stable
+`runAgentTurn()` kernel, default CLI/TTY, real Provider adapters, Tool/MCP
+behavior, Budget, Permission, and Supervisor repository must remain unchanged.
+
+**Risk**
+
+If Provider and Router are one object, an execution adapter can silently choose
+another model, bypass role configuration, hide physical attempt identity, or
+amplify retries outside the Budget ledger. If Agent identity is reused as the
+actual model identity, logical routing intent can be mistaken for a physical
+Provider fact. Implicit discovery or "latest" resolution also makes replay and
+tests nondeterministic.
+
+**Decision**
+
+Introduce a Runtime-owned `BaseModelProvider`, deterministic
+`ProviderRegistry`, physical `ModelIdentity`, capability descriptor, and
+explicit-only `ModelRouter`. Provider executes the already selected model;
+Router selects; AgentRuntime decides when to invoke. Preserve logical and
+physical identities as distinct types and Trace fields. Add an opt-in
+`AgentRuntime.runRoutedTurn()` above the unchanged kernel while retaining the
+legacy adapter path.
+
+**Implementation**
+
+`src/runtime/provider/` contains validated immutable metadata, typed lookup and
+lifecycle errors, exact model/version resolution, explicit Agent-role
+bindings, a kernel-compatible routed adapter, and a deterministic offline mock
+Provider. Router-managed model events carry bounded actual Provider/model
+metadata. Existing `BudgetedModelAdapter` remains the accounting boundary and
+the Router never invents usage or price.
+
+**Verification**
+
+Sixteen offline tests cover identity/capability schemas, registration and
+lookup failures, exact explicit selection, mock request/stream execution,
+lifecycle, Runtime parity, Trace metadata, legacy absence semantics, Budget
+accounting, and unknown usage. TypeScript and lint pass; the full suite
+increased from 499/499 to 515/515 with no regression. Details are recorded in
+`docs/PHASE9.2.5_PROVIDER_REGISTRY_MODEL_ROUTER_FOUNDATION.md`.
+
+**Lesson**
+
+A Provider is an execution capability, not an Agent or a routing policy. Model
+selection must be explicit and observable before physical dispatch, while
+Provider-specific mechanics remain behind one narrow lifecycle-owned
+interface.
+
+### Architecture Decision Register
+
+#### D014 - Provider abstraction before real model integration
+
+**Decision:** Freeze and test the Provider/Registry/Router contracts with one
+deterministic offline Provider before adapting any real OpenAI-compatible,
+Anthropic-compatible, DeepSeek, Grok, Claude, or other Provider.
+
+**Reason:** Real network behavior, credentials, retry policies, streaming edge
+cases, and protocol-specific tool formats would otherwise obscure whether the
+ownership boundary itself is correct and could silently change default CLI
+behavior.
+
+**Consequence:** Existing real adapters and CLI selection remain untouched.
+The foundation proves metadata, lookup, lifecycle, routing, Runtime, Trace, and
+Budget composition only; a future real-Provider migration needs its own scope
+and regression gate.
+
+#### D015 - Router selects model, Provider executes model
+
+**Decision:** `ModelRouter` alone selects an explicitly configured physical
+model; `BaseModelProvider` executes that resolved model. `AgentRuntime` decides
+when a request occurs, `BudgetManager` accounts it, and Tool Permission remains
+independent.
+
+**Reason:** Combining selection and execution makes actual model identity,
+retry ownership, and Budget consumption ambiguous. An explicit selection
+boundary supplies deterministic replay and truthful Provider/model Trace
+metadata without giving a Provider governance authority.
+
+**Consequence:** There is no implicit default, model discovery, "latest"
+selection, fallback, price optimizer, or latency optimizer. Missing or
+ambiguous routes fail closed. Future Provider retry and Router fallback must
+each consume an attempt from the same root Budget before dispatch.
+
+### Phase Status
+
+The implementation changes only new Runtime Provider modules, the optional
+`AgentRuntime` routed facade, bounded internal model Trace metadata, Runtime
+exports, offline tests, and documentation. `runAgentTurn()`, default CLI/TTY,
+real Provider adapters, Tool/Permission/Budget behavior, MCP, Supervisor, and
+legacy direct model behavior remain unchanged. All gates passed: TypeScript,
+lint, 16/16 new tests, and 77 suites / 515/515 complete tests against the
+76-suite / 499/499 baseline.
+
+## Phase 9.2.6 - Runtime Invocation Contract Blocker Resolution
+
+Date: 2026-09-21
+Scope: Runtime invocation identity propagation and explicit model reservation
+settlement across AgentRuntime, Router, Provider, Budget, and Trace
+
+### Problem Register
+
+#### P012 - Runtime invocation context gap
+
+**Problem**
+
+Runtime modules individually passed their phase tests but lacked end-to-end
+execution identity propagation. `ProviderModelRequest` and the Mock Provider
+call log contained model/messages/tools only, while the Budget model adapter
+could not reach its release path after a Provider rejection.
+
+**Context**
+
+AgentRuntime already owned the authoritative AgentContext; Trace and Budget
+were independently bound to it. The Router selected an exact physical model,
+but no task/run/session/Agent correlation crossed its request boundary. Budget
+used a write-ahead reservation, then marked dispatch before entering the model
+adapter and conservatively committed every thrown outcome.
+
+**Impact**
+
+Provider calls could not be associated with task, run, session, and Agent
+identity. The composition gate also could not validate a real
+reserve/dispatch-failed/release lifecycle end to end.
+
+**Risk**
+
+Inferring identity from messages or a test closure would create an unverifiable
+second identity authority. Releasing every arbitrary Provider error would
+instead undercount work when a remote Provider accepted a billable request but
+the outcome became unknown.
+
+**Decision**
+
+Introduce a strict immutable RuntimeInvocationIdentity derived only by
+AgentRuntime, require Router and Provider requests to forward it, and reject a
+routed-adapter mismatch before Trace or Budget admission. Add a typed
+RuntimeInvocationDispatchError for the narrower case in which no
+accepted/billable result exists. Only that signal authorizes Budget release;
+ambiguous errors remain conservatively committed.
+
+**Implementation**
+
+`src/runtime/context/` defines identity serialization/matching and the explicit
+invocation state machine. AgentRuntime passes one identity through
+ExplicitModelRouter into ProviderModelRequest. MockModelProvider records it for
+request and streaming paths. BudgetedModelAdapter now separates Provider
+dispatch from commit, releases a definitive typed failure, keeps ambiguous
+settlement conservative, and leaves Tool accounting unchanged. RuntimeEvent v2
+keeps its existing flat equivalent identity fields instead of adding a second
+nested copy.
+
+**Verification**
+
+Twelve offline contract tests cover identity creation/round-trip, Router and
+Provider propagation, stream propagation, Trace equivalence, commit/release,
+ambiguous settlement, mismatch rejection, reconciliation, and legacy parity.
+TypeScript, lint, targeted tests, and the complete regression result are
+recorded in `docs/PHASE9.2.6_RUNTIME_INVOCATION_CONTRACT.md`.
+
+**Lesson**
+
+Passing isolated module tests does not prove a composition contract. Identity
+must cross the physical request boundary, and reservation rollback must depend
+on an explicit outcome classification rather than the mere presence of an
+exception.
+
+**Resolution Verification**
+
+The Runtime Foundation Composition Gate Retry V2 now exercises P012 through
+one real managed execution path. `AgentRuntime.runRoutedTurn()` derives the
+invocation identity, the explicit Router forwards it, the Registry resolves an
+exact model, and the Mock Provider records the same task/run/session/Agent
+values. The test does not inject identity at the Provider boundary. A negative
+case supplies a mismatched routed adapter and is rejected before Runtime Trace,
+TURN accounting, model reservation, or Provider dispatch.
+
+The same path verifies model reservation settlement rather than manipulating
+the ledger directly: success commits actual usage, a typed definitive dispatch
+failure releases, an ambiguous Provider error commits an estimate, and a
+Provider success followed by commit-store failure remains reserved for
+reconciliation. Replaying that unresolved operation is blocked without a
+second Provider dispatch. Permission-denied and Budget-exhausted Tool paths
+also prove that no unowned Tool reservation or release is fabricated.
+
+The focused Retry V2 composition suite passes 19/19 offline tests. TypeScript
+and lint pass, the seven related Runtime suites pass 117/117 tests, and the
+complete regression passes 79 suites / 546/546 tests against the 78-suite /
+527-test baseline. P012 is therefore resolved by composition-level evidence,
+not merely by isolated contract tests.
+
+### Architecture Decision Register
+
+#### D018 - Runtime invocation identity must propagate across model boundary
+
+**Decision:** AgentRuntime creates one immutable task/run/session/Agent
+projection and passes it through RoutedModelRequest into ProviderModelRequest.
+Router only validates/forwards it; Provider never generates or repairs it.
+AgentRuntime rejects a routed adapter whose recorded identity differs from its
+authoritative AgentContext.
+
+**Reason:** Only AgentRuntime owns all four identity dimensions. Without an
+explicit value at the Provider request boundary, Provider attempts cannot be
+correlated with the same Budget ledger and Runtime Trace without inference.
+
+**Consequence:** ProviderModelRequest is intentionally revised and the offline
+Mock records the identity. Trace retains the equivalent flat four fields to
+avoid duplicate truth. The identity is run-context correlation; per-call
+ordering remains Budget operation ID plus Trace sequence.
+
+#### D019 - Budget reservation requires explicit lifecycle ownership
+
+**Decision:** BudgetedModelAdapter owns each model reservation from acquisition
+through terminal settlement. A successful result commits; a typed definitive
+dispatch failure releases; an ambiguous error commits the estimate; settlement
+failure is surfaced for reconciliation. Router and Provider never mutate the
+Budget ledger.
+
+**Reason:** An unreachable release branch cannot prove atomic reservation
+lifecycle, while releasing every Provider error creates a budget-evasion path
+for requests whose remote outcome is unknown.
+
+**Consequence:** Invocation has explicit transient states
+`CREATED -> RESERVED -> DISPATCHING -> COMMITTED` or
+`DISPATCH_FAILED -> RELEASED`; the durable ledger remains unchanged at
+`RESERVED -> COMMITTED | RELEASED`. Future real Providers need an authenticated
+dispatch acknowledgement before claiming the release outcome.
+
+#### D020 - Runtime Foundation Composition Gate Passed
+
+**Decision:** Accept the Phase 9.2 Runtime Foundation Composition Gate after
+the offline harness proved Identity, Runtime Invocation Identity, Trace,
+Budget, scoped Tool Permission, Provider Registry, explicit Router, and Mock
+Provider through one real `AgentRuntime` execution path with Single Agent
+semantic parity.
+
+**Reason:** Passing isolated module tests did not prove cross-module identity,
+ordering, settlement, or failure semantics. The Retry V2 gate verifies those
+boundaries without bypassing Router, scoped execution, Budget accounting, or
+Runtime Trace.
+
+**Consequence:** The composition-verified facade and contracts are eligible for
+a separate Git baseline freeze decision. This decision alone does not commit
+the corpus, migrate default CLI/TTY, implement a real Provider, claim physical
+retry visibility, add Supervisor transport, or convert Runtime Trace into
+Evidence.
+
+### Phase Status
+
+The blocker-resolution implementation is confined to the new Runtime context
+contract, routed Provider request metadata, Mock Provider observability, the
+managed model Budget adapter, offline tests, and documentation. It does not
+change `runAgentTurn()`, default CLI/TTY, Tool implementations, Permission,
+MCP, Supervisor, or any real Provider. Completion is gated on TypeScript,
+12/12 invocation tests, and the full suite without reducing the 515-test
+baseline.
+
+All gates passed: TypeScript check, lint, 12/12 focused invocation-contract
+tests, and 78 suites / 527/527 complete tests against the 77-suite / 515/515
+baseline. The two blockers are resolved and the Runtime Foundation Composition
+Gate Retry V2 subsequently passed 19/19 focused tests, 117/117 related Runtime
+tests, and 79 suites / 546/546 complete tests. Phase 9.2 is ready for the
+separate D021 Git baseline freeze with no unresolved P0/P1 blocker.
+
+## Phase 9.2 Runtime Foundation Freeze
+
+Date: 2026-09-21
+Scope: inventory, audit, regression verification, and Git baseline freeze for
+the complete Phase 9.1/9.2 corpus
+
+### Architecture Decision Register
+
+#### D021 - Phase 9.2 Runtime Foundation Frozen
+
+**Context**
+
+D020 proves that the Runtime Foundation modules compose correctly through one
+real offline AgentRuntime path. The implementation, tests, fixtures, and design
+records nevertheless remained untracked, so the passing composition state was
+not yet a stable Git baseline for real multi-model work.
+
+**Decision**
+
+Freeze the reviewed Phase 9.1 architecture and Integration Contract together
+with the complete Phase 9.2 Runtime Foundation into one ordinary Git commit.
+D020 remains the composition-gate decision; D021 is the distinct decision that
+the verified corpus is complete, audited, and suitable as a repository
+baseline.
+
+**Included Scope**
+
+- Contract V1 schemas, semantics, golden fixtures, and offline tests;
+- Identity and AgentContext;
+- Runtime Trace and legacy dual write;
+- Budget grants, ledger, reservations, settlement, and accounting facts;
+- scoped Tool visibility and execution enforcement;
+- Provider abstraction, Registry, explicit Router, and Mock Provider;
+- RuntimeInvocationIdentity and invocation lifecycle semantics;
+- the Runtime Foundation composition harness, 19-test gate, and all Phase 9
+  architecture, implementation, and freeze documentation.
+
+**Verification**
+
+The pre-freeze corpus passed TypeScript, lint, the 19/19 focused composition
+gate, 117/117 related Runtime tests, and the complete 79-suite / 546/546
+regression. The freeze workflow additionally requires the same check, lint,
+and complete suite from the exact staged corpus and after commit, plus staged
+diff, secret, generated-file, repository-status, and Supervisor-state audits.
+
+**Known Deferred Risks**
+
+Unbounded in-memory Trace collection, legacy Multi-Agent/Planner Trace
+migration, a production crash-durable Budget store, physical Provider retry
+visibility, pricing, unified latency, detailed Runtime termination reason,
+dynamic routing, retry/fallback, Artifact storage, and Supervisor transport
+remain deferred P2 work. They are not claimed by this freeze.
+
+**Next Phase**
+
+Once the freeze commit and post-commit regression are complete with no
+unresolved P0/P1, the sole next phase is
+`PHASE9.3_REAL_MULTI_MODEL_RUNTIME`.

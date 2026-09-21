@@ -1,0 +1,12 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-child-001",
+  "session_id": "session-phase9-001",
+  "agent": {
+    "agent_id": "agent-executor-001",
+    "agent_role": "EXECUTOR"
+  },
+  "review_id": "review-phase9-001",
+  "parent_run_id": "run-phase9-001"
+}

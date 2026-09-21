@@ -1,0 +1,25 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "revision_id": "revision-sealed-child-001",
+  "parent_review_id": "review-phase9-002",
+  "task_id": "task-phase9-001",
+  "source_run_id": "run-phase9-001",
+  "source_review_stage": "REVISION_REVIEW",
+  "revision_no": 2,
+  "source_seal_state": "SEALED",
+  "continuation_mode": "CREATE_CHILD_RUN",
+  "revision_reason": "A correction is requested after the source run was sealed.",
+  "required_changes": [
+    "Create a child run without modifying the sealed parent."
+  ],
+  "required_evidence": [
+    {
+      "criterion_id": "criterion-parent-integrity",
+      "kind": "GENERATED_REPORT",
+      "description": "Child provenance report containing the verified parent seal digest."
+    }
+  ],
+  "budget_grant_id": "grant-sealed-child-001",
+  "parent_seal_digest": "4444444444444444444444444444444444444444444444444444444444444444",
+  "created_at": "2026-09-20T02:00:00.000Z"
+}

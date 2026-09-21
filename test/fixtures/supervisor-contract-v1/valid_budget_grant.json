@@ -1,0 +1,50 @@
+{
+  "schema_version": "minicode-supervisor-integration/v1",
+  "grant_id": "grant-initial-001",
+  "root_grant_id": "root-grant-phase9-001",
+  "allocation_sequence": 0,
+  "task_id": "task-phase9-001",
+  "run_id": "run-phase9-001",
+  "scope": "INITIAL_EXECUTION",
+  "revision_no": 0,
+  "issued_by": "SUPERVISOR",
+  "accounting_owner": "MINICODE_RUNTIME",
+  "issued_at": "2026-09-20T00:00:00.000Z",
+  "deadline": "2026-09-20T02:00:00.000Z",
+  "allocated_before": {
+    "turns": 0,
+    "tool_calls": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_amount_micros": 0,
+    "provider_attempts": 0,
+    "agent_attempts": 0,
+    "revisions": 0
+  },
+  "root_limits": {
+    "max_turns": 16,
+    "max_tool_calls": 32,
+    "max_input_tokens": 20000,
+    "max_output_tokens": 8000,
+    "max_cost": {
+      "currency": "USD",
+      "amount_micros": 500000
+    },
+    "max_provider_attempts": 8,
+    "max_agent_attempts": 4,
+    "max_revisions": 4
+  },
+  "limits": {
+    "max_turns": 8,
+    "max_tool_calls": 16,
+    "max_input_tokens": 10000,
+    "max_output_tokens": 4000,
+    "max_cost": {
+      "currency": "USD",
+      "amount_micros": 250000
+    },
+    "max_provider_attempts": 4,
+    "max_agent_attempts": 2,
+    "max_revisions": 2
+  }
+}
