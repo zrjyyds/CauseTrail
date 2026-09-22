@@ -39,6 +39,7 @@ export {
   getRuntimeInvocationIdentity,
   ExplicitModelRouter,
   MockModelProvider,
+  LegacyModelAdapterProvider,
 } from './provider/index.js'
 export type {
   ModelIdentity as ProviderModelIdentity,
@@ -58,4 +59,6 @@ export type {
   RuntimeInvocationBoundModelAdapter,
   MockModelProviderOptions,
   MockProviderCall,
+  LegacyModelAdapterFactoryInput,
+  LegacyModelAdapterProviderOptions,
 } from './provider/index.js'

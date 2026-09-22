@@ -1115,3 +1115,49 @@ scope.
 ### Next Phase
 
 `PHASE9.3.1_COMPATIBILITY_ADAPTER`
+
+## Phase 9.3.1 - Compatibility Adapter Closure
+
+Date: 2026-09-22
+Scope: offline compatibility boundary, managed Runtime composition, typed
+failure semantics, route-to-context propagation, regression repair, and formal
+closure. No real network E2E or default CLI migration.
+
+### Implementation
+
+Introduced `LegacyModelAdapterProvider` as the minimum safe bridge from the
+frozen `BaseModelProvider` contract to legacy `ModelAdapter` instances. The
+bridge binds physical model identity, exposes descriptor-only scoped tool
+visibility, keeps `RuntimeInvocationIdentity` out of prompts, preserves usage,
+adapts text deltas to Provider stream events, classifies lifecycle failures,
+and supports idempotent disposal. `AgentRuntime.runRoutedTurn()` now forwards
+the route-selected physical model id into context preparation.
+
+### D023 - Phase 9.3.1 Offline Compatibility Adapter Accepted
+
+**Decision:** Accept the bounded offline compatibility layer and managed
+composition tests as ready for a separate freeze commit.
+
+**Problem encountered:** Initial full regression produced 79 suites / 547 tests
+/ 546 pass / 1 fail because the new compatibility test imported
+`createModelIdentity`, which is not a public export of `src/runtime/index.ts`.
+
+**Classification and fix:** `TEST_BUG`; changed the test to use the existing
+public alias `createProviderModelIdentity`. No production assertion or behavior
+was weakened.
+
+**Verification:** Targeted compatibility test 8/8, relevant Phase 9.3.1 tests
+55/55, TypeScript check PASS, lint PASS, and full regression 80 suites / 554
+tests / 554 pass / 0 fail.
+
+**Boundary:** Physical provider retries remain conservative `LOGICAL_PARTIAL`
+accounting and the default real CLI remains unchanged. These are explicit
+deferred real-provider concerns, not claims of E2E certification.
+
+### Gate Decision
+
+`PHASE9.3.1_PASS_READY_FOR_REAL_PROVIDER_E2E`
+
+Current Status: `READY_FOR_FREEZE`
+
+Next Exact Action: `PHASE9.3.1_FREEZE_COMMIT`

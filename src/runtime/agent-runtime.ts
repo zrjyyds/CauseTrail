@@ -123,11 +123,24 @@ export class AgentRuntime {
         'ModelRouter returned an adapter without Runtime invocation identity',
       )
     }
+    const routedModelIdentity = getProviderModelIdentity(model)
+    if (!routedModelIdentity) {
+      throw new TypeError(
+        'ModelRouter returned an adapter without physical model identity',
+      )
+    }
     assertRuntimeInvocationIdentityMatchesAgentContext(
       routedInvocationIdentity,
       this.context,
     )
-    return this.runTurn({ ...args, model }, options)
+    return this.runTurn({
+      ...args,
+      model,
+      // Route selection is authoritative for context preparation. Callers do
+      // not need to duplicate modelName and cannot accidentally compact for a
+      // different model than the Provider request.
+      modelName: routedModelIdentity.model_id,
+    }, options)
   }
 
   async runTurn(

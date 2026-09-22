@@ -23,6 +23,10 @@ export type RuntimeInvocationLifecycleSnapshot = Readonly<{
   reservation_id?: string
 }>
 
+export type RuntimeInvocationDispatchFailureKind =
+  | 'DEFINITIVE_PRE_DISPATCH_FAILURE'
+  | 'EXPLICIT_DISPATCH_FAILURE'
+
 /**
  * Provider signal that no accepted/billable model result exists. Budget may
  * release only this definitive failure; ambiguous failures stay conservative.
@@ -31,13 +35,44 @@ export class RuntimeInvocationDispatchError extends Error {
   readonly code = 'RUNTIME_INVOCATION_DISPATCH_FAILED'
   readonly budget_disposition = 'RELEASE' as const
   readonly invocation_identity: RuntimeInvocationIdentity
+  readonly failure_kind: RuntimeInvocationDispatchFailureKind
 
   constructor(
     identity: RuntimeInvocationIdentity,
     message = 'Runtime model invocation dispatch failed',
+    failureKind: RuntimeInvocationDispatchFailureKind = 'EXPLICIT_DISPATCH_FAILURE',
   ) {
     super(message)
     this.name = 'RuntimeInvocationDispatchError'
+    this.invocation_identity = createRuntimeInvocationIdentity(identity)
+    this.failure_kind = failureKind
+  }
+}
+
+/** Adapter construction failed before any provider request could be sent. */
+export class RuntimeInvocationPreDispatchError extends RuntimeInvocationDispatchError {
+  constructor(
+    identity: RuntimeInvocationIdentity,
+    message = 'Runtime model invocation failed before dispatch',
+  ) {
+    super(identity, message, 'DEFINITIVE_PRE_DISPATCH_FAILURE')
+    this.name = 'RuntimeInvocationPreDispatchError'
+  }
+}
+
+/** The provider boundary was entered, but acceptance or billing is unknown. */
+export class RuntimeInvocationAmbiguousError extends Error {
+  readonly code = 'RUNTIME_INVOCATION_AMBIGUOUS_FAILURE'
+  readonly budget_disposition = 'COMMIT_ESTIMATED' as const
+  readonly invocation_identity: RuntimeInvocationIdentity
+
+  constructor(
+    identity: RuntimeInvocationIdentity,
+    message = 'Runtime model invocation outcome is ambiguous',
+    options?: { cause?: unknown },
+  ) {
+    super(message, options)
+    this.name = 'RuntimeInvocationAmbiguousError'
     this.invocation_identity = createRuntimeInvocationIdentity(identity)
   }
 }
