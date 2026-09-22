@@ -1076,3 +1076,42 @@ remain deferred P2 work. They are not claimed by this freeze.
 Once the freeze commit and post-commit regression are complete with no
 unresolved P0/P1, the sole next phase is
 `PHASE9.3_REAL_MULTI_MODEL_RUNTIME`.
+
+## Phase 9.3.0 - Real Provider Integration Audit Closure
+
+Date: 2026-09-22
+Scope: bounded recovery, required-source revalidation, formal audit closure,
+and compatibility-adapter handoff only. No production Provider implementation.
+
+### Recovery and Verification
+
+- Recovered the prior audit from the durable findings artifact after the formal
+  audit document was confirmed absent.
+- Revalidated 20 REQUIRED source files and 7 REQUIRED test files.
+- No OPTIONAL or EXCLUDED module was used; no real network E2E was claimed.
+- Finding counts: P0 = 0, P1 = 5, P2 = 5, P3 = 1.
+
+### D022 - Phase 9.3 Real Provider Integration Uses a Compatibility Layer Over Existing ModelAdapter/Protocol Implementations
+
+**Decision:** Do not rewrite existing HTTP/SSE protocol adapters. Introduce a
+compatibility boundary between the frozen `BaseModelProvider` contract and the
+legacy `ModelAdapter` / existing real protocol adapters.
+
+**Reason:** The existing adapters already own protocol payload, response,
+stream, and tool-schema mechanics, while Phase 9.2 owns Provider identity,
+Router selection, Runtime invocation identity, Budget, Permission, and Trace
+semantics. Direct wiring would lose those Runtime guarantees.
+
+**Consequence:** Phase 9.3.1 is limited to an offline compatibility adapter,
+request/response/usage/error/lifecycle mapping, identity and context metadata
+preservation, and composition tests. Default real CLI behavior, real network
+E2E, dynamic fallback, pricing, Supervisor, Multi-Agent, and UI remain out of
+scope.
+
+### Gate Decision
+
+`PHASE9.3.0_AUDIT_PASS_READY_FOR_COMPATIBILITY_ADAPTER`
+
+### Next Phase
+
+`PHASE9.3.1_COMPATIBILITY_ADAPTER`
