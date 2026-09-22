@@ -29,12 +29,21 @@ export type ModelIdentity = Readonly<z.infer<typeof ModelIdentitySchema>>
 
 export const ModelCapabilitySchema = z.object({
   chat: z.boolean(),
-  stream: z.boolean(),
+  /** `stream` is the Phase 9.2 name; `streaming` is the Universal alias. */
+  stream: z.boolean().optional(),
+  /** Optional Universal Provider alias; legacy callers may omit it. */
+  streaming: z.boolean().optional(),
   tool_calling: z.boolean(),
   vision: z.boolean(),
   /** `null` is an explicit unknown value; Runtime never invents a limit. */
   context_window: z.number().int().positive().nullable(),
-}).strict()
+  reasoning: z.boolean().optional(),
+  json_mode: z.boolean().optional(),
+  structured_output: z.boolean().optional(),
+}).strict().refine(
+  value => value.stream !== undefined || value.streaming !== undefined,
+  'Either stream or streaming must be provided',
+)
 
 export type ModelCapability = Readonly<z.infer<typeof ModelCapabilitySchema>>
 
@@ -81,12 +90,19 @@ export function deserializeModelIdentity(serialized: string): ModelIdentity {
 
 export function createModelCapability(input: ModelCapability): ModelCapability {
   const value = ModelCapabilitySchema.parse(input)
+  const stream = value.stream ?? value.streaming
   return Object.freeze({
     chat: value.chat,
-    stream: value.stream,
+    stream,
+    streaming: value.streaming ?? stream,
     tool_calling: value.tool_calling,
     vision: value.vision,
     context_window: value.context_window,
+    ...(value.reasoning === undefined ? {} : { reasoning: value.reasoning }),
+    ...(value.json_mode === undefined ? {} : { json_mode: value.json_mode }),
+    ...(value.structured_output === undefined
+      ? {}
+      : { structured_output: value.structured_output }),
   })
 }
 

@@ -14,6 +14,10 @@ import {
   type ModelIdentity,
   type ModelRegistration,
 } from './model-types.js'
+import {
+  providerResponseFromAgentStep,
+  type ProviderModelResponse,
+} from './provider-response.js'
 
 export type ProviderMetadata = Readonly<{
   provider_id: string
@@ -28,6 +32,20 @@ export type ProviderToolDescriptor = Readonly<{
   input_schema: Readonly<Record<string, unknown>>
 }>
 
+export type ProviderResponseFormat = Readonly<
+  | { type: 'text' }
+  | { type: 'json_object' }
+  | { type: 'json_schema'; json_schema: Readonly<Record<string, unknown>> }
+>
+
+export type ProviderModelOptions = Readonly<{
+  temperature?: number
+  max_tokens?: number
+  response_format?: ProviderResponseFormat
+  json_mode?: boolean
+  reasoning?: Readonly<Record<string, unknown>>
+}>
+
 export type ProviderModelRequest = Readonly<{
   model: ModelIdentity
   messages: readonly ChatMessage[]
@@ -35,6 +53,10 @@ export type ProviderModelRequest = Readonly<{
   tools: readonly ProviderToolDescriptor[]
   /** Runtime-owned correlation; Provider must preserve and never generate it. */
   invocation_identity: RuntimeInvocationIdentity
+  /** Optional protocol options; omitted for legacy requests. */
+  stream?: boolean
+  options?: ProviderModelOptions
+  metadata?: Readonly<Record<string, unknown>>
 }>
 
 export type ModelStreamEvent = Readonly<
@@ -44,6 +66,17 @@ export type ModelStreamEvent = Readonly<
 
 export abstract class BaseModelProvider {
   abstract request(request: ProviderModelRequest): Promise<AgentStep>
+
+  /** Normalized response boundary for Universal Provider implementations. */
+  async requestResponse(
+    request: ProviderModelRequest,
+  ): Promise<ProviderModelResponse> {
+    return providerResponseFromAgentStep(
+      await this.request(request),
+      request.model,
+      request.metadata,
+    )
+  }
 
   abstract stream(request: ProviderModelRequest): AsyncIterable<ModelStreamEvent>
 
@@ -81,6 +114,58 @@ function deepFreeze<T>(value: T): T {
     deepFreeze(child)
   }
   return Object.freeze(value)
+}
+
+function cloneObject(
+  value: Readonly<Record<string, unknown>>,
+  field: string,
+): Readonly<Record<string, unknown>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError(`${field} must be an object`)
+  }
+  return deepFreeze(structuredClone(value))
+}
+
+function normalizeOptions(
+  input: ProviderModelOptions,
+): ProviderModelOptions {
+  if (
+    input.temperature !== undefined
+    && (!Number.isFinite(input.temperature) || input.temperature < 0)
+  ) {
+    throw new TypeError('options.temperature must be a non-negative number')
+  }
+  if (
+    input.max_tokens !== undefined
+    && (!Number.isInteger(input.max_tokens) || input.max_tokens <= 0)
+  ) {
+    throw new TypeError('options.max_tokens must be a positive integer')
+  }
+  if (input.json_mode !== undefined && typeof input.json_mode !== 'boolean') {
+    throw new TypeError('options.json_mode must be a boolean')
+  }
+  if (input.response_format !== undefined) {
+    if (
+      typeof input.response_format !== 'object'
+      || input.response_format === null
+      || typeof input.response_format.type !== 'string'
+      || !['text', 'json_object', 'json_schema'].includes(input.response_format.type)
+    ) {
+      throw new TypeError('options.response_format is invalid')
+    }
+    if (
+      input.response_format.type === 'json_schema'
+      && (typeof input.response_format.json_schema !== 'object'
+        || input.response_format.json_schema === null
+        || Array.isArray(input.response_format.json_schema))
+    ) {
+      throw new TypeError('options.response_format.json_schema must be an object')
+    }
+  }
+  if (input.reasoning !== undefined) {
+    cloneObject(input.reasoning, 'options.reasoning')
+  }
+  return deepFreeze(structuredClone(input))
 }
 
 export function createProviderToolDescriptor(
@@ -129,6 +214,9 @@ export function createProviderMetadata(input: ProviderMetadata): ProviderMetadat
 export function createProviderModelRequest(
   input: ProviderModelRequest,
 ): ProviderModelRequest {
+  if (input.stream !== undefined && typeof input.stream !== 'boolean') {
+    throw new TypeError('stream must be a boolean when provided')
+  }
   return Object.freeze({
     model: createModelIdentity(input.model),
     messages: deepFreeze(structuredClone(input.messages)),
@@ -136,5 +224,12 @@ export function createProviderModelRequest(
     invocation_identity: createRuntimeInvocationIdentity(
       input.invocation_identity,
     ),
+    ...(input.stream === undefined ? {} : { stream: input.stream }),
+    ...(input.options === undefined
+      ? {}
+      : { options: normalizeOptions(input.options) }),
+    ...(input.metadata === undefined
+      ? {}
+      : { metadata: cloneObject(input.metadata, 'metadata') }),
   })
 }

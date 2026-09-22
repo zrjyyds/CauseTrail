@@ -1161,3 +1161,44 @@ deferred real-provider concerns, not claims of E2E certification.
 Current Status: `READY_FOR_FREEZE`
 
 Next Exact Action: `PHASE9.3.1_FREEZE_COMMIT`
+
+## Phase 9.3.2.2 - Universal Provider Template Implementation
+
+Starting HEAD: `5c031cca7ab0dd5b886714110ca845938fc19fb1`
+
+### Implementation
+
+Implemented the reusable Provider-layer foundation:
+
+- `ProviderModelRequest` options and metadata extension;
+- `ProviderModelResponse` normalization boundary;
+- Model Capability Registry;
+- Provider Configuration Registry foundation;
+- `ModelChunk` stream abstraction;
+- typed Provider Error taxonomy.
+
+### Verification
+
+The implementation preserved missing usage as unknown and did not invent cost,
+request identifiers, or physical retry counts. Runtime governance remains the
+owner of Identity, Trace, Budget, Permission, and lifecycle coordination.
+The full regression passed 86 suites / 594 tests / 594 pass / 0 fail, with
+check and lint passing.
+
+### D024 - Universal Provider Template as the Common Integration Boundary
+
+**Decision:** Treat the Universal Provider Template as the common Provider
+integration boundary. Use configuration-driven OpenAI-compatible adapters where
+wire protocols are compatible; use native adapters only when the wire protocol
+genuinely differs.
+
+**Reason:** Provider-specific protocol differences must remain below the
+Runtime governance boundary so that model additions do not duplicate or weaken
+AgentRuntime Identity, Trace, Budget, Permission, or lifecycle semantics.
+
+**Consequence:** This foundation does not validate DeepSeek, GPT, Claude, or
+Grok. Real Provider certification remains a separate integration phase.
+
+### Gate
+
+`READY_FOR_SINGLE_PROVIDER_INTEGRATION`
