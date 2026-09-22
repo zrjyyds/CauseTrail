@@ -32,6 +32,18 @@ export type ProviderConfigurationModel =
       limits?: ModelLimits
     }>
 
+export type ProviderConfigurationOptions = Readonly<{
+  request_timeout_ms?: number
+  max_output_tokens?: number
+  max_retries?: number
+  temperature?: number
+  response_format?: Readonly<Record<string, unknown>>
+  stream?: boolean
+  stream_include_usage?: boolean
+  stream_tool_call_id_prefix?: string
+  chat_completions_path?: string
+}>
+
 export type ProviderConfiguration = Readonly<{
   provider_id: string
   type: ProviderConfigurationType
@@ -39,6 +51,7 @@ export type ProviderConfiguration = Readonly<{
   /** Reference only, never a secret value. Examples: env:KEY or secret:ref. */
   auth_reference: string
   models: readonly ProviderConfigurationModel[]
+  options?: ProviderConfigurationOptions
 }>
 
 const AuthReferenceSchema = z
@@ -54,6 +67,17 @@ const ProviderConfigurationSchema = z.object({
   base_url: z.string().url(),
   auth_reference: AuthReferenceSchema,
   models: z.array(z.unknown()).min(1),
+  options: z.object({
+    request_timeout_ms: z.number().int().positive().optional(),
+    max_output_tokens: z.number().int().positive().optional(),
+    max_retries: z.number().int().nonnegative().optional(),
+    temperature: z.number().finite().nonnegative().optional(),
+    response_format: z.record(z.string(), z.unknown()).optional(),
+    stream: z.boolean().optional(),
+    stream_include_usage: z.boolean().optional(),
+    stream_tool_call_id_prefix: z.string().min(1).max(128).optional(),
+    chat_completions_path: z.string().regex(/^\/[A-Za-z0-9._~!$&'()*+,;=:@%\/-]*$/).optional(),
+  }).strict().optional(),
 }).strict()
 
 function deepFreeze<T>(value: T): T {
@@ -116,6 +140,9 @@ export function createProviderConfiguration(
       base_url: value.base_url,
       auth_reference: value.auth_reference,
       models: Object.freeze(models),
+      ...(value.options === undefined
+        ? {}
+        : { options: deepFreeze(structuredClone(value.options)) }),
     })
   } catch (error) {
     if (error instanceof ProviderConfigurationError) {

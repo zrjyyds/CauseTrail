@@ -34,10 +34,14 @@ export type ResolvedRealAgentConfig = {
   model: string
   requestTimeoutMs: number
   maxOutputTokens: number
+  temperature?: number
+  responseFormat?: Record<string, unknown>
   maxRetries: number
   stream: boolean
   streamIncludeUsage: boolean
   streamToolCallIdPrefix?: string
+  /** Optional protocol endpoint override; legacy defaults remain unchanged. */
+  chatCompletionsPath?: string
   mcpServers: RealAgentConfig['mcpServers']
   sourcePath: string
 }

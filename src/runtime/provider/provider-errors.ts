@@ -185,6 +185,16 @@ export class MissingCredentialReferenceError extends ProviderConfigurationError 
   }
 }
 
+export class MissingProviderCredentialError extends AuthenticationError {
+  constructor(providerId: string) {
+    super(`Provider credential is unavailable: ${providerId}`, {
+      classification: 'AUTHENTICATION',
+      retryable: false,
+    })
+    this.name = 'MissingProviderCredentialError'
+  }
+}
+
 function statusOf(error: unknown): number | undefined {
   if (typeof error !== 'object' || error === null || !('status' in error)) {
     return undefined

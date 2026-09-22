@@ -26,6 +26,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, Math.max(0, ms)))
 }
 
+function providerEndpoint(baseUrl: string, path: string): string {
+  const base = baseUrl.replace(/\/$/, '')
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`
+}
+
 function retryDelayMs(attempt: number): number {
   return Math.min(500 * Math.pow(2, attempt), 5000)
 }
@@ -103,6 +108,16 @@ function extractProviderError(data: unknown, status: number): string {
     }
   }
   return `Model request failed: ${status}`
+}
+
+function providerHttpError(data: unknown, status: number): Error {
+  const error = new Error(extractProviderError(data, status))
+  Object.defineProperty(error, 'status', {
+    value: status,
+    enumerable: false,
+    configurable: true,
+  })
+  return error
 }
 
 async function postJsonWithRetries(args: {
@@ -281,7 +296,7 @@ export class AnthropicMessagesRealAdapter implements ModelAdapter {
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
     })
-    if (!response.ok) throw new Error(extractProviderError(response.data, response.status))
+    if (!response.ok) throw providerHttpError(response.data, response.status)
     const data = response.data as { content?: AnthropicBlock[]; stop_reason?: string; usage?: unknown }
     const textParts: string[] = []
     const toolCalls: ToolCall[] = []
@@ -345,6 +360,13 @@ function toOpenAiChatMessages(messages: ChatMessage[]): JsonObject[] {
   return converted
 }
 
+function openAiGenerationOptions(config: ResolvedRealAgentConfig): JsonObject {
+  return {
+    ...(config.temperature === undefined ? {} : { temperature: config.temperature }),
+    ...(config.responseFormat === undefined ? {} : { response_format: config.responseFormat }),
+  }
+}
+
 export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
   private readonly fetchImpl: FetchLike
   private readonly sleepImpl: (ms: number) => Promise<void>
@@ -358,7 +380,10 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
     if (this.options.config.stream) return this.nextStream(messages, options)
 
     const response = await postJsonWithRetries({
-      url: `${this.options.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`,
+      url: providerEndpoint(
+        this.options.config.baseUrl,
+        this.options.config.chatCompletionsPath ?? '/v1/chat/completions',
+      ),
       headers: {
         'content-type': 'application/json',
         Authorization: `Bearer ${this.options.config.apiKey}`,
@@ -368,13 +393,14 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
         messages: toOpenAiChatMessages(messages),
         tools: openAiToolDefinitions(this.options.tools),
         max_tokens: this.options.config.maxOutputTokens,
+        ...openAiGenerationOptions(this.options.config),
       },
       timeoutMs: this.options.config.requestTimeoutMs,
       maxRetries: this.options.config.maxRetries,
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
     })
-    if (!response.ok) throw new Error(extractProviderError(response.data, response.status))
+    if (!response.ok) throw providerHttpError(response.data, response.status)
     const data = response.data as { choices?: Array<{ finish_reason?: string; message?: JsonObject }>; usage?: unknown }
     const choice = data.choices?.[0]
     const message = choice?.message ?? {}
@@ -411,6 +437,7 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
       tools: openAiToolDefinitions(this.options.tools),
       max_tokens: this.options.config.maxOutputTokens,
       stream: true,
+      ...openAiGenerationOptions(this.options.config),
     }
     if (this.options.config.streamIncludeUsage) {
       body.stream_options = { include_usage: true }
@@ -419,7 +446,10 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), this.options.config.requestTimeoutMs)
     try {
-      const response = await this.fetchImpl(`${this.options.config.baseUrl.replace(/\/$/, '')}/v1/chat/completions`, {
+      const response = await this.fetchImpl(providerEndpoint(
+        this.options.config.baseUrl,
+        this.options.config.chatCompletionsPath ?? '/v1/chat/completions',
+      ), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -609,7 +639,7 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
     })
-    if (!response.ok) throw new Error(extractProviderError(response.data, response.status))
+    if (!response.ok) throw providerHttpError(response.data, response.status)
     const data = response.data as { output?: JsonObject[]; status?: string; usage?: unknown }
     const textParts: string[] = []
     const toolCalls: ToolCall[] = []

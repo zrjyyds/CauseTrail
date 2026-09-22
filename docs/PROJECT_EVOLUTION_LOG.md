@@ -1202,3 +1202,44 @@ Grok. Real Provider certification remains a separate integration phase.
 ### Gate
 
 `READY_FOR_SINGLE_PROVIDER_INTEGRATION`
+
+## Phase 9.3.3 - Single Provider DeepSeek Integration
+
+Starting HEAD: `68f1e1fe9ccd9bbb7eca65b17737916317f346e0`
+
+### Implementation and Real E2E
+
+Completed the first real validation of the configuration-driven
+Universal/OpenAI-compatible Provider path using DeepSeek. The managed request
+traversed the AgentRuntime, ExplicitModelRouter, ProviderRegistry,
+OpenAICompatibleProvider, LegacyModelAdapterProvider, and existing OpenAI Chat
+Completions adapter.
+
+Verification passed for:
+
+- DeepSeek OpenAI-compatible provider path;
+- physical model identity and RuntimeInvocationIdentity;
+- Trace completeness;
+- Budget settlement (`COMMITTED`, `ACTUAL`);
+- actual provider usage (37 input, 18 output, 55 total tokens).
+
+The single request used `deepseek-flash`, `POST /chat/completions`,
+`stream=false`, empty tools, no fallback, and no retry. Real tool calling and
+real streaming remain untested.
+
+### D025 - Provider Discovery Capability Boundary
+
+**Decision:** Model discovery is an optional Provider capability. Runtime
+requires configured model execution, not universal discovery.
+
+**Reason:** A compatible Provider can validate a configured model directly via
+its request protocol. `/models` discovery is useful as an optional diagnostic,
+but must not be a mandatory Universal Provider contract or Runtime gate.
+
+**Consequence:** Provider integrations may use configuration-driven model
+selection while preserving the Runtime governance boundary for Identity,
+Trace, Budget, Permission, and lifecycle coordination.
+
+### Gate
+
+`PHASE9.3.3_PASS_READY_FOR_FREEZE`

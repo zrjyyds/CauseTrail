@@ -35,6 +35,8 @@ import { ProviderRegistryDisposedError, UnknownModelError } from './provider-err
 export type LegacyModelAdapterFactoryInput = Readonly<{
   model: ModelIdentity
   tools: ToolRegistry
+  /** Optional request envelope for protocol-specific option mapping. */
+  request?: ProviderModelRequest
 }>
 
 export type LegacyModelAdapterBinding = ModelAdapter & Readonly<{
@@ -190,6 +192,7 @@ export class LegacyModelAdapterProvider extends BaseModelProvider {
       const adapter = this.options.createAdapter({
         model: createModelIdentity(request.model),
         tools,
+        request,
       })
       if (typeof adapter !== 'object' || adapter === null || typeof adapter.next !== 'function') {
         throw new TypeError('Legacy adapter factory must return a ModelAdapter')
