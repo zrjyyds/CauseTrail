@@ -1243,3 +1243,120 @@ Trace, Budget, Permission, and lifecycle coordination.
 ### Gate
 
 `PHASE9.3.3_PASS_READY_FOR_FREEZE`
+
+## Phase 9.3.4.2 - Second Provider OpenAI Official API Real E2E
+
+Date: 2026-09-27
+
+The credential presence check passed without exposing the credential. One
+managed request was configured for provider `openai`, model `gpt-4.1-mini`,
+`https://api.openai.com/v1/chat/completions`, `stream=false`, empty tools, and
+zero provider retries. The request reached the existing AgentRuntime,
+ExplicitModelRouter, ProviderRegistry, and OpenAICompatibleProvider path.
+
+The official API connection timed out before an HTTP response. DNS resolved,
+but TCP/HTTPS connection establishment to `api.openai.com:443` timed out in the
+execution environment; a direct curl control probe reproduced the timeout.
+No `/models` discovery, fallback, retry, stream, or tool call was used. The
+OpenAI result is therefore `BLOCKED_EXTERNAL_ENVIRONMENT` with blocker
+`OPENAI_NETWORK_CONNECT_TIMEOUT`; usage remains `UNKNOWN` and no freeze gate is
+claimed. DeepSeek remains `PASS` from Phase 9.3.3.
+
+Detailed evidence is recorded in
+`docs/PHASE9.3.4.2_SECOND_PROVIDER_REAL_E2E_REPORT.md` and the resumable state
+is recorded in `docs/PHASE9.3.4.2_SECOND_PROVIDER_REAL_E2E_STATE.md`.
+
+### Gate
+
+`PHASE9.3.4.2_IMPLEMENTATION_READY_E2E_NETWORK_BLOCKED`
+
+## PHASE9.3.4 Multi-Provider Validation
+
+Date: 2026-09-27 (Asia/Shanghai)
+
+Status: `COMPLETED_AND_FROZEN`
+
+Starting HEAD: `d8e0ca05b9d4b9368d4b143c9e89c985f2d88886`
+
+This is an empirical milestone. D025 remains unchanged; no new long-term
+architecture decision or Decision ID is introduced by this validation.
+
+### Validation Evidence
+
+- Phase 9.3.4.0: multi-provider architecture audit `PASS`; ProviderRegistry,
+  Configuration, ExplicitModelRouter and Trace passed, Budget passed with the
+  `LOGICAL_PARTIAL` boundary, and no P0 was identified.
+- Phase 9.3.4.1: two-provider offline composition `PASS`, using
+  `deepseek-offline` and `openai-offline`. Explicit routing, identity, Trace,
+  shared Budget and failure isolation passed. Provider A succeeded, Provider B
+  raised a typed dispatch failure, and Provider A succeeded again.
+- Phase 9.3.4.2: two independent real OpenAI-compatible provider services were
+  validated through the managed Runtime path.
+- Provider A: DeepSeek Official API, model `deepseek-flash`, `PASS`, exact
+  response `MINICODE_OK`, Budget `COMMITTED` / `ACTUAL`, actual usage input 37 /
+  output 18 / total 55.
+- Provider B: Volcengine Ark, model `deepseek-v4-1-flash-260910`, `PASS`, HTTP
+  200, exact response `MINICODE_PROVIDER_B_OK`, Budget `RESERVED` -> `COMMITTED`
+  / `ACTUAL`, actual usage input 41 / output 27 / total 68.
+- Both real providers passed provider resolution, physical model identity,
+  RuntimeInvocationIdentity and Trace. Provider B Trace was
+  `MODEL_REQUESTED(STARTED)` -> `MODEL_RESPONDED(SUCCEEDED)`.
+
+### Frozen Portability Conclusion
+
+The same generic OpenAI-compatible provider path was successfully
+validated against two independent real provider services through
+the managed Runtime path.
+
+```text
+RUNTIME_CODE_CHANGE_FOR_PROVIDER_B=NO
+GENERIC_PROVIDER_CODE_CHANGE_FOR_PROVIDER_B=NO
+CONFIG_ONLY_PORTABILITY=YES
+```
+
+The evidence covers these two independent real OpenAI-compatible provider
+services and their configured models. It does not certify every model,
+OpenAI-compatible API, or provider.
+
+Budget accounting remains provider-independent. Physical provider retry
+observability remains `LOGICAL_PARTIAL`; exact monetary cost and the pricing /
+cost engine remain `DEFERRED`. Token usage does not establish exact physical
+retry accounting or billing reconciliation.
+
+### Preserved Troubleshooting Evidence
+
+The OpenAI official attempt remains `BLOCKED_EXTERNAL_ENVIRONMENT`, with
+`OPENAI_NETWORK_CONNECT_TIMEOUT`. It is an external network-connectivity
+blocker; no Runtime, provider-template or authentication failure was observed.
+The first Ark attempt with `deepseek-v4-pro-260425` returned HTTP 404 /
+`InvalidEndpointOrModel.NotFound`. The later accessible-selector request passed.
+Both failed attempts remain in the detailed report and TASK_STATE history.
+
+### Freeze Verification and Next Baseline
+
+All 216 source/test hashes agree with both preserved post-regression / E2E
+baseline manifests. No source or test content changed during freeze. Reused
+regression: check `PASS`, lint `PASS`, 88 suites / 614 tests / 614 pass / 0 fail.
+The full suite was not rerun. Credential leakage checks passed with
+`SECRET_LEAKAGE_MATCHES=0`; no API logs, credentials, TEMP harness, cache,
+response dump, dependency change or binary is included in the freeze commit.
+
+Commit: `test(runtime): freeze multi-provider validation`.
+The exact Freeze HEAD is written after commit to the existing external
+`outputs/phase-9.3-real-provider-runtime/PHASE9.3_HANDOFF.md` and
+`outputs/codex-task-state/PHASE9.3.4.1_MULTI_PROVIDER_OFFLINE_COMPOSITION_STATE.md`
+and `PHASE9.3.4.2_SECOND_PROVIDER_REAL_E2E_STATE.md`. The versioned report/state
+retain the complete experiment evidence and refer to these final freeze records.
+
+Next is managed real Tool Calling validation: model tool call ->
+ScopedToolRegistry execution -> tool result -> model continuation, with allowed
+tool visibility and complete Identity / Trace / Budget governance. Additional
+providers, native protocol validation, real streaming, exact physical retry
+accounting, pricing/cost and SupervisorExecutor remain deferred. This freeze
+does not start the next phase or make a real API request.
+
+### Gate
+
+`PHASE9.3.4_FROZEN_READY_FOR_MANAGED_REAL_TOOL_CALLING`
+
+Next Exact Action: `PHASE9.3.5_MANAGED_REAL_TOOL_CALLING_E2E`
