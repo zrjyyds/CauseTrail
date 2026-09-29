@@ -14,6 +14,7 @@ const MAX_READ_LIMIT = 20000
 
 export const readFileTool: ToolDefinition<Input> = {
   name: 'read_file',
+  resource_policy: 'read_existing_file',
   description:
     'Read a UTF-8 text file relative to the workspace root. Large files can be read in chunks via offset and limit.',
   inputSchema: {

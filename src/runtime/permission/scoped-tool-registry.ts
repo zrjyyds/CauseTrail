@@ -17,8 +17,16 @@ import {
   type PermissionContext,
 } from './permission-context.js'
 import {
+  FileResourceScope,
+  isReadExistingFileTool,
+  sanitizeFileToolResult,
+  validateReadFilePath,
+  type FileResourceAuthorization,
+} from './file-resource-scope.js'
+import {
   PermissionDenied,
   ScopedToolRegistryImmutable,
+  ToolArgumentInvalid,
   ToolNotFound,
   type PermissionDenialReason,
 } from './permission-errors.js'
@@ -40,6 +48,7 @@ export type ScopedToolRegistryOptions = Readonly<{
   context: AgentContext
   permission: PermissionContext
   trace: TraceCollector
+  file_resource_scope?: FileResourceScope
 }>
 
 type CatalogSnapshot = Readonly<{
@@ -121,6 +130,7 @@ export class ScopedToolRegistry extends ToolRegistry {
   readonly permission: PermissionContext
   readonly trace: TraceCollector
   readonly scope: ToolScope
+  readonly file_resource_scope?: FileResourceScope
 
   private readonly catalog: CatalogSnapshot
   private readonly executionDelegate: ToolRegistry
@@ -150,6 +160,8 @@ export class ScopedToolRegistry extends ToolRegistry {
     this.permission = options.permission
     this.trace = options.trace
     this.scope = scope
+    this.file_resource_scope = options.file_resource_scope
+    options.file_resource_scope?.assertOwner(options.context)
     this.catalog = snapshot
     // Initial scopes execute the same captured definitions exposed to the
     // Provider. Derived scopes (for example the Budget wrapper) preserve that
@@ -230,6 +242,10 @@ export class ScopedToolRegistry extends ToolRegistry {
       await this.recordRejection(error)
       throw error
     }
+    const definition = this.catalog.definitions.find(tool => tool.name === toolName)
+    if (definition !== undefined && isReadExistingFileTool(definition)) {
+      return this.executeReadExistingFile(definition, input, context)
+    }
     return this.executionDelegate.execute(toolName, input, context)
   }
 
@@ -242,6 +258,9 @@ export class ScopedToolRegistry extends ToolRegistry {
       context: this.context,
       permission: this.permission,
       trace: this.trace,
+      ...(this.file_resource_scope === undefined
+        ? {}
+        : { file_resource_scope: this.file_resource_scope }),
     }, this.catalog)
   }
 
@@ -277,8 +296,115 @@ export class ScopedToolRegistry extends ToolRegistry {
   /** The root registry alone owns MCP and other resource disposal. */
   override async dispose(): Promise<void> {}
 
+  private async executeReadExistingFile(
+    definition: ToolDefinition<unknown>,
+    input: unknown,
+    context: ToolContext,
+  ): Promise<ToolResult> {
+    const parsed = definition.schema.safeParse(input)
+    if (!parsed.success) {
+      throw new ToolArgumentInvalid(definition.name)
+    }
+
+    const parsedInput = parsed.data as Record<string, unknown>
+    let requestedPath: string
+    try {
+      requestedPath = validateReadFilePath(parsedInput.path)
+    } catch {
+      throw new ToolArgumentInvalid(definition.name)
+    }
+
+    const fileScope = this.file_resource_scope
+    if (fileScope === undefined) {
+      const error = new PermissionDenied(
+        definition.name,
+        this.permission.policy_version,
+        'RESOURCE_SCOPE_MISSING',
+        {
+          dimension: 'RESOURCE',
+          tool_execution_started: false,
+        },
+      )
+      await this.recordRejection(error)
+      throw error
+    }
+
+    let authorization: FileResourceAuthorization
+    try {
+      const decision = await fileScope.authorize(requestedPath)
+      if (!decision.allowed) {
+        const error = new PermissionDenied(
+          definition.name,
+          fileScope.policy_version,
+          decision.reason,
+          {
+            dimension: 'RESOURCE',
+            scope_id: decision.scope_id,
+            resource_id: decision.resource_id,
+            tool_execution_started: false,
+          },
+        )
+        await this.recordRejection(error)
+        throw error
+      }
+      authorization = decision
+    } catch (error) {
+      if (error instanceof TypeError) {
+        throw new ToolArgumentInvalid(definition.name)
+      }
+      throw error
+    }
+
+    await this.recordResourceAuthorization(authorization)
+    const delegatedInput = {
+      ...parsedInput,
+      path: authorization.execution_path,
+    }
+    const delegatedContext: ToolContext = {
+      ...context,
+      cwd: authorization.execution_cwd,
+    }
+    const result = await this.executionDelegate.execute(
+      definition.name,
+      delegatedInput,
+      delegatedContext,
+    )
+    return sanitizeFileToolResult(result)
+  }
+
+  private async recordResourceAuthorization(
+    authorization: FileResourceAuthorization,
+  ): Promise<void> {
+    try {
+      await this.emitter.append({
+        event_type: 'STATE_CHANGED',
+        status: 'OBSERVED',
+        tool_name: 'read_file',
+        permission_metadata: {
+          action: 'TOOL_PERMISSION_ALLOWED',
+          policy_version: this.file_resource_scope?.policy_version
+            ?? this.permission.policy_version,
+          reason: 'ALLOWED',
+          dimension: 'RESOURCE',
+          scope_id: authorization.scope_id,
+          resource_id: authorization.resource_id,
+          tool_execution_started: false,
+        },
+      })
+    } catch {
+      // Authorization remains valid; a missing best-effort fact makes Trace
+      // incomplete rather than granting a denied request.
+    }
+  }
+
   private async recordRejection(error: PermissionDenied | ToolNotFound): Promise<void> {
     try {
+      const resourceReason = error instanceof PermissionDenied
+        && (
+          error.reason === 'RESOURCE_SCOPE_MISSING'
+          || error.reason === 'RESOURCE_OUTSIDE_SCOPE'
+          || error.reason === 'RESOURCE_TYPE_NOT_ALLOWED'
+        )
       await this.emitter.append({
         event_type: 'STATE_CHANGED',
         status: error instanceof PermissionDenied ? 'BLOCKED' : 'FAILED',
@@ -286,9 +412,21 @@ export class ScopedToolRegistry extends ToolRegistry {
         error_metadata: createRuntimeErrorMetadata(error),
         permission_metadata: error instanceof PermissionDenied
           ? {
-              action: 'TOOL_PERMISSION_DENIED',
+            action: 'TOOL_PERMISSION_DENIED',
               policy_version: error.policy_version,
               reason: error.reason,
+              ...(resourceReason
+                ? {
+                    dimension: 'RESOURCE' as const,
+                    ...(error.scope_id === undefined
+                      ? {}
+                      : { scope_id: error.scope_id }),
+                    ...(error.resource_id === undefined
+                      ? {}
+                      : { resource_id: error.resource_id }),
+                    tool_execution_started: false,
+                  }
+                : {}),
             }
           : {
               action: 'TOOL_NOT_FOUND',

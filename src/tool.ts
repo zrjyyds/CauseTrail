@@ -27,11 +27,14 @@ export type ToolResult = {
   awaitUser?: boolean
 }
 
+export type ToolResourcePolicy = 'read_existing_file'
+
 export type ToolDefinition<TInput> = {
   name: string
   description: string
   inputSchema: Record<string, unknown>
   schema: z.ZodType<TInput>
+  resource_policy?: ToolResourcePolicy
   run(input: TInput, context: ToolContext): Promise<ToolResult>
 }
 

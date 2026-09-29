@@ -81,6 +81,7 @@ export type RuntimeBudgetMetadata = Readonly<{
 
 export const RUNTIME_PERMISSION_EVENT_ACTIONS = [
   'TOOL_PERMISSION_DENIED',
+  'TOOL_PERMISSION_ALLOWED',
   'TOOL_NOT_FOUND',
 ] as const
 
@@ -88,20 +89,36 @@ export type RuntimePermissionEventAction =
   (typeof RUNTIME_PERMISSION_EVENT_ACTIONS)[number]
 
 export const RUNTIME_PERMISSION_REASONS = [
+  'ALLOWED',
   'EXPLICITLY_DENIED',
   'NOT_ALLOWED',
   'ROLE_CEILING',
+  'RESOURCE_SCOPE_MISSING',
+  'RESOURCE_OUTSIDE_SCOPE',
+  'RESOURCE_TYPE_NOT_ALLOWED',
   'TOOL_NOT_FOUND',
 ] as const
 
 export type RuntimePermissionReason =
   (typeof RUNTIME_PERMISSION_REASONS)[number]
 
+export const RUNTIME_PERMISSION_DIMENSIONS = [
+  'CAPABILITY',
+  'RESOURCE',
+] as const
+
+export type RuntimePermissionDimension =
+  (typeof RUNTIME_PERMISSION_DIMENSIONS)[number]
+
 /** Bounded authorization fact. It is Runtime telemetry, never Evidence. */
 export type RuntimePermissionMetadata = Readonly<{
   action: RuntimePermissionEventAction
   policy_version: string
   reason: RuntimePermissionReason
+  dimension?: RuntimePermissionDimension
+  scope_id?: string
+  resource_id?: string
+  tool_execution_started?: boolean
 }>
 
 export type RuntimeEvent = Readonly<{
@@ -225,6 +242,10 @@ const RuntimePermissionMetadataSchema = z.object({
     .max(128)
     .refine(value => !/[\u0000-\u001f\u007f]/.test(value)),
   reason: z.enum(RUNTIME_PERMISSION_REASONS),
+  dimension: z.enum(RUNTIME_PERMISSION_DIMENSIONS).optional(),
+  scope_id: IdentifierSchema.optional(),
+  resource_id: IdentifierSchema.optional(),
+  tool_execution_started: z.boolean().optional(),
 }).strict().superRefine((metadata, context) => {
   if (
     metadata.action === 'TOOL_NOT_FOUND'
@@ -238,12 +259,53 @@ const RuntimePermissionMetadataSchema = z.object({
   }
   if (
     metadata.action === 'TOOL_PERMISSION_DENIED'
-    && metadata.reason === 'TOOL_NOT_FOUND'
+    && (metadata.reason === 'TOOL_NOT_FOUND' || metadata.reason === 'ALLOWED')
   ) {
     context.addIssue({
       code: 'custom',
       path: ['reason'],
-      message: 'TOOL_PERMISSION_DENIED cannot use TOOL_NOT_FOUND reason',
+      message: 'TOOL_PERMISSION_DENIED cannot use this reason',
+    })
+  }
+  if (
+    metadata.action === 'TOOL_PERMISSION_ALLOWED'
+    && metadata.reason !== 'ALLOWED'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['reason'],
+      message: 'TOOL_PERMISSION_ALLOWED requires ALLOWED reason',
+    })
+  }
+  if (
+    metadata.action === 'TOOL_PERMISSION_ALLOWED'
+    && metadata.dimension === undefined
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['dimension'],
+      message: 'TOOL_PERMISSION_ALLOWED requires a permission dimension',
+    })
+  }
+  if (
+    metadata.dimension === 'RESOURCE'
+    && metadata.scope_id === undefined
+    && metadata.reason !== 'RESOURCE_SCOPE_MISSING'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['scope_id'],
+      message: 'Resource permission metadata requires scope_id',
+    })
+  }
+  if (
+    metadata.dimension === 'CAPABILITY'
+    && (metadata.scope_id !== undefined || metadata.resource_id !== undefined)
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['dimension'],
+      message: 'Capability permission metadata cannot include resource IDs',
     })
   }
 })
@@ -421,6 +483,17 @@ export const RuntimeEventSchema = z.object({
       code: 'custom',
       path: ['status'],
       message: 'TOOL_PERMISSION_DENIED event must use BLOCKED status',
+    })
+  }
+
+  if (
+    event.permission_metadata?.action === 'TOOL_PERMISSION_ALLOWED'
+    && event.status !== 'OBSERVED'
+  ) {
+    context.addIssue({
+      code: 'custom',
+      path: ['status'],
+      message: 'TOOL_PERMISSION_ALLOWED event must use OBSERVED status',
     })
   }
 

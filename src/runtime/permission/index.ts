@@ -1,5 +1,6 @@
 export * from './permission-context.js'
 export * from './permission-errors.js'
+export * from './file-resource-scope.js'
 export * from './role-permissions.js'
 export * from './tool-scope.js'
 export * from './scoped-tool-registry.js'

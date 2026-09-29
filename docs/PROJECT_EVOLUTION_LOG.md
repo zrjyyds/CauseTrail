@@ -1360,3 +1360,97 @@ does not start the next phase or make a real API request.
 `PHASE9.3.4_FROZEN_READY_FOR_MANAGED_REAL_TOOL_CALLING`
 
 Next Exact Action: `PHASE9.3.5_MANAGED_REAL_TOOL_CALLING_E2E`
+
+## PHASE9.3.5 Scoped Managed Real Tool Calling - Freeze Milestone
+
+Date: 2026-09-29 (Asia/Shanghai)
+
+Status: `COMPLETED_AND_FROZEN`
+
+Starting HEAD: `cf0376ab06cf0e36785a3f7a555c52c07fc0cc9c`
+
+Phase 9.3.5 closed the managed real Tool Calling path after the file resource
+scope contract, implementation, offline security matrix and one bounded real
+Provider experiment all passed. The freeze scope contains only the seven
+production files and one test file implementing and verifying this boundary.
+
+### Security and execution evidence
+
+- Filesystem resource scope: `IMPLEMENTED_AND_OFFLINE_VERIFIED`.
+- Capability permission and resource permission remain independent.
+- Missing scope and empty grants default deny.
+- Canonical path authorization passed for exact files and allowed roots.
+- Traversal, absolute escape, file symlink and directory symlink/junction
+  escape cases passed.
+- Regular-file and argument validation passed with typed failure taxonomy.
+- Agent/Invocation resource isolation passed.
+- Resource authorization remains at the `ScopedToolRegistry` execution
+  boundary and the scope is invocation-bound.
+- Offline security matrix T1-T17: `ALL PASS`; targeted suite: 22/22 pass.
+- Offline managed model -> `read_file` -> tool result -> continuation loop:
+  `PASS`.
+
+### Managed real Tool Calling evidence
+
+- Provider: Volcengine Ark.
+- Model: `deepseek-v4-1-flash-260910`.
+- Official tool-call capability: `VERIFIED`.
+- Exposed tool: one `read_file` with one exact allowed file resource.
+- Request #1, model-generated tool call and capability/resource authorization:
+  `PASS`.
+- Tool execution count: `1`; unauthorized executions: `0`.
+- Request #2 tool-result continuation: `PASS`.
+- Final response exact match: `YES`.
+- RuntimeInvocationIdentity continuity: `PASS` for task_id, run_id, session_id
+  and agent_id.
+- Trace continuity: `PASS` using the existing MODEL_REQUESTED,
+  MODEL_RESPONDED, TOOL_CALLED and TOOL_COMPLETED events plus bounded resource
+  authorization metadata.
+- Provider attempts: `2`; Budget final state: `COMMITTED`.
+- Aggregate provider usage: `ACTUAL_PROVIDER_USAGE`, input `879`, output `128`,
+  total `1007`.
+- Per-request usage observability: `PARTIAL`; both individual request usages
+  remain `UNKNOWN` in the captured evidence. This is P2 observability
+  granularity and is not a Phase 9.3.5 blocker.
+
+### Security boundary and regression
+
+- `SECRET_LEAKAGE_MATCHES=0`.
+- `PROBE_CONTENT_PERSISTENCE_MATCHES=0`.
+- Fixture cleanup: `PASS`.
+- Reused latest verified regression: check `PASS`, lint `PASS`, 89 suites,
+  636 tests, 636 pass, 0 fail. No full regression was rerun during freeze.
+- Residual risk: `TOCTOU_P1_CONTROLLED_ENVIRONMENT_BOUNDARY` for a controlled
+  execution environment without adversarial concurrent filesystem mutation.
+  This phase does not claim complete filesystem sandboxing, race-free access,
+  or OS-level filesystem isolation.
+
+### D026 - Invocation-scoped filesystem resource authorization at the ScopedToolRegistry boundary
+
+**Context**
+
+Managed real Tool Calling requires resource authorization for file-backed tools
+in addition to capability authorization. The existing Runtime already owns
+invocation identity, permission enforcement, Trace and Budget boundaries.
+
+**Decision**
+
+Filesystem resource authorization belongs at the `ScopedToolRegistry`
+execution boundary and is bound to the immutable Runtime invocation identity.
+Provider adapters remain filesystem-agnostic. A prepared scope is canonicalized,
+held by the scoped registry, and preserved across execution delegates such as
+Budget wrappers.
+
+**Consequence**
+
+The managed path can authorize exact existing files and canonical roots before
+the tool body while retaining typed capability/resource denial, bounded Trace
+metadata and the accepted TOCTOU P1 controlled-environment boundary. This
+decision does not claim a complete filesystem sandbox or widen authorization to
+arbitrary tools.
+
+### Gate
+
+`PHASE9.3.5_FROZEN`
+
+Next Exact Action: `PHASE9.4.0_RELIABLE_SUPERVISOR_EXECUTOR_CONTRACT_AUDIT`
