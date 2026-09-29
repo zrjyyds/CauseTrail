@@ -27,6 +27,10 @@ export type RuntimeEventInput = Readonly<{
   event_type: RuntimeEventType
   status: RuntimeEventStatus
   actor?: AgentIdentity | null
+  execution_domain_id?: string
+  handoff_id?: string
+  handoff_revision?: number
+  execution_attempt_id?: string
   model_identity?: ModelIdentity
   provider_model_identity?: ProviderModelIdentity
   tool_name?: string
@@ -170,6 +174,18 @@ export class TraceCollector {
         timestamp,
         sequence: nextSequence,
         status: input.status,
+        ...(input.execution_domain_id === undefined
+          ? {}
+          : { execution_domain_id: input.execution_domain_id }),
+        ...(input.handoff_id === undefined
+          ? {}
+          : { handoff_id: input.handoff_id }),
+        ...(input.handoff_revision === undefined
+          ? {}
+          : { handoff_revision: input.handoff_revision }),
+        ...(input.execution_attempt_id === undefined
+          ? {}
+          : { execution_attempt_id: input.execution_attempt_id }),
         ...(input.model_identity === undefined
           ? {}
           : { model_identity: input.model_identity }),

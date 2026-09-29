@@ -134,6 +134,10 @@ export type RuntimeEvent = Readonly<{
   timestamp: string
   sequence: number
   status: RuntimeEventStatus
+  execution_domain_id?: string
+  handoff_id?: string
+  handoff_revision?: number
+  execution_attempt_id?: string
   /** Logical Agent routing intent from AgentIdentity. */
   model_identity?: ModelIdentity
   /** Actual Provider/model selected for this dispatch, when Router-managed. */
@@ -362,6 +366,10 @@ export const RuntimeEventSchema = z.object({
   timestamp: z.string().datetime({ offset: true }),
   sequence: z.number().int().positive(),
   status: z.enum(RUNTIME_EVENT_STATUSES),
+  execution_domain_id: IdentifierSchema.optional(),
+  handoff_id: IdentifierSchema.optional(),
+  handoff_revision: z.number().int().nonnegative().optional(),
+  execution_attempt_id: IdentifierSchema.optional(),
   model_identity: ModelIdentitySchema.optional(),
   provider_model_identity: ProviderModelIdentitySchema.optional(),
   tool_name: z.string().min(1).max(128).optional(),
@@ -580,6 +588,18 @@ export function parseRuntimeEvent(value: unknown): RuntimeEvent {
     timestamp: event.timestamp,
     sequence: event.sequence,
     status: event.status,
+    ...(event.execution_domain_id === undefined
+      ? {}
+      : { execution_domain_id: event.execution_domain_id }),
+    ...(event.handoff_id === undefined
+      ? {}
+      : { handoff_id: event.handoff_id }),
+    ...(event.handoff_revision === undefined
+      ? {}
+      : { handoff_revision: event.handoff_revision }),
+    ...(event.execution_attempt_id === undefined
+      ? {}
+      : { execution_attempt_id: event.execution_attempt_id }),
     ...(modelIdentity === undefined ? {} : { model_identity: modelIdentity }),
     ...(providerModelIdentity === undefined
       ? {}

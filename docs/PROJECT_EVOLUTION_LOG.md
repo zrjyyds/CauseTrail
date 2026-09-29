@@ -1454,3 +1454,58 @@ arbitrary tools.
 `PHASE9.3.5_FROZEN`
 
 Next Exact Action: `PHASE9.4.0_RELIABLE_SUPERVISOR_EXECUTOR_CONTRACT_AUDIT`
+
+## PHASE9.4.1 Execution Domain + Structured Handoff Foundation - Freeze Milestone
+
+Date: 2026-09-29 (Asia/Shanghai)
+
+Status: `COMPLETED_AND_FROZEN`
+
+Starting HEAD: `72c087b2c012729f5e3a18f367bdcf3499f37759`
+
+Phase 9.4.1 was reconciled from the earlier sequential design into a cohesive
+foundation because `ExecutionDomainRegistry.admit()` is directly founded on
+immutable Structured Handoff identity and revision semantics. The historical
+Phase 9.4.0 report is preserved; this milestone records the actual boundary
+that can be independently admitted, tested and frozen.
+
+The foundation establishes explicit executor identity and ownership through
+Execution Domain, immutable task-transfer identity through Structured Handoff,
+deterministic duplicate/conflict/stale revision handling, and causal
+correlation through the existing Runtime Trace. It does not implement
+Checkpoint, Validator, Snapshot, Recovery, Replacement Executor, retry policy,
+Supervisor orchestration, a Multi-Agent runtime loop or real model execution.
+
+### D027 - Execution Domains are admitted through immutable, revision-aware structured handoffs
+
+**Context**
+
+An Execution Domain needs an explicit statement of who is executing and what
+assignment that subject is authorized to execute. A domain-only identifier
+cannot distinguish replay, conflicting delivery or stale assignment revisions.
+The Runtime already has identity, permission, resource, budget and Trace
+boundaries that can host this admission contract.
+
+**Decision**
+
+Execution Domains are admitted through immutable, canonical,
+revision-aware Structured Handoff contracts. The Handoff binds source and
+target identities, task intent, constraints, references, expected outputs and
+acceptance criteria. Domain admission records the Handoff identity and
+revision, returns exact duplicates deterministically, and rejects conflicting
+or stale deliveries. Existing Runtime Trace remains the causal event source and
+is extended with domain and Handoff correlation fields.
+
+**Consequence**
+
+Execution identity is explicitly scoped by execution domain and task transfer
+is explicitly scoped by an immutable Handoff, rather than inferred from shared
+conversation state or a process-global active Executor. The foundation does not
+decide Checkpoints, validation, snapshots, recovery or replacement ownership;
+those remain later workflow contracts.
+
+### Gate
+
+`PHASE9.4.1_FROZEN`
+
+Next Exact Action: `PHASE9.4.2_CHECKPOINT_VALIDATION_CONTRACT`

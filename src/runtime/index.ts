@@ -6,6 +6,14 @@ export * from './supervisor-contract-mapping.js'
 export * from './trace/index.js'
 export * from './budget/index.js'
 export * from './permission/index.js'
+export * from './execution-domain/index.js'
+export { ToolRegistry } from '../tool.js'
+export type {
+  ToolContext,
+  ToolDefinition,
+  ToolResourcePolicy,
+  ToolResult,
+} from '../tool.js'
 export {
   ModelIdentitySchema as ProviderModelIdentitySchema,
   ModelProviderIdSchema,
