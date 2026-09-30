@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto'
 
 import type { AgentContext } from '../agent-context.js'
 import { createAgentContext } from '../agent-context.js'
-import type { TraceCollector } from '../trace/index.js'
+import {
+  traceCorrelationFromAgentContext,
+  type TraceCollector,
+} from '../trace/index.js'
 import {
   InMemoryBudgetLedgerStore,
   createBudgetLedgerId,
@@ -612,7 +615,10 @@ export class BudgetManager {
   ): Promise<void> {
     if (!this.trace) return
     try {
-      await this.trace.bind(this.contextIdentity.identity).append({
+      await this.trace.bind(
+        this.contextIdentity.identity,
+        traceCorrelationFromAgentContext(this.contextIdentity),
+      ).append({
         event_type: 'STATE_CHANGED',
         status: 'OBSERVED',
         budget_metadata: {
@@ -646,7 +652,10 @@ export class BudgetManager {
     if (!this.trace) return
     try {
       const snapshot = this.requireLedger(await this.store.read(this.ledgerKey))
-      await this.trace.bind(this.contextIdentity.identity).append({
+      await this.trace.bind(
+        this.contextIdentity.identity,
+        traceCorrelationFromAgentContext(this.contextIdentity),
+      ).append({
         event_type: 'STATE_CHANGED',
         status: 'BLOCKED',
         budget_metadata: {

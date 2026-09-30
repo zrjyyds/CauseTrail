@@ -24,7 +24,8 @@
     "eval:planner-live": "tsx scripts/evaluate-live-planner.ts",
     "replay:planner-badcase": "tsx scripts/replay-planner-badcase.ts",
     "eval:agent-live": "tsx scripts/evaluate-agent-live.ts",
-    "probe:real-agent": "tsx scripts/probe-real-agent-provider.ts"
+    "probe:real-agent": "tsx scripts/probe-real-agent-provider.ts",
+    "probe:supervisor-executor": "tsx scripts/run-supervisor-executor-e2e.ts"
   },
   "dependencies": {
     "diff": "^8.0.4",

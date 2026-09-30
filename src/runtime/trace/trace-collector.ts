@@ -11,6 +11,7 @@ import {
 import type {
   ModelIdentity as ProviderModelIdentity,
 } from '../provider/model-types.js'
+import type { AgentContext } from '../agent-context.js'
 import {
   RUNTIME_TRACE_SCHEMA_VERSION,
   createRuntimeErrorMetadata,
@@ -31,6 +32,17 @@ export type RuntimeEventInput = Readonly<{
   handoff_id?: string
   handoff_revision?: number
   execution_attempt_id?: string
+  checkpoint_id?: string
+  evidence_ref_ids?: readonly string[]
+  validation_id?: string
+  validator_identity?: string
+  decision_id?: string
+  supervisor_identity?: string
+  causal_parent_ref?: string
+  snapshot_id?: string
+  failure_id?: string
+  recovery_id?: string
+  recovery_attempt_id?: string
   model_identity?: ModelIdentity
   provider_model_identity?: ProviderModelIdentity
   tool_name?: string
@@ -40,6 +52,11 @@ export type RuntimeEventInput = Readonly<{
   budget_metadata?: RuntimeBudgetMetadata
   permission_metadata?: RuntimePermissionMetadata
 }>
+
+export type RuntimeTraceCorrelation = Readonly<Pick<
+  RuntimeEventInput,
+  'execution_domain_id' | 'handoff_id' | 'handoff_revision' | 'execution_attempt_id'
+>>
 
 export type AgentRuntimeEventInput = Omit<RuntimeEventInput, 'actor'>
 
@@ -103,14 +120,45 @@ export class TraceEmitter {
   constructor(
     private readonly collector: TraceCollector,
     identity: AgentIdentity,
+    private readonly correlation: RuntimeTraceCorrelation = {},
   ) {
     this.identity = createAgentIdentity(identity)
+    this.correlation = Object.freeze({ ...correlation })
     Object.freeze(this)
   }
 
   append(input: AgentRuntimeEventInput): Promise<RuntimeEvent | undefined> {
-    return this.collector.append({ ...input, actor: this.identity })
+    return this.collector.append({
+      ...input,
+      ...this.correlation,
+      actor: this.identity,
+    })
   }
+}
+
+function metadataString(
+  context: AgentContext,
+  key: 'execution_domain_id' | 'handoff_id' | 'execution_attempt_id',
+): string | undefined {
+  const value = context.metadata[key]
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+export function traceCorrelationFromAgentContext(
+  context: AgentContext,
+): RuntimeTraceCorrelation {
+  const executionDomainId = metadataString(context, 'execution_domain_id')
+  const handoffId = metadataString(context, 'handoff_id')
+  const executionAttemptId = metadataString(context, 'execution_attempt_id')
+  const revision = context.metadata.handoff_revision
+  return Object.freeze({
+    ...(executionDomainId === undefined ? {} : { execution_domain_id: executionDomainId }),
+    ...(handoffId === undefined ? {} : { handoff_id: handoffId }),
+    ...(Number.isSafeInteger(revision) && (revision as number) >= 0
+      ? { handoff_revision: revision as number }
+      : {}),
+    ...(executionAttemptId === undefined ? {} : { execution_attempt_id: executionAttemptId }),
+  })
 }
 
 /** Run-scoped in-memory Runtime trace with optional best-effort sinks. */
@@ -138,8 +186,11 @@ export class TraceCollector {
     assertMaxPendingSinkWrites(this.maxPendingSinkWrites)
   }
 
-  bind(identity: AgentIdentity): TraceEmitter {
-    return new TraceEmitter(this, identity)
+  bind(
+    identity: AgentIdentity,
+    correlation: RuntimeTraceCorrelation = {},
+  ): TraceEmitter {
+    return new TraceEmitter(this, identity, correlation)
   }
 
   assertRun(run: RunIdentity): void {
@@ -186,6 +237,39 @@ export class TraceCollector {
         ...(input.execution_attempt_id === undefined
           ? {}
           : { execution_attempt_id: input.execution_attempt_id }),
+        ...(input.checkpoint_id === undefined
+          ? {}
+          : { checkpoint_id: input.checkpoint_id }),
+        ...(input.evidence_ref_ids === undefined
+          ? {}
+          : { evidence_ref_ids: [...input.evidence_ref_ids] }),
+        ...(input.validation_id === undefined
+          ? {}
+          : { validation_id: input.validation_id }),
+        ...(input.validator_identity === undefined
+          ? {}
+          : { validator_identity: input.validator_identity }),
+        ...(input.decision_id === undefined
+          ? {}
+          : { decision_id: input.decision_id }),
+        ...(input.supervisor_identity === undefined
+          ? {}
+          : { supervisor_identity: input.supervisor_identity }),
+        ...(input.causal_parent_ref === undefined
+          ? {}
+          : { causal_parent_ref: input.causal_parent_ref }),
+        ...(input.snapshot_id === undefined
+          ? {}
+          : { snapshot_id: input.snapshot_id }),
+        ...(input.failure_id === undefined
+          ? {}
+          : { failure_id: input.failure_id }),
+        ...(input.recovery_id === undefined
+          ? {}
+          : { recovery_id: input.recovery_id }),
+        ...(input.recovery_attempt_id === undefined
+          ? {}
+          : { recovery_attempt_id: input.recovery_attempt_id }),
         ...(input.model_identity === undefined
           ? {}
           : { model_identity: input.model_identity }),

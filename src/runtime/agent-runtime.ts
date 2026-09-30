@@ -1,5 +1,5 @@
 import { runAgentTurn } from '../agent-loop.js'
-import type { ChatMessage } from '../types.js'
+import type { ChatMessage, ModelAdapter } from '../types.js'
 import type { AgentContext } from './agent-context.js'
 import {
   assertRuntimeInvocationIdentityMatchesAgentContext,
@@ -33,6 +33,7 @@ import {
   TraceCollector,
   composeAgentLoopObservers,
   createRuntimeErrorMetadata,
+  traceCorrelationFromAgentContext,
   type AgentRuntimeEventInput,
 } from './trace/index.js'
 
@@ -84,6 +85,7 @@ export class AgentRuntime {
     trace: TraceCollector = new TraceCollector(context.run),
     budget?: BudgetManager,
     router?: ModelRouter,
+    private readonly executionGuard?: (operation: string) => void,
   ) {
     this.context = context
     this.invocationIdentity = runtimeInvocationIdentityFromAgentContext(context)
@@ -103,6 +105,7 @@ export class AgentRuntime {
     args: RoutedAgentTurnArguments,
     options: RoutedAgentRuntimeTurnOptions = {},
   ): Promise<ChatMessage[]> {
+    this.executionGuard?.('routed agent turn')
     const router = this.router
     if (!router) throw new ModelRouterNotConfiguredError()
     const route = options.route
@@ -147,6 +150,7 @@ export class AgentRuntime {
     args: AgentTurnArguments,
     options: AgentRuntimeTurnOptions = {},
   ): Promise<ChatMessage[]> {
+    this.executionGuard?.('agent turn')
     if (args.tools instanceof ScopedToolRegistry) {
       args.tools.assertRuntime(this.context, this.trace)
     }
@@ -160,7 +164,10 @@ export class AgentRuntime {
       status: 'OBSERVED',
     })
 
-    const emitter = this.trace.bind(this.context.identity)
+    const emitter = this.trace.bind(
+      this.context.identity,
+      traceCorrelationFromAgentContext(this.context),
+    )
     const runtimeBridge = new AgentLoopTraceBridge(
       emitter,
       getProviderModelIdentity(args.model),
@@ -174,6 +181,7 @@ export class AgentRuntime {
       const kernelArgs = await this.withBudget(args, options)
       const messages = await this.kernel(this.context, {
         ...kernelArgs,
+        model: this.guardModel(kernelArgs.model),
         observer,
       })
       await this.safeRootTrace({
@@ -214,6 +222,23 @@ export class AgentRuntime {
       })
       throw error
     }
+  }
+
+  private guardModel(model: ModelAdapter): ModelAdapter {
+    const guard = this.executionGuard
+    if (guard === undefined) return model
+    // Preserve model identity symbols and provider bindings on the adapter.
+    return new Proxy(model, {
+      get(target, property) {
+        if (property === 'next') {
+          return (...args: Parameters<ModelAdapter['next']>) => {
+            guard('model request')
+            return target.next(...args)
+          }
+        }
+        return Reflect.get(target, property, target)
+      },
+    })
   }
 
   private async withBudget(

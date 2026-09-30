@@ -11,6 +11,9 @@ import {
 import { budgetAllocationForLimits } from '../src/integration/supervisor-contract-v1/semantics.js'
 import {
   ExecutionDomainRegistry,
+  CheckpointBarrierViolationError,
+  CheckpointRuntime,
+  DeterministicEvidenceValidator,
   HandoffConflictError,
   HandoffStaleRevisionError,
   PermissionDenied,
@@ -19,8 +22,12 @@ import {
   TraceCollector,
   ToolRegistry,
   createBudgetGrant,
+  createCheckpointContract,
+  createCheckpointDecision,
+  createEvidenceRef,
   createHandoffContract,
   createPermissionContext,
+  createValidationRequest,
   deserializeHandoffContract,
   serializeHandoffContract,
   type AgentContext,
@@ -480,5 +487,154 @@ describe('Phase 9.4.1 Execution Domain and structured Handoff', () => {
       registry.admit({ ...initialOptions, handoff: stale }),
       error => error instanceof HandoffStaleRevisionError,
     )
+  })
+
+  it('pauses real domain execution behind a Checkpoint barrier until approval', async () => {
+    const context = supervisorContext('task-domain-checkpoint')
+    const lineage = budgetLineage('task-domain-checkpoint')
+    const registry = new ExecutionDomainRegistry()
+    const handoff = handoffCore({
+      handoff_id: 'handoff-domain-checkpoint',
+      assignment_id: 'assignment-domain-checkpoint',
+      task_id: 'task-domain-checkpoint',
+      parent_task_id: 'task-domain-checkpoint',
+      source_agent_id: context.identity.agent_id,
+      target_agent_id: 'agent-checkpoint-executor',
+      mandatory_checkpoints: ['checkpoint-domain-001'],
+      budget_ref: lineage.childOne.grant_id,
+      budget_limit: lineage.childOne.limits,
+    })
+    const admitted = await registry.admit(baseOptions(
+      handoff,
+      lineage.root,
+      lineage.childOne,
+      context,
+    ))
+    const domain = admitted.domain
+    await domain.start()
+    await assert.rejects(domain.complete(), /Mandatory Checkpoint/)
+    const checkpointContract = createCheckpointContract({
+      checkpoint_id: 'checkpoint-domain-001',
+      checkpoint_type: 'MANDATORY',
+      execution_domain_id: domain.record.execution_domain_id,
+      handoff_id: domain.handoff.handoff_id,
+      handoff_revision: domain.handoff.handoff_revision,
+      handoff_contract_digest: domain.handoff.contract_digest,
+      trigger: {
+        code: 'TESTS_COMPLETED',
+        owner: domain.record.executor_id,
+        causal_event_ref: 'event-domain-checkpoint-001',
+      },
+      required_evidence: [{
+        criterion_id: 'criterion-read',
+        evidence_type: 'TEST_RESULT',
+      }],
+      acceptance_criteria_ref: {
+        handoff_criteria_ids: ['criterion-read'],
+      },
+      created_by: context.identity.agent_id,
+      logical_sequence: 0,
+    })
+    const checkpoint = new CheckpointRuntime({
+      contract: checkpointContract,
+      handoff: domain.handoff,
+      execution_domain: domain,
+      control_authority_id: context.identity.agent_id,
+    })
+
+    await assert.rejects(domain.complete(), /Mandatory Checkpoint/)
+    await checkpoint.reach()
+    assert.equal(domain.status, 'WAITING_FOR_CHECKPOINT')
+    await assert.rejects(
+      domain.tools.execute('read_file', { path: 'blocked.txt' }, { cwd: process.cwd() }),
+      error => error instanceof CheckpointBarrierViolationError,
+    )
+
+    let modelCalls = 0
+    await assert.rejects(
+      domain.runtime.runTurn({
+        model: {
+          async next() {
+            modelCalls += 1
+            return { type: 'assistant', content: 'should not run' }
+          },
+        },
+        tools: domain.tools,
+        messages: [{ role: 'user', content: 'continue' }],
+        cwd: process.cwd(),
+      }),
+      error => error instanceof CheckpointBarrierViolationError,
+    )
+    assert.equal(modelCalls, 0)
+    await assert.rejects(
+      domain.complete(),
+      error => error instanceof CheckpointBarrierViolationError,
+    )
+
+    const evidence = createEvidenceRef({
+      evidence_id: 'evidence-domain-checkpoint-001',
+      evidence_type: 'TEST_RESULT',
+      produced_by: domain.record.executor_id,
+      execution_domain_id: domain.record.execution_domain_id,
+      checkpoint_id: checkpoint.contract.checkpoint_id,
+      handoff_id: domain.handoff.handoff_id,
+      handoff_revision: domain.handoff.handoff_revision,
+      content_identity: 'test-result:domain-checkpoint-v1',
+      assertion_supported: ['criterion-read'],
+      logical_sequence: 1,
+    })
+    await checkpoint.submitEvidence(evidence)
+    const assertionDescription = domain.handoff.acceptance_criteria
+      .find(item => item.id === 'criterion-read')?.description
+    assert.ok(assertionDescription)
+    const validation = await checkpoint.validate(
+      createValidationRequest({
+        validation_id: 'validation-domain-checkpoint-001',
+        checkpoint_id: checkpoint.contract.checkpoint_id,
+        execution_domain_id: domain.record.execution_domain_id,
+        handoff_id: domain.handoff.handoff_id,
+        handoff_revision: domain.handoff.handoff_revision,
+        handoff_contract_digest: domain.handoff.contract_digest,
+        validator_identity: 'validator-domain-checkpoint-001',
+        assertions: [{
+          criterion_id: 'criterion-read',
+          description: assertionDescription,
+          evidence_type: 'TEST_RESULT',
+        }],
+        evidence_refs: [evidence],
+        context_projection: {
+          task_id: domain.record.task_id,
+          checkpoint_id: checkpoint.contract.checkpoint_id,
+        },
+        requested_by: context.identity.agent_id,
+        logical_sequence: 2,
+      }),
+      new DeterministicEvidenceValidator({
+        identity: 'validator-domain-checkpoint-001',
+        observe_evidence: current => ({
+          content_identity: current.content_identity,
+          test_result: { exit_code: 0, passed: 1, failed: 0 },
+        }),
+      }),
+    )
+    assert.equal(validation.status, 'PASS')
+    await checkpoint.applyDecision(createCheckpointDecision({
+      decision_id: 'decision-domain-checkpoint-001',
+      idempotency_key: 'decision-domain-checkpoint-key',
+      checkpoint_id: checkpoint.contract.checkpoint_id,
+      validation_id: validation.validation_id,
+      decision: 'APPROVE_CONTINUE',
+      decided_by: context.identity.agent_id,
+      reason_code: 'VALIDATION_PASSED',
+      logical_sequence: 3,
+    }))
+
+    assert.equal(domain.status, 'RUNNING')
+    await domain.complete()
+    assert.equal(domain.status, 'COMPLETED')
+    assert.ok(domain.trace.read().some(event => (
+      event.status === 'BLOCKED'
+      && event.error_metadata?.code === 'CHECKPOINT_BARRIER_VIOLATION'
+    )))
   })
 })

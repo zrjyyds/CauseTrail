@@ -31,6 +31,7 @@ import {
 import { ScopedToolRegistry } from '../permission/scoped-tool-registry.js'
 import {
   TraceCollector,
+  traceCorrelationFromAgentContext,
   type AgentRuntimeEventInput,
   type TraceEmitter,
 } from '../trace/index.js'
@@ -44,6 +45,7 @@ import {
 export const EXECUTION_DOMAIN_STATUSES = [
   'ADMITTED',
   'RUNNING',
+  'WAITING_FOR_CHECKPOINT',
   'COMPLETED',
   'FAILED',
   'BLOCKED',
@@ -88,6 +90,12 @@ export type ExecutionDomainAdmissionOptions = Readonly<{
   base_tools: ToolRegistry
   trace?: TraceCollector
   model_identity?: ModelIdentity
+}>
+
+export type ExecutionDomainCheckpointGuard = Readonly<{
+  assert: (operation: string) => void
+  active: () => boolean
+  approved?: () => boolean
 }>
 
 export class ExecutionDomainError extends Error {
@@ -157,13 +165,19 @@ type DomainTransition = Readonly<{
 
 const ALLOWED_TRANSITIONS: readonly DomainTransition[] = [
   { from: 'ADMITTED', to: 'RUNNING' },
+  { from: 'ADMITTED', to: 'WAITING_FOR_CHECKPOINT' },
   { from: 'ADMITTED', to: 'FAILED' },
   { from: 'ADMITTED', to: 'BLOCKED' },
   { from: 'ADMITTED', to: 'CANCELLED' },
   { from: 'RUNNING', to: 'COMPLETED' },
+  { from: 'RUNNING', to: 'WAITING_FOR_CHECKPOINT' },
   { from: 'RUNNING', to: 'FAILED' },
   { from: 'RUNNING', to: 'BLOCKED' },
   { from: 'RUNNING', to: 'CANCELLED' },
+  { from: 'WAITING_FOR_CHECKPOINT', to: 'RUNNING' },
+  { from: 'WAITING_FOR_CHECKPOINT', to: 'FAILED' },
+  { from: 'WAITING_FOR_CHECKPOINT', to: 'BLOCKED' },
+  { from: 'WAITING_FOR_CHECKPOINT', to: 'CANCELLED' },
 ]
 
 function transitionAllowed(
@@ -178,6 +192,7 @@ function traceStatus(status: ExecutionDomainStatus):
   switch (status) {
     case 'ADMITTED': return 'OBSERVED'
     case 'RUNNING': return 'STARTED'
+    case 'WAITING_FOR_CHECKPOINT': return 'OBSERVED'
     case 'COMPLETED': return 'SUCCEEDED'
     case 'FAILED': return 'FAILED'
     case 'BLOCKED': return 'BLOCKED'
@@ -418,6 +433,7 @@ async function createExecutionDomain(
       handoff_revision: handoff.handoff_revision,
       contract_digest: handoff.contract_digest,
       assignment_id: handoff.assignment_id,
+      execution_attempt_id: ids.execution_attempt_id,
       budget_ref: handoff.budget_ref,
       resource_scope_ref: handoff.resource_scope_ref,
     },
@@ -440,11 +456,18 @@ async function createExecutionDomain(
   )
   const trace = options.trace ?? new TraceCollector(context.run)
   trace.assertRun(context.run)
+  const checkpointGuards = new Map<string, ExecutionDomainCheckpointGuard>()
+  const executionGuard = (operation: string): void => {
+    for (const guard of checkpointGuards.values()) {
+      if (guard.active()) guard.assert(operation)
+    }
+  }
   const scopedTools = new ScopedToolRegistry({
     base: options.base_tools,
     context,
     permission: childPermission,
     trace,
+    execution_guard: executionGuard,
     ...(childResourceScope === undefined
       ? {}
       : { file_resource_scope: childResourceScope }),
@@ -454,7 +477,7 @@ async function createExecutionDomain(
     budget_grant: childGrant,
     trace,
   })
-  const runtime = new AgentRuntime(context, undefined, trace, budget)
+  const runtime = new AgentRuntime(context, undefined, trace, budget, undefined, executionGuard)
   const record: ExecutionDomainRecord = Object.freeze({
     schema_version: 'minicode-execution-domain/v1',
     execution_domain_id: ids.execution_domain_id,
@@ -484,6 +507,7 @@ async function createExecutionDomain(
     budget,
     runtime,
     trace,
+    checkpoint_guards: checkpointGuards,
   })
 }
 
@@ -497,6 +521,7 @@ type ExecutionDomainOptions = Readonly<{
   budget: BudgetManager
   runtime: AgentRuntime
   trace: TraceCollector
+  checkpoint_guards?: Map<string, ExecutionDomainCheckpointGuard>
 }>
 
 export class ExecutionDomain {
@@ -511,6 +536,7 @@ export class ExecutionDomain {
 
   private readonly baseRecord: Omit<ExecutionDomainRecord, 'status'>
   private readonly emitter: TraceEmitter
+  private readonly checkpointGuards: Map<string, ExecutionDomainCheckpointGuard>
   private statusValue: ExecutionDomainStatus
 
   constructor(options: ExecutionDomainOptions) {
@@ -525,7 +551,11 @@ export class ExecutionDomain {
     this.budget = options.budget
     this.runtime = options.runtime
     this.trace = options.trace
-    this.emitter = options.trace.bind(options.context.identity)
+    this.emitter = options.trace.bind(
+      options.context.identity,
+      traceCorrelationFromAgentContext(options.context),
+    )
+    this.checkpointGuards = options.checkpoint_guards ?? new Map()
   }
 
   get status(): ExecutionDomainStatus {
@@ -539,6 +569,36 @@ export class ExecutionDomain {
     })
   }
 
+  get hasActiveCheckpoints(): boolean {
+    for (const guard of this.checkpointGuards.values()) {
+      if (guard.active()) return true
+    }
+    return false
+  }
+
+  registerCheckpoint(
+    checkpointId: string,
+    guard: ExecutionDomainCheckpointGuard,
+  ): void {
+    const existing = this.checkpointGuards.get(checkpointId)
+    if (existing !== undefined && existing !== guard) {
+      throw new ExecutionDomainStateError(
+        `Checkpoint ${checkpointId} is already registered in this ExecutionDomain`,
+      )
+    }
+    this.checkpointGuards.set(checkpointId, guard)
+  }
+
+  unregisterCheckpoint(checkpointId: string): void {
+    this.checkpointGuards.delete(checkpointId)
+  }
+
+  assertExecutionAllowed(operation = 'protected execution'): void {
+    for (const guard of this.checkpointGuards.values()) {
+      if (guard.active()) guard.assert(operation)
+    }
+  }
+
   async appendTrace(input: AgentRuntimeEventInput): Promise<void> {
     await this.emitter.append({
       ...input,
@@ -550,10 +610,32 @@ export class ExecutionDomain {
   }
 
   async start(): Promise<void> {
+    this.assertCurrentHandoff()
+    await this.transition('RUNNING')
+  }
+
+  async waitForCheckpoint(): Promise<void> {
+    this.assertCurrentHandoff()
+    if (this.statusValue === 'WAITING_FOR_CHECKPOINT') return
+    await this.transition('WAITING_FOR_CHECKPOINT')
+  }
+
+  async resumeAfterCheckpoint(): Promise<void> {
+    this.assertCurrentHandoff()
+    if (this.statusValue === 'RUNNING') return
     await this.transition('RUNNING')
   }
 
   async complete(): Promise<void> {
+    this.assertCurrentHandoff()
+    this.assertExecutionAllowed('execution domain completion')
+    for (const checkpointId of this.handoff.mandatory_checkpoints) {
+      if (this.checkpointGuards.get(checkpointId)?.approved?.() !== true) {
+        throw new ExecutionDomainStateError(
+          `Mandatory Checkpoint ${checkpointId} must be approved before completion`,
+        )
+      }
+    }
     await this.transition('COMPLETED')
   }
 
@@ -567,6 +649,19 @@ export class ExecutionDomain {
 
   async cancel(): Promise<void> {
     await this.transition('CANCELLED')
+  }
+
+  assertCurrentHandoff(): void {
+    const record = this.record
+    if (
+      record.handoff_id !== this.handoff.handoff_id
+      || record.handoff_revision !== this.handoff.handoff_revision
+      || record.contract_digest !== this.handoff.contract_digest
+    ) {
+      throw new ExecutionDomainStateError(
+        `Execution Domain ${record.execution_domain_id} is not bound to its admitted Handoff`,
+      )
+    }
   }
 
   private async transition(next: ExecutionDomainStatus): Promise<void> {

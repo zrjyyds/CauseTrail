@@ -1509,3 +1509,329 @@ those remain later workflow contracts.
 `PHASE9.4.1_FROZEN`
 
 Next Exact Action: `PHASE9.4.2_CHECKPOINT_VALIDATION_CONTRACT`
+
+## PHASE9.4.2.1 Checkpoint + Validation Foundation - Implementation Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `IMPLEMENTATION_COMPLETE_PENDING_FREEZE`
+
+Starting HEAD: `f9378badcd1804a1a1054c10b42ef80afe5313ac`
+
+The Phase 9.4.2 contract is implemented as an offline, deterministic Runtime
+foundation. The implementation keeps the existing ExecutionDomain, AgentRuntime,
+ScopedToolRegistry and Runtime Trace boundaries and adds the missing
+Checkpoint/Validation control point.
+
+### D028 - Checkpoint validation is a separate control decision point
+
+**Context**
+
+An Executor completion claim does not establish that a Checkpoint's assertions
+passed. The contract requires immutable EvidenceRefs, an independent Validator
+result and a separate Supervisor decision. Protected execution must stop while
+that decision is pending.
+
+**Decision**
+
+Add immutable `CheckpointContract`, `EvidenceRef`, `ValidationRequest`,
+`ValidationResult` and `CheckpointDecision` values with canonical digests and
+typed replay conflicts. Bind them to ExecutionDomain, Handoff identity and
+revision. Keep `PASS`, `FAIL` and `INCONCLUSIVE` distinct. Connect active
+Checkpoints to one shared Runtime execution guard that blocks model requests,
+tool execution, tool bodies and domain completion until an authorized
+`APPROVE_CONTINUE` decision follows a current Validator `PASS`.
+
+Use the existing Runtime Trace for Checkpoint, Evidence, Validation and
+Decision correlation. Store bounded references and identities rather than
+Evidence bodies or private context.
+
+**Consequence**
+
+The offline Runtime can prove that Executor self-report does not release a
+Checkpoint, stale artifact or Handoff evidence cannot authorize continuation,
+and duplicate immutable operations do not create duplicate control effects.
+The implementation remains in-process and does not provide durable Supervisor
+orchestration, Snapshot, Recovery, Replacement Executor or real model
+execution.
+
+### Implementation evidence
+
+- Checkpoint/Validation foundation tests: 4/4 passed.
+- ExecutionDomain integration tests: 4/4 passed.
+- Full regression: 91 suites, 644 tests, 644 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- `git diff --check`: PASS.
+- No real Provider request or network experiment was made.
+
+### Gate
+
+`PHASE9.4.2.1_IMPLEMENTATION_COMPLETE`
+
+Next Exact Action: `PHASE9.4.3_SNAPSHOT_FAILURE_ATTRIBUTION_RECOVERY`
+
+## PHASE9.4.3 Snapshot + Failure Attribution + Recovery - Implementation Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `IMPLEMENTATION_COMPLETE_PENDING_FREEZE`
+
+Starting HEAD: `f9378badcd1804a1a1054c10b42ef80afe5313ac`
+
+Phase 9.4.3 establishes the offline recovery facts needed after Checkpoint
+approval: a stable Snapshot reference, a typed FailureRecord, artifact trust
+lineage and an explicit RecoveryDecision. The implementation stays within the
+existing ExecutionDomain, Handoff and Runtime Trace boundaries.
+
+### D029 - A stable Snapshot is a recoverable reference state, not a workspace copy
+
+`SnapshotContract` records the admitted Handoff identity, context,
+workspace, Permission, Budget, Trace position and artifact content identities.
+An approved Checkpoint can create a post-approval Snapshot, and a dangerous
+side effect can create a pre-side-effect Snapshot. The existing
+`workspace-snapshot.ts` remains a workspace-copy backend and does not establish
+approval or trust on its own.
+
+### D030 - Recovery preserves failure history and creates a new Executor identity
+
+`FailureRecord` keeps failure class, owner, retry/recovery policy, causal
+references and the last stable Snapshot. `RecoveryDecision` records a new
+recovery attempt and requires replay identity for current-step retries.
+Replacement recovery creates a new Handoff revision and target agent identity;
+it can carry only stable Snapshot references and ArtifactRefs proven `VALID` by
+the lineage registry. The failed domain and Trace remain part of history.
+
+### D031 - Artifact invalidation follows the consumed branch
+
+Artifact lineage records distinguish `UNVALIDATED`, `VALID`, `INVALID`,
+`SUSPECT`, `STALE` and `REQUIRES_REVALIDATION`. Invalidating an upstream
+artifact changes only its descendants to `REQUIRES_REVALIDATION`; unrelated
+artifacts retain their trust state until independently affected.
+
+### Implementation evidence
+
+- Phase 9.4.3 focused tests: 4/4 passed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Full regression: 92 suites, 648 tests, 648 passed, 0 failed.
+- Runtime Trace carries Snapshot, FailureRecord, artifact invalidation and
+  RecoveryDecision references through the same collector.
+- No real Provider request or network experiment was made.
+
+### Gate
+
+`PHASE9.4.3_IMPLEMENTATION_COMPLETE`
+
+Next Exact Action: `PHASE9.4.4_OFFLINE_SUPERVISOREXECUTOR_SCENARIO_MATRIX`
+
+## PHASE9.4.4 Offline SupervisorExecutor Scenario Matrix - Verification Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `IMPLEMENTATION_COMPLETE_PENDING_FREEZE`
+
+Starting HEAD: `f9378badcd1804a1a1054c10b42ef80afe5313ac`
+
+The deterministic offline matrix now exercises F01–F18 across the existing
+ExecutionDomain, Handoff, Checkpoint/Validation, Snapshot, FailureRecord,
+ArtifactLineage and Recovery contracts. It keeps Provider, Permission,
+Validator, Supervisor and recovery ownership separate and does not invoke a
+real model.
+
+### D032 - The offline gate is a scenario contract, not a Supervisor process
+
+The matrix records each failure class, recovery owner and safe next action as
+immutable in-process data. It verifies replay/idempotency, Snapshot lineage,
+Artifact trust, replacement identity and same-trace correlation before any
+real SupervisorExecutor E2E is attempted.
+
+### D033 - Recovery may carry only currently valid artifacts
+
+RecoveryDecision now checks carried `validated_artifact_refs` against the
+current ArtifactLineage registry. An artifact that is unvalidated, invalid or
+requires revalidation cannot enter a replacement Handoff as accepted input.
+
+### Implementation evidence
+
+- F01–F18: 18/18 passed.
+- Snapshot/Recovery replay and conflict checks: 1/1 passed.
+- Full regression: 93 suites, 667 tests, 667 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- No real Provider request or network experiment was made.
+
+### Gate
+
+`PHASE9.4.4_OFFLINE_SCENARIO_MATRIX_COMPLETE`
+
+Next Exact Action: `PHASE9.4.5_REAL_SUPERVISOREXECUTOR_E2E`
+
+## PHASE9.4.5 Real SupervisorExecutor E2E - Bounded Composition Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `OFFLINE_E2E_PASS_LIVE_NETWORK_BLOCKED_PENDING_FREEZE`
+
+Starting HEAD: `f9378badcd1804a1a1054c10b42ef80afe5313ac`
+
+The new bounded probe composes the existing Runtime Provider path with an
+isolated ExecutionDomain, exact file Resource scope, child Budget grant,
+independent deterministic Validator, mandatory Checkpoint, ArtifactLineage,
+persisted Snapshot references and explicit Recovery evidence.
+
+### D034 - The managed Provider path is now composed with the new Domain flow
+
+The positive offline E2E sends two OpenAI-compatible requests through
+`OpenAICompatibleProvider`, preserves the tool-call identity across the
+continuation, executes one authorized `read_file`, validates the persisted
+Executor observation independently, approves the mandatory Checkpoint and
+admits a Snapshot before Domain completion. Runtime model, tool and Budget
+events carry the same ExecutionDomain, Handoff and attempt correlation.
+
+### D035 - Validator rejection and Budget exhaustion fail closed in the composed flow
+
+An incorrect answer becomes `FAIL` and `REJECTED` without Snapshot creation.
+A one-attempt child Budget stops before a second Provider request and records
+`BUDGET_EXHAUSTED` plus an `ABORT_BRANCH` RecoveryDecision. Neither case is
+treated as a successful Executor result.
+
+### D036 - The real gate remains open after a transport failure
+
+The configured real probe was limited to two Provider attempts with retries
+disabled. It made one request, received no HTTP status and recorded
+`NetworkError / NETWORK_ERROR / fetch failed`; no Tool, Validator or Snapshot
+claim was made. Local diagnostics found DNS and TCP 443 reachability, while
+unauthenticated endpoint probes were reset before an HTTP response. This
+supports a transport or endpoint availability diagnosis, not a real E2E pass.
+
+### Implementation evidence
+
+- Phase 9.4.5 focused suite: 3/3 passed.
+- Full regression: 94 suites, 670 tests, 670 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- `git diff --check`: PASS.
+- Real run evidence: `outputs/phase-9.4-reliable-supervisor-executor/run-20260930T080804601Z`.
+
+### Gate
+
+`PHASE9.4.5_OFFLINE_COMPOSED_E2E_PASS_LIVE_NETWORK_BLOCKED`
+
+Next Exact Action: `RETRY_PHASE9.4.5_REAL_SUPERVISOREXECUTOR_E2E_AFTER_ENDPOINT_RECOVERY`
+
+## PHASE9.4.5 Real SupervisorExecutor Success Path - Verification Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `REAL_SUPERVISOR_EXECUTOR_E2E_PASS`
+
+### D037 - The real managed success path passed without changing Runtime semantics
+
+The existing Phase 9.4.5 runner resumed with the already configured
+Volcengine Ark Provider and `deepseek-v4-1-flash-260910`. The workflow used
+one Structured Handoff, one ExecutionDomain, two successful Provider requests,
+one exact-file `read_file`, one EvidenceRef, one independent deterministic
+Validator, one mandatory Checkpoint decision and one approved Snapshot.
+
+Validator `PASS` remained behind the active barrier until the Supervisor
+issued `APPROVE_CONTINUE`. Trace sequence markers prove the order through final
+Domain completion. No fallback, hidden retry, second Executor or new Provider
+abstraction was introduced.
+
+The first real run remains preserved as
+`EXTERNAL_PROVIDER_NETWORK_FAILURE` at the initial Provider request with
+`ABORT_BRANCH` recovery. The successful run is recorded separately at
+`outputs/phase-9.4.5-real-supervisor-executor/run-20260930T082626407Z`.
+
+### Implementation evidence
+
+- Real success path: PASS; Provider `200, 200`, one Tool execution,
+  Validator `PASS`, Checkpoint `APPROVED`, Snapshot created, Domain
+  `COMPLETED`.
+- Required success verification flags: PASS; secret/probe scan `0`, fixture
+  cleanup `YES`.
+- Baseline regression reused: 94 suites, 670 tests, 670 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- `git diff --check`: PASS.
+
+### Gate
+
+`PHASE9.4.5_PASS_READY_FOR_FREEZE`
+
+Next Exact Action: `PHASE9.4.5_FREEZE_COMMIT`
+
+## PHASE9.4 Reliable SupervisorExecutor Foundation - Consolidated Freeze
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `CONSOLIDATED_FREEZE_MILESTONE`
+
+Starting HEAD: `f9378badcd1804a1a1054c10b42ef80afe5313ac`
+
+### Commit history reconciliation
+
+Phase 9.4.2, Phase 9.4.3 and Phase 9.4.4 do not exist as independent Git
+commits. The starting HEAD is the Phase 9.4.1 Execution Domain and Structured
+Handoff foundation commit. The working tree therefore contains the accumulated
+implementation and verification from Phase 9.4.2 through Phase 9.4.5.
+
+The correct freeze shape is
+`CONSOLIDATED_PHASE9.4.2_TO_PHASE9.4.5_FREEZE`, with commit message:
+
+`feat(runtime): complete reliable supervisor executor foundation`
+
+This entry is included in that single consolidated freeze. The exact resulting
+commit hash is recorded in the external Phase 9.4 report, TASK_STATE and
+handoff after the commit is created.
+
+### Durable milestone lineage
+
+- Contract/design completed: Phase 9.4.0 reliable SupervisorExecutor contract
+  audit and Phase 9.4.2 Checkpoint/Validation contract.
+- Implementation completed: Phase 9.4.2.1 Checkpoint/Validation foundation and
+  Phase 9.4.3 Snapshot, Failure Attribution and Recovery implementation.
+- Offline verification completed: Phase 9.4.4 SupervisorExecutor scenario
+  matrix, including success, Validator rejection, Budget exhaustion and
+  recovery/lineage replay checks.
+- Real E2E completed: Phase 9.4.5 bounded managed SupervisorExecutor success
+  path and separately attributed external Provider failure path.
+
+### Frozen verified capability
+
+The consolidated foundation verifies the following single-process flow:
+
+`Structured Handoff -> ExecutionDomain -> Evidence -> Checkpoint -> Validator`
+` -> Barrier -> Supervisor Decision -> Snapshot -> Failure Attribution ->`
+`Recovery Decision -> Offline and real SupervisorExecutor completion`
+
+The reliability rules remain explicit: Executor claims require independent
+Evidence, Validator `PASS` does not itself release a Checkpoint barrier,
+`APPROVE_CONTINUE` belongs to the Supervisor/control authority, stable
+Snapshots are created only from approved workflow boundaries, and failures keep
+an explicit owner, stage, classification and recovery decision.
+
+The real success evidence uses the configured Volcengine Ark path and
+`deepseek-v4-1-flash-260910`. The earlier real Provider transport failure is
+preserved as `EXTERNAL_PROVIDER_NETWORK_FAILURE` with no Tool, Validator or
+Snapshot execution and `ABORT_BRANCH` recovery. No fallback, hidden retry,
+second Executor, streaming path or new Provider abstraction was introduced.
+
+Existing architecture decisions D028 and D029 already cover independent
+Checkpoint validation, explicit Supervisor approval and approved-boundary
+Snapshot creation. No new Decision ID is added by this consolidated freeze.
+
+### Scope boundary and next gate
+
+This milestone establishes a bounded single-process reliable
+SupervisorExecutor foundation. Crash-consistent persistence, process-crash
+recovery, distributed recovery, full private conversation-context isolation,
+TOCTOU control beyond the controlled test environment, real streaming,
+native-provider validation, exact monetary accounting and physical Provider
+retry observability remain residual boundaries where they are not already
+implemented.
+
+Gate: `PHASE9.4_RELIABLE_SUPERVISOR_EXECUTOR_MAINLINE_FROZEN`
+
+Next Exact Action: `PHASE9.5_RELIABILITY_GAP_AUDIT`

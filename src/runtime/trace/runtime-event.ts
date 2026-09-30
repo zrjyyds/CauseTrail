@@ -32,6 +32,15 @@ export const RUNTIME_EVENT_TYPES = [
   'TOOL_CALLED',
   'TOOL_COMPLETED',
   'CHECKPOINT_CREATED',
+  'CHECKPOINT_REACHED',
+  'EVIDENCE_SUBMITTED',
+  'VALIDATION_STARTED',
+  'VALIDATION_COMPLETED',
+  'CHECKPOINT_DECIDED',
+  'SNAPSHOT_CREATED',
+  'FAILURE_RECORDED',
+  'ARTIFACT_INVALIDATED',
+  'RECOVERY_DECIDED',
   'STATE_CHANGED',
   'ERROR_OCCURRED',
   'RUN_COMPLETED',
@@ -138,6 +147,17 @@ export type RuntimeEvent = Readonly<{
   handoff_id?: string
   handoff_revision?: number
   execution_attempt_id?: string
+  checkpoint_id?: string
+  evidence_ref_ids?: readonly string[]
+  validation_id?: string
+  validator_identity?: string
+  decision_id?: string
+  supervisor_identity?: string
+  causal_parent_ref?: string
+  snapshot_id?: string
+  failure_id?: string
+  recovery_id?: string
+  recovery_attempt_id?: string
   /** Logical Agent routing intent from AgentIdentity. */
   model_identity?: ModelIdentity
   /** Actual Provider/model selected for this dispatch, when Router-managed. */
@@ -348,6 +368,15 @@ const ALLOWED_EVENT_STATUSES: Readonly<
   TOOL_CALLED: ['STARTED'],
   TOOL_COMPLETED: ['SUCCEEDED', 'FAILED', 'BLOCKED', 'CANCELLED'],
   CHECKPOINT_CREATED: ['SUCCEEDED'],
+  CHECKPOINT_REACHED: ['SUCCEEDED'],
+  EVIDENCE_SUBMITTED: ['SUCCEEDED'],
+  VALIDATION_STARTED: ['STARTED'],
+  VALIDATION_COMPLETED: ['SUCCEEDED', 'FAILED', 'BLOCKED'],
+  CHECKPOINT_DECIDED: ['SUCCEEDED'],
+  SNAPSHOT_CREATED: ['SUCCEEDED'],
+  FAILURE_RECORDED: ['FAILED'],
+  ARTIFACT_INVALIDATED: ['SUCCEEDED'],
+  RECOVERY_DECIDED: ['SUCCEEDED'],
   STATE_CHANGED: RUNTIME_EVENT_STATUSES,
   ERROR_OCCURRED: ['FAILED'],
   RUN_COMPLETED: ['SUCCEEDED', 'FAILED', 'BLOCKED', 'CANCELLED'],
@@ -370,6 +399,17 @@ export const RuntimeEventSchema = z.object({
   handoff_id: IdentifierSchema.optional(),
   handoff_revision: z.number().int().nonnegative().optional(),
   execution_attempt_id: IdentifierSchema.optional(),
+  checkpoint_id: IdentifierSchema.optional(),
+  evidence_ref_ids: z.array(IdentifierSchema).max(256).optional(),
+  validation_id: IdentifierSchema.optional(),
+  validator_identity: IdentifierSchema.optional(),
+  decision_id: IdentifierSchema.optional(),
+  supervisor_identity: IdentifierSchema.optional(),
+  causal_parent_ref: IdentifierSchema.optional(),
+  snapshot_id: IdentifierSchema.optional(),
+  failure_id: IdentifierSchema.optional(),
+  recovery_id: IdentifierSchema.optional(),
+  recovery_attempt_id: IdentifierSchema.optional(),
   model_identity: ModelIdentitySchema.optional(),
   provider_model_identity: ProviderModelIdentitySchema.optional(),
   tool_name: z.string().min(1).max(128).optional(),
@@ -600,6 +640,39 @@ export function parseRuntimeEvent(value: unknown): RuntimeEvent {
     ...(event.execution_attempt_id === undefined
       ? {}
       : { execution_attempt_id: event.execution_attempt_id }),
+    ...(event.checkpoint_id === undefined
+      ? {}
+      : { checkpoint_id: event.checkpoint_id }),
+    ...(event.evidence_ref_ids === undefined
+      ? {}
+      : { evidence_ref_ids: Object.freeze([...event.evidence_ref_ids]) }),
+    ...(event.validation_id === undefined
+      ? {}
+      : { validation_id: event.validation_id }),
+    ...(event.validator_identity === undefined
+      ? {}
+      : { validator_identity: event.validator_identity }),
+    ...(event.decision_id === undefined
+      ? {}
+      : { decision_id: event.decision_id }),
+    ...(event.supervisor_identity === undefined
+      ? {}
+      : { supervisor_identity: event.supervisor_identity }),
+    ...(event.causal_parent_ref === undefined
+      ? {}
+      : { causal_parent_ref: event.causal_parent_ref }),
+    ...(event.snapshot_id === undefined
+      ? {}
+      : { snapshot_id: event.snapshot_id }),
+    ...(event.failure_id === undefined
+      ? {}
+      : { failure_id: event.failure_id }),
+    ...(event.recovery_id === undefined
+      ? {}
+      : { recovery_id: event.recovery_id }),
+    ...(event.recovery_attempt_id === undefined
+      ? {}
+      : { recovery_attempt_id: event.recovery_attempt_id }),
     ...(modelIdentity === undefined ? {} : { model_identity: modelIdentity }),
     ...(providerModelIdentity === undefined
       ? {}

@@ -9,6 +9,7 @@ import {
 import type { AgentContext } from '../agent-context.js'
 import {
   createRuntimeErrorMetadata,
+  traceCorrelationFromAgentContext,
   type TraceCollector,
   type TraceEmitter,
 } from '../trace/index.js'
@@ -49,6 +50,7 @@ export type ScopedToolRegistryOptions = Readonly<{
   permission: PermissionContext
   trace: TraceCollector
   file_resource_scope?: FileResourceScope
+  execution_guard?: (operation: string) => void
 }>
 
 type CatalogSnapshot = Readonly<{
@@ -76,15 +78,22 @@ function cloneAndFreezeJson(value: unknown): unknown {
 
 function snapshotDefinition(
   definition: ToolDefinition<unknown>,
+  guard?: (operation: string) => void,
 ): ToolDefinition<unknown> {
   return Object.freeze({
     ...definition,
     inputSchema: cloneAndFreezeJson(definition.inputSchema) as Record<string, unknown>,
+    ...(guard === undefined ? {} : {
+      run: async (input: unknown, context: ToolContext) => {
+        guard('tool body')
+        return definition.run(input, context)
+      },
+    }),
   })
 }
 
-function snapshotCatalog(base: ToolRegistry): CatalogSnapshot {
-  const definitions = base.list().map(snapshotDefinition)
+function snapshotCatalog(base: ToolRegistry, guard?: (operation: string) => void): CatalogSnapshot {
+  const definitions = base.list().map(definition => snapshotDefinition(definition, guard))
   const names = new Set<string>()
   for (const definition of definitions) {
     if (names.has(definition.name)) {
@@ -135,12 +144,13 @@ export class ScopedToolRegistry extends ToolRegistry {
   private readonly catalog: CatalogSnapshot
   private readonly executionDelegate: ToolRegistry
   private readonly emitter: TraceEmitter
+  private readonly executionGuard?: (operation: string) => void
 
   constructor(options: ScopedToolRegistryOptions, catalog?: CatalogSnapshot) {
     assertPermissionContextIdentity(options.permission, options.context.identity)
     options.trace.assertRun(options.context.run)
 
-    const snapshot = catalog ?? snapshotCatalog(options.base)
+    const snapshot = catalog ?? snapshotCatalog(options.base, options.execution_guard)
     const registeredNames = snapshot.definitions.map(tool => tool.name)
     const roleAllowed = options.permission.allowed_tools.filter(toolName =>
       isToolWithinRoleCeiling(options.permission.agent_role, toolName),
@@ -169,7 +179,11 @@ export class ScopedToolRegistry extends ToolRegistry {
     this.executionDelegate = catalog === undefined
       ? createSnapshotExecutor(snapshot)
       : options.base
-    this.emitter = options.trace.bind(options.context.identity)
+    this.emitter = options.trace.bind(
+      options.context.identity,
+      traceCorrelationFromAgentContext(options.context),
+    )
+    this.executionGuard = options.execution_guard
     Object.freeze(this)
   }
 
@@ -230,6 +244,7 @@ export class ScopedToolRegistry extends ToolRegistry {
     input: unknown,
     context: ToolContext,
   ): Promise<ToolResult> {
+    this.executionGuard?.('tool execution')
     const decision = this.checkPermission(toolName)
     if (!decision.allowed) {
       const error = decision.code === 'TOOL_NOT_FOUND'
@@ -258,6 +273,7 @@ export class ScopedToolRegistry extends ToolRegistry {
       context: this.context,
       permission: this.permission,
       trace: this.trace,
+      execution_guard: this.executionGuard,
       ...(this.file_resource_scope === undefined
         ? {}
         : { file_resource_scope: this.file_resource_scope }),
