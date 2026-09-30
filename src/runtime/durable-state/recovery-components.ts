@@ -34,6 +34,15 @@ import {
   DurableWorkflowStateStore,
   type LeaseToken,
 } from './workflow-state-store.js'
+import {
+  contextReference,
+  contextProjectionReference,
+  ContextProjectionError,
+  DurableContextProjectionStore,
+  validateRecoveryProjection,
+  type ContextProjectionRecord,
+  type ContextProjectionValidation,
+} from '../context/context-projection.js'
 
 export const DURABLE_SNAPSHOT_SCHEMA_VERSION = 1 as const
 export const TRACE_SEGMENT_SCHEMA_VERSION = 1 as const
@@ -92,6 +101,12 @@ export const RECOVERY_READINESS_STATES = [
   'SNAPSHOT_INVALID',
   'BUDGET_AMBIGUOUS',
   'TRACE_DEGRADED',
+  'CONTEXT_PROJECTION_MISSING',
+  'CONTEXT_PROJECTION_STALE',
+  'CONTEXT_DIGEST_MISMATCH',
+  'CONTEXT_POLICY_VIOLATION',
+  'CONTEXT_SOURCE_UNAVAILABLE',
+  'CONTEXT_DEGRADED',
   'STATE_CORRUPT',
   'LEASE_CONFLICT',
   'WORKSPACE_RECOVERY_REQUIRED',
@@ -988,6 +1003,7 @@ export type RecoveryComponentRefs = Readonly<{
   snapshot: DurableReference
   budget: DurableReference
   trace: NonNullable<DurableWorkflowState['trace_ref']>
+  context_projection?: DurableReference
 }>
 
 export async function commitRecoverySet(input: Readonly<{
@@ -1000,12 +1016,19 @@ export async function commitRecoverySet(input: Readonly<{
   budgetKey: string
   traceStore: DurableTraceSegmentStore
   traceSegment: TraceSegmentRecord
+  contextProjectionStore?: DurableContextProjectionStore
+  contextProjection?: ContextProjectionRecord
 }>): Promise<{ state: DurableWorkflowState, refs: RecoveryComponentRefs }> {
   const snapshotResult = await input.snapshotStore.write(input.snapshot)
   const snapshot = snapshotResult.record
   const budget = await input.budgetStore.read(input.budgetKey)
   if (budget === undefined) throw new RecoveryComponentError('BUDGET_LEDGER_NOT_FOUND')
   const trace = await input.traceStore.write(input.traceSegment)
+  const projection = input.contextProjection === undefined
+    ? null
+    : input.contextProjectionStore === undefined
+      ? (() => { throw new RecoveryComponentError('CONTEXT_PROJECTION_STORE_REQUIRED') })()
+      : (await input.contextProjectionStore.writeProjection(input.contextProjection)).record
   const current = await input.workflowStore.load()
   if (current.state_generation !== input.expectedGeneration
     || snapshot.task_id !== current.workflow.task_id
@@ -1018,16 +1041,29 @@ export async function commitRecoverySet(input: Readonly<{
     || budget.run_id !== current.workflow.run_id
     || trace.task_id !== current.workflow.task_id
     || trace.run_id !== current.workflow.run_id
-    || !current.execution_attempts.some(attempt => attempt.execution_attempt_id === trace.execution_attempt_id)) {
+    || !current.execution_attempts.some(attempt => attempt.execution_attempt_id === trace.execution_attempt_id)
+    || (projection !== null && (projection.task_id !== current.workflow.task_id
+      || projection.handoff_id !== current.current_handoff_ref.handoff_id
+      || projection.handoff_revision !== current.current_handoff_ref.handoff_revision
+      || projection.handoff_digest !== current.current_handoff_ref.contract_digest))) {
     throw new RecoveryComponentError('RECOVERY_COMPONENT_IDENTITY_MISMATCH')
   }
   if (snapshot.created_from_state_generation !== input.expectedGeneration) {
     throw new RecoveryComponentError('SNAPSHOT_GENERATION_CONFLICT')
   }
+  if (projection !== null) {
+    const expectedSnapshot = snapshotReference(snapshot)
+    if (projection.snapshot_ref === null
+      || projection.snapshot_ref.ref !== expectedSnapshot.ref
+      || projection.snapshot_ref.digest !== expectedSnapshot.digest) {
+      throw new RecoveryComponentError('CONTEXT_PROJECTION_STALE')
+    }
+  }
   const refs: RecoveryComponentRefs = Object.freeze({
     snapshot: snapshotReference(snapshot),
     budget: budgetReference(budget),
     trace: traceReference(trace),
+    ...(projection === null ? {} : { context_projection: contextProjectionReference(projection) }),
   })
   const state = await input.workflowStore.update(input.lease, input.expectedGeneration, current => ({
     ...current,
@@ -1037,6 +1073,16 @@ export async function commitRecoverySet(input: Readonly<{
     budget_state_ref: refs.budget,
     budget_recovery_ref: current.budget_recovery_ref ?? null,
     trace_ref: refs.trace,
+    ...(projection === null ? {} : {
+      context_ref: {
+        context_id: projection.target_identity.context_id,
+        owner_id: projection.target_identity.owner_id,
+        projection_ref: refs.context_projection!,
+        context_kind: projection.target_identity.context_kind,
+        version: projection.target_identity.version,
+        context_digest: projection.target_identity.digest,
+      },
+    }),
   }))
   return Object.freeze({ state, refs })
 }
@@ -1047,11 +1093,13 @@ export type RecoveryReadinessResult = Readonly<{
   snapshot_trust: SnapshotTrustState
   budget_trust: BudgetTrustState
   trace_trust: TraceTrustState
+  context_trust: ContextProjectionValidation['trust']
   source_manifest_generation: number
   source_attempt_id: string | null
   recovery_snapshot: DurableSnapshotRecord | null
   budget_recovery_result: BudgetRecoveryResult | null
   trace_continuation: TraceSegmentRecord | null
+  context_projection: ContextProjectionRecord | null
   reason_codes: readonly string[]
 }>
 
@@ -1062,6 +1110,8 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
   traceStore: DurableTraceSegmentStore
   budgetRecoveryResult?: BudgetRecoveryResult | null
   requireWorkspaceRecovery?: boolean
+  contextProjectionStore?: DurableContextProjectionStore
+  requireContextProjection?: boolean
 }>): Promise<RecoveryReadinessResult> {
   const state = input.state
   const snapshotResult = await input.snapshotStore.classify(
@@ -1096,11 +1146,61 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
         : 'CORRUPT_SINK'
     }
   }
+  const projectionRef = state.context_ref?.projection_ref ?? null
+  const contextRequired = input.requireContextProjection === true || projectionRef !== null
+  let contextTrust: ContextProjectionValidation['trust'] = 'VALID'
+  let contextProjection: ContextProjectionRecord | null = null
+  let contextValidation: ContextProjectionValidation | null = null
+  if (projectionRef === null) {
+    if (input.requireContextProjection === true) contextTrust = 'MISSING'
+  } else if (input.contextProjectionStore === undefined) {
+    contextTrust = 'SOURCE_UNAVAILABLE'
+  } else {
+    try {
+      const loaded = await input.contextProjectionStore.readProjection(projectionRef.ref)
+      if (projectionRef.digest !== loaded.projection_digest) {
+        contextTrust = 'DIGEST_MISMATCH'
+      } else if (state.context_ref !== null
+        && (state.context_ref.context_id !== loaded.target_identity.context_id
+          || (state.context_ref.context_digest !== undefined
+            && state.context_ref.context_digest !== loaded.target_identity.digest))) {
+        contextTrust = 'DIGEST_MISMATCH'
+      } else {
+        const availableSourceRefs = []
+        for (const source of loaded.source_context_refs) {
+          try {
+            const sourceRecord = await input.contextProjectionStore.readSharedContext(source.context_id, source.version)
+            availableSourceRefs.push(contextReference(sourceRecord.identity))
+          } catch {
+            // The validator below records the missing source as a blocking condition.
+          }
+        }
+        contextValidation = validateRecoveryProjection({
+          projection: loaded,
+          state,
+          snapshotRef: state.latest_stable_snapshot_ref,
+          availableSourceRefs,
+        })
+        contextTrust = contextValidation.trust
+        contextProjection = loaded
+      }
+    } catch (error) {
+      contextTrust = error instanceof ContextProjectionError && error.code === 'CONTEXT_PROJECTION_MISSING'
+        ? 'MISSING'
+        : error instanceof ContextProjectionError && error.code === 'CONTEXT_UNSUPPORTED_VERSION'
+          ? 'SOURCE_UNAVAILABLE'
+          : error instanceof ContextProjectionError && error.code === 'CONTEXT_DIGEST_MISMATCH'
+            ? 'DIGEST_MISMATCH'
+            : 'SOURCE_UNAVAILABLE'
+    }
+  }
   const reasons: string[] = []
   let identityMismatch = false
   if (snapshotResult.trust !== 'STABLE_VALID') reasons.push(`SNAPSHOT_${snapshotResult.trust}`)
   if (budgetTrust !== 'CLEAN') reasons.push(`BUDGET_${budgetTrust}`)
   if (traceTrust !== 'CONTINUOUS') reasons.push(`TRACE_${traceTrust}`)
+  if (contextRequired && contextTrust !== 'VALID') reasons.push(`CONTEXT_${contextTrust}`)
+  if (contextValidation !== null) reasons.push(...contextValidation.reason_codes)
   if (input.budgetRecoveryResult !== undefined && input.budgetRecoveryResult !== null
     && !input.budgetRecoveryResult.provider_admission_allowed) {
     reasons.push(`BUDGET_RECOVERY_${input.budgetRecoveryResult.state}`)
@@ -1133,17 +1233,33 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
   }
   const budgetUnsafe = input.budgetRecoveryResult !== undefined && input.budgetRecoveryResult !== null
     && !input.budgetRecoveryResult.provider_admission_allowed
+  const contextBlocking = contextRequired && (
+    contextTrust === 'MISSING'
+    || contextTrust === 'STALE'
+    || contextTrust === 'DIGEST_MISMATCH'
+    || contextTrust === 'POLICY_VIOLATION'
+    || contextTrust === 'SOURCE_UNAVAILABLE'
+    || contextValidation?.blocking === true
+  )
   const hardBlock = snapshotResult.trust !== 'STABLE_VALID'
     || budgetTrust !== 'CLEAN'
     || identityMismatch
     || budgetUnsafe
+    || contextBlocking
   const status: RecoveryReadinessState = hardBlock
     ? (snapshotResult.trust !== 'STABLE_VALID' ? 'SNAPSHOT_INVALID'
       : budgetTrust !== 'CLEAN' ? 'BUDGET_AMBIGUOUS'
-        : budgetUnsafe ? 'BUDGET_AMBIGUOUS' : 'STATE_CORRUPT')
+        : budgetUnsafe ? 'BUDGET_AMBIGUOUS'
+          : contextTrust === 'MISSING' ? 'CONTEXT_PROJECTION_MISSING'
+            : contextTrust === 'STALE' ? 'CONTEXT_PROJECTION_STALE'
+              : contextTrust === 'DIGEST_MISMATCH' ? 'CONTEXT_DIGEST_MISMATCH'
+                : contextTrust === 'POLICY_VIOLATION' ? 'CONTEXT_POLICY_VIOLATION'
+                  : contextTrust === 'SOURCE_UNAVAILABLE' ? 'CONTEXT_SOURCE_UNAVAILABLE'
+                    : 'STATE_CORRUPT')
     : input.requireWorkspaceRecovery === true
       ? 'WORKSPACE_RECOVERY_REQUIRED'
-      : traceTrust !== 'CONTINUOUS' ? 'TRACE_DEGRADED' : 'READY'
+      : contextTrust === 'DEGRADED' ? 'CONTEXT_DEGRADED'
+        : traceTrust !== 'CONTINUOUS' ? 'TRACE_DEGRADED' : 'READY'
   const blocking = hardBlock || status === 'WORKSPACE_RECOVERY_REQUIRED'
   return Object.freeze({
     status,
@@ -1151,11 +1267,13 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
     snapshot_trust: snapshotResult.trust,
     budget_trust: budgetTrust,
     trace_trust: traceTrust,
+    context_trust: contextTrust,
     source_manifest_generation: state.state_generation,
     source_attempt_id: state.active_attempt_id,
     recovery_snapshot: snapshotResult.record ?? null,
     budget_recovery_result: input.budgetRecoveryResult ?? null,
     trace_continuation: traceSegment,
+    context_projection: contextProjection,
     reason_codes: Object.freeze(reasons),
   })
 }
@@ -1168,6 +1286,8 @@ export async function recoverInterruptedAttempt(input: Readonly<{
   traceStore: DurableTraceSegmentStore
   takeover?: boolean
   requireWorkspaceRecovery?: boolean
+  contextProjectionStore?: DurableContextProjectionStore
+  requireContextProjection?: boolean
 }>): Promise<Readonly<{
   readiness: RecoveryReadinessResult
   state: DurableWorkflowState
@@ -1225,6 +1345,8 @@ export async function recoverInterruptedAttempt(input: Readonly<{
     traceStore: input.traceStore,
     budgetRecoveryResult: budgetResult,
     requireWorkspaceRecovery: input.requireWorkspaceRecovery,
+    contextProjectionStore: input.contextProjectionStore,
+    requireContextProjection: input.requireContextProjection,
   })
   if (readiness.blocking) {
     return Object.freeze({ readiness, state, lease, resumed_attempt_id: null })

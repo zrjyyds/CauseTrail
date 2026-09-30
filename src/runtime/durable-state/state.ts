@@ -70,7 +70,12 @@ export const DurableWorkflowStateSchema = z.object({
   }).strict().nullable(),
   artifact_lineage_head_ref: DurableReferenceSchema.nullable(),
   context_ref: z.object({
-    context_id: Id, owner_id: Id, projection_ref: DurableReferenceSchema.nullable(),
+    context_id: Id,
+    owner_id: Id,
+    projection_ref: DurableReferenceSchema.nullable(),
+    context_kind: z.string().min(1).max(64).optional(),
+    version: Sequence.optional(),
+    context_digest: DigestSchema.optional(),
   }).strict().nullable(),
   permission_scope_ref: DurableReferenceSchema,
   resource_scope_ref: DurableReferenceSchema,

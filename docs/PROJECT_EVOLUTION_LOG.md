@@ -1967,3 +1967,77 @@ recovery.
 `PHASE9.5.2_FROZEN_READY_FOR_CONTEXT_RECOVERY_CONTRACT`
 
 Next Exact Action: `PHASE9.5.3_CONTEXT_OWNERSHIP_AND_RECOVERY_PROJECTION_CONTRACT`
+
+## PHASE9.5.3 Context Ownership and Recovery Projection - Freeze Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `PHASE9.5.3_FROZEN`
+
+Implementation subphase: `PHASE9.5.3.1_CONTEXT_OWNERSHIP_AND_RECOVERY_PROJECTION_IMPLEMENTATION`
+
+Starting HEAD: `2997329640606768d7fce33b8d6182742b190e26`
+
+Phase 9.5.3.1 establishes the minimum Context foundation needed before
+Workspace and side-effect recovery. `ContextIdentity` distinguishes ownership,
+context kind, workflow/task lineage, execution domain, concrete attempt,
+version and digest. Executor-private Context is bound to the concrete
+`ExecutionAttempt`; a later attempt receives a new private Context identity and
+does not inherit the failed attempt's mutable message state.
+
+`SharedTaskContext` is immutable, versioned and digest-bound. Cross-role sharing
+uses immutable, purpose-bound `ContextProjection` records with explicit source
+versions, target identity, trust classification, privacy exclusions and exact
+Handoff/Snapshot binding. `RecoveryProjection` provides A2 only the validated
+and explicitly projected recovery references required by the current recovery
+set.
+
+The durable recovery set now includes an exact ContextProjection reference in
+addition to Snapshot, Budget and Trace references. The DurableWorkflowState
+manifest remains the authoritative commit pointer. Projection records written
+before manifest reference are orphan candidates and cannot become recovery
+targets through directory or timestamp scanning.
+
+### D040 - Recovered execution crosses attempt boundaries through explicit immutable Context projections
+
+Recovery across execution attempts must use an immutable, version/digest-bound
+ContextProjection. A recovered attempt receives a fresh Context identity and
+may consume only contractual, validated, approved or explicitly recovery-
+derived references. An Executor-unverified private claim cannot become a
+recovery fact without the existing Evidence, Validation and approval path.
+
+Raw private conversation, private reasoning, credentials, Authorization
+headers, secret tool output and hidden probe content are not default durable
+recovery state. Same-agent reuse does not authorize private Context reuse, and
+replacement Executor isolation is defined by a new ExecutionDomain, new
+ExecutionAttempt and new ContextIdentity.
+
+This decision freezes Context ownership and projection metadata only. It does
+not claim full conversation isolation across real processes, full Context body
+persistence, real Replacement Executor execution, process-kill recovery,
+Workspace recovery, side-effect replay, heartbeat leases, Provider recovery or
+distributed recovery.
+
+### Verification evidence
+
+- CTXI01-CTXI42: 42/42 passed.
+- Targeted suite: 1 suite, 42 tests, 42 passed, 0 failed.
+- CTX01-CTX16 coverage: 12 fully covered, 4 partially covered. Partial cases
+  retain the boundaries for artifact invalidation, explicit SharedTaskContext
+  refresh, real replacement execution and full runtime Validator prompt-flow
+  integration.
+- RC01-RC16 coverage: 13 fully covered, 3 partially covered. Partial cases
+  retain the boundaries for real process/Workspace resume, explicit shared
+  context refresh and real replacement orchestration.
+- Full regression: 97 suites, 780 tests, 780 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive context persistence matches: 0.
+- No raw conversation persistence, real Provider request, real process kill,
+  Workspace recovery or side-effect replay was performed.
+
+### Gate
+
+`PHASE9.5.3_FROZEN_READY_FOR_WORKSPACE_SIDE_EFFECT_RECOVERY_CONTRACT`
+
+Next Exact Action: `PHASE9.5.4_WORKSPACE_AND_SIDE_EFFECT_RECOVERY_CONTRACT`
