@@ -1835,3 +1835,68 @@ implemented.
 Gate: `PHASE9.4_RELIABLE_SUPERVISOR_EXECUTOR_MAINLINE_FROZEN`
 
 Next Exact Action: `PHASE9.5_RELIABILITY_GAP_AUDIT`
+
+## PHASE9.5.1 Durable State and Execution Attempt Foundation - Freeze Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `PHASE9.5.1_FROZEN`
+
+Starting HEAD: `a3baa70639219b8f02c7d4324a2d0a5c097564e8`
+
+Phase 9.5.1 establishes the local durability foundation required before
+implementing durable Snapshot, Budget and Trace recovery. The implementation
+adds a versioned `DurableWorkflowStateStore` as the authoritative local
+workflow-state abstraction. Runtime Trace remains causal observability and is
+not an authoritative recovery database; session JSONL and development output
+records remain outside runtime recovery state.
+
+The durable manifest stores workflow, Handoff, ExecutionDomain, attempt,
+Checkpoint and reference metadata with a canonical payload digest, monotonic
+generation and expected-generation compare-and-swap protection. Same-directory
+temporary-file replacement is synced before atomic rename. A short diagnostic
+recovery journal records write intent and commit markers without becoming an
+event-sourced workflow engine.
+
+ExecutionDomain identity remains the identity of the independently admitted
+execution owner. Each concrete `ExecutionAttempt` receives a fresh UUID-backed
+identity. Recovery marks an abandoned active attempt `INTERRUPTED`; an
+explicit resume mints a new attempt linked with `recovery_from_attempt_id`.
+The local lease and fencing epoch deny concurrent writers and fence an older
+writer after takeover.
+
+Recovery bootstrap is intentionally metadata-only and fail-closed. It validates
+schema, digest, generation, ownership and attempt state. It does not restore a
+Snapshot payload or workspace, replay a tool or side effect, reconcile Budget
+usage, persist private conversation content, resume a model request, or spawn a
+Replacement Executor.
+
+### D038 - Durable local workflow state is authoritative and recovered execution gets a new fenced attempt
+
+Durable local crash recovery must use the versioned workflow-state manifest as
+its authoritative state source. Runtime Trace may provide causal evidence and
+diagnostics, but it cannot decide which workflow state was durably committed.
+Every recovered concrete execution must mint a new `ExecutionAttempt` identity
+linked to the interrupted attempt, while generation checks and local fencing
+prevent a stale writer from replacing the newer authoritative state.
+
+This decision freezes the single-machine foundation only. It does not claim
+full process-crash recovery, side-effect exactly-once behavior, workspace
+rollback, durable context persistence, distributed recovery, heartbeat-based
+leases or provider retry reconciliation.
+
+### Verification evidence
+
+- D01-D26 durability foundation matrix: 26/26 passed.
+- Targeted durability suite: 1 suite, 26 tests, 26 passed, 0 failed.
+- Full regression: 95 suites, 696 tests, 696 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive persistence matches: 0.
+- No real Provider request and no real kill/restart experiment.
+
+### Gate
+
+`PHASE9.5.1_FROZEN_READY_FOR_DURABLE_RECOVERY_COMPONENTS`
+
+Next Exact Action: `PHASE9.5.2_DURABLE_SNAPSHOT_BUDGET_TRACE_RECOVERY_CONTRACT`

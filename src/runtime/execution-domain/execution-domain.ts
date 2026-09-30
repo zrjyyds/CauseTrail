@@ -41,6 +41,7 @@ import {
   parseHandoffContract,
   type HandoffContract,
 } from './handoff.js'
+import { createExecutionAttemptId } from '../execution-attempt.js'
 
 export const EXECUTION_DOMAIN_STATUSES = [
   'ADMITTED',
@@ -241,7 +242,7 @@ function domainIds(input: {
   return {
     execution_domain_id: `domain-${digest.slice(0, 32)}`,
     context_id: `context-${digest.slice(0, 32)}`,
-    execution_attempt_id: `attempt-${digest.slice(0, 32)}`,
+    execution_attempt_id: createExecutionAttemptId(),
   }
 }
 

@@ -7,6 +7,8 @@ export * from './trace/index.js'
 export * from './budget/index.js'
 export * from './permission/index.js'
 export * from './execution-domain/index.js'
+export * from './execution-attempt.js'
+export * from './durable-state/index.js'
 export { ToolRegistry } from '../tool.js'
 export type {
   ToolContext,
