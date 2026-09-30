@@ -31,9 +31,11 @@ export const DigestSchema = z.string().regex(/^[a-f0-9]{64}$/)
 export const DurableReferenceSchema = z.object({
   ref: Id,
   digest: DigestSchema.nullable(),
+  generation: Sequence.optional(),
   // A durable reference does not prove durability/recoverability of its target.
   durability: z.enum(['REFERENCE_ONLY', 'DURABLE']),
 }).strict()
+export type DurableReference = z.infer<typeof DurableReferenceSchema>
 
 export const DurableWorkflowStateSchema = z.object({
   schema_version: z.literal(DURABLE_STATE_SCHEMA_VERSION),
@@ -54,10 +56,17 @@ export const DurableWorkflowStateSchema = z.object({
   failure_refs: z.array(DurableReferenceSchema).max(10000),
   recovery_decision_refs: z.array(DurableReferenceSchema).max(10000),
   budget_state_ref: DurableReferenceSchema.nullable(),
+  budget_recovery_ref: DurableReferenceSchema.nullable().optional(),
   trace_ref: z.object({
     run_id: Id, session_id: Id, last_logical_sequence: Sequence,
     execution_attempt_id: ExecutionAttemptIdSchema.nullable(),
     sink_ref: Id.nullable(),
+    segment_id: Id.nullable().optional(),
+    segment_digest: DigestSchema.nullable().optional(),
+    segment_local_sequence: Sequence.optional(),
+    previous_segment_ref: Id.nullable().optional(),
+    recovery_from_attempt_id: ExecutionAttemptIdSchema.nullable().optional(),
+    recovery_snapshot_ref: DurableReferenceSchema.nullable().optional(),
   }).strict().nullable(),
   artifact_lineage_head_ref: DurableReferenceSchema.nullable(),
   context_ref: z.object({
@@ -72,7 +81,7 @@ export type DurableWorkflowSeed = Pick<DurableWorkflowState,
   'current_handoff_ref' | 'current_execution_domain_ref' | 'permission_scope_ref' | 'resource_scope_ref'>
   & Partial<Pick<DurableWorkflowState,
     'checkpoint_refs' | 'latest_stable_snapshot_ref' | 'failure_refs' | 'recovery_decision_refs'
-    | 'budget_state_ref' | 'trace_ref' | 'artifact_lineage_head_ref' | 'context_ref'>>
+    | 'budget_state_ref' | 'budget_recovery_ref' | 'trace_ref' | 'artifact_lineage_head_ref' | 'context_ref'>>
 
 const ManifestSchema = z.object({
   schema_version: z.literal(DURABLE_STATE_SCHEMA_VERSION),

@@ -1900,3 +1900,70 @@ leases or provider retry reconciliation.
 `PHASE9.5.1_FROZEN_READY_FOR_DURABLE_RECOVERY_COMPONENTS`
 
 Next Exact Action: `PHASE9.5.2_DURABLE_SNAPSHOT_BUDGET_TRACE_RECOVERY_CONTRACT`
+
+## PHASE9.5.2 Durable Snapshot, Budget and Trace Recovery Components - Freeze Milestone
+
+Date: 2026-09-30 (Asia/Shanghai)
+
+Status: `PHASE9.5.2_FROZEN_READY_FOR_CONTEXT_RECOVERY_CONTRACT`
+
+Implementation subphase: `PHASE9.5.2.1_DURABLE_SNAPSHOT_BUDGET_TRACE_RECOVERY_IMPLEMENTATION`
+
+Starting HEAD: `c0c6ccbf0ec2aa401e256900abe9b7e4f03f5e19`
+
+Phase 9.5.2.1 adds the local recovery components required by the Phase 9.5.2
+contract. `DurableSnapshotStore` persists immutable, versioned and
+digest-verified Snapshot records. Stable Snapshot creation remains gated by a
+validated Checkpoint and the Supervisor/control authority's `APPROVE_CONTINUE`
+decision. Snapshot records are component metadata and references; they do not
+copy workspace or conversation bodies.
+
+`BudgetLedgerStore` remains the sole mutable Budget authority. Durable Provider
+dispatch records preserve operation identity, reservation state, dispatch
+ambiguity, usage settlement, retry counters and A1-to-A2 reconciliation. A
+reservation is released only when non-dispatch is proven; unknown external
+usage is held or settled conservatively and never treated as zero cost.
+
+Trace recovery uses a new immutable segment for each concrete execution
+attempt. A2 links to A1's segment and recovery Snapshot through explicit
+metadata and segment-local sequence numbers. Trace remains observability and
+causal evidence, not authoritative workflow state.
+
+The implementation commits component records before the authoritative workflow
+manifest. The exact manifest generation and its Snapshot, Budget and Trace
+references define the committed local recovery set. Records written before that
+manifest commit remain orphan candidates and are never selected automatically.
+
+### D039 - The authoritative manifest commits a cross-component recovery set and historical facts remain monotonic
+
+The atomic `DurableWorkflowState` manifest is the commit pointer for a local
+recovery set. Snapshot, Budget and Trace component records must be persisted and
+verified before the manifest references their exact identities, generations and
+digests. A component record written before that manifest commit is not
+authoritative and cannot become a recovery target through timestamp or directory
+scanning.
+
+Recovering logical working state from a stable Snapshot does not roll back
+monotonic historical facts. Committed Budget usage, Trace history,
+ExecutionAttempt history, FailureRecords and RecoveryDecisions remain preserved
+through A1-to-A2 recovery. This decision does not claim workspace restoration,
+side-effect exactly-once behavior, full Context persistence, heartbeat leases,
+real process kill/restart recovery, real Provider recovery or distributed
+recovery.
+
+### Verification evidence
+
+- RBT01-RBT42: 42/42 passed.
+- Targeted suite: 1 suite, 42 tests, 42 passed, 0 failed.
+- Full regression: 96 suites, 738 tests, 738 passed, 0 failed.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive persistence matches: 0.
+- No real Provider request, real kill/restart experiment or workspace recovery
+  was performed.
+
+### Gate
+
+`PHASE9.5.2_FROZEN_READY_FOR_CONTEXT_RECOVERY_CONTRACT`
+
+Next Exact Action: `PHASE9.5.3_CONTEXT_OWNERSHIP_AND_RECOVERY_PROJECTION_CONTRACT`

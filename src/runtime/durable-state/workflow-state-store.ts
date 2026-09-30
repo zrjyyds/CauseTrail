@@ -188,6 +188,7 @@ export class DurableWorkflowStateStore {
         failure_refs: [],
         recovery_decision_refs: [],
         budget_state_ref: input.budget_state_ref ?? null,
+        budget_recovery_ref: null,
         trace_ref: input.trace_ref ?? null,
         artifact_lineage_head_ref: null,
         context_ref: input.context_ref ?? null,
@@ -453,8 +454,18 @@ export class DurableWorkflowStateStore {
   }
 }
 
-export function durableReference(ref: string, digest: string | null = null, durability: 'REFERENCE_ONLY' | 'DURABLE' = 'REFERENCE_ONLY') {
-  const parsed = DurableReferenceSchema.safeParse({ ref, digest, durability })
+export function durableReference(
+  ref: string,
+  digest: string | null = null,
+  durability: 'REFERENCE_ONLY' | 'DURABLE' = 'REFERENCE_ONLY',
+  generation?: number,
+) {
+  const parsed = DurableReferenceSchema.safeParse({
+    ref,
+    digest,
+    ...(generation === undefined ? {} : { generation }),
+    durability,
+  })
   if (!parsed.success) throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
   return parsed.data
 }
