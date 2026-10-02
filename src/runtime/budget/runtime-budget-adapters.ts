@@ -7,6 +7,7 @@ import type {
 } from '../../types.js'
 import { estimateMessagesTokens } from '../../utils/token-estimator.js'
 import type { AgentIdentity } from '../identity.js'
+import type { WorkloadAdmissionGuard } from '../durable-state/process-lifecycle.js'
 import {
   RuntimeInvocationDispatchError,
   RuntimeInvocationLifecycle,
@@ -90,6 +91,7 @@ export class BudgetedModelAdapter implements ModelAdapter {
     private readonly budget: BudgetManager,
     private readonly sequence: BudgetOperationSequence,
     invocationIdentity: RuntimeInvocationIdentity,
+    private readonly workloadGuard?: WorkloadAdmissionGuard,
   ) {
     this.invocationIdentity = createRuntimeInvocationIdentity(invocationIdentity)
     assertRuntimeInvocationIdentityMatchesAgentContext(
@@ -104,6 +106,7 @@ export class BudgetedModelAdapter implements ModelAdapter {
     messages: ChatMessage[],
     options?: ModelRequestOptions,
   ): Promise<AgentStep> {
+    await this.workloadGuard?.assertProviderDispatch()
     const operationId = this.sequence.next('MODEL_REQUEST')
     const lifecycle = new RuntimeInvocationLifecycle(this.invocationIdentity)
     const inputTokens = estimateMessagesTokens(messages)
@@ -178,6 +181,7 @@ export function createBudgetedToolRegistry(input: {
   base: ToolRegistry
   budget: BudgetManager
   sequence: BudgetOperationSequence
+  workloadGuard?: WorkloadAdmissionGuard
 }): ToolRegistry {
   return new Proxy(input.base, {
     get(target, property, receiver) {
@@ -187,6 +191,7 @@ export function createBudgetedToolRegistry(input: {
         toolInput: unknown,
         context: ToolContext,
       ): Promise<ToolResult> => {
+        await input.workloadGuard?.assertMutation()
         const operationId = input.sequence.next('TOOL_CALL')
         const receipt = await input.budget.reserve({
           operation_id: operationId,

@@ -1,6 +1,7 @@
 import { runAgentTurn } from '../agent-loop.js'
 import type { ChatMessage, ModelAdapter } from '../types.js'
 import type { AgentContext } from './agent-context.js'
+import type { WorkloadAdmissionGuard } from './durable-state/process-lifecycle.js'
 import {
   assertRuntimeInvocationIdentityMatchesAgentContext,
   runtimeInvocationIdentityFromAgentContext,
@@ -86,6 +87,7 @@ export class AgentRuntime {
     budget?: BudgetManager,
     router?: ModelRouter,
     private readonly executionGuard?: (operation: string) => void,
+    private readonly workloadGuard?: WorkloadAdmissionGuard,
   ) {
     this.context = context
     this.invocationIdentity = runtimeInvocationIdentityFromAgentContext(context)
@@ -226,13 +228,15 @@ export class AgentRuntime {
 
   private guardModel(model: ModelAdapter): ModelAdapter {
     const guard = this.executionGuard
-    if (guard === undefined) return model
+    const workloadGuard = this.workloadGuard
+    if (guard === undefined && workloadGuard === undefined) return model
     // Preserve model identity symbols and provider bindings on the adapter.
     return new Proxy(model, {
       get(target, property) {
         if (property === 'next') {
-          return (...args: Parameters<ModelAdapter['next']>) => {
-            guard('model request')
+          return async (...args: Parameters<ModelAdapter['next']>) => {
+            guard?.('model request')
+            await workloadGuard?.assertProviderDispatch()
             return target.next(...args)
           }
         }
@@ -270,11 +274,13 @@ export class AgentRuntime {
           base,
           budget: this.budget as BudgetManager,
           sequence,
+          workloadGuard: this.workloadGuard,
         }))
       : createBudgetedToolRegistry({
           base: args.tools,
           budget: this.budget,
           sequence,
+          workloadGuard: this.workloadGuard,
         })
 
     return {

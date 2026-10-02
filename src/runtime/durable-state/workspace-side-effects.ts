@@ -9,6 +9,7 @@ import type { ArtifactLineageRegistry, ArtifactLineageRecord } from '../executio
 import { atomicReplace, isIoCode, withWriterGate } from './local-io.js'
 import type { DurableReference, DurableWorkflowState } from './state.js'
 import type { DurableWorkflowStateStore, LeaseToken } from './workflow-state-store.js'
+import type { WorkloadAdmissionGuard } from './process-lifecycle.js'
 
 const execFile = promisify(execFileCallback)
 
@@ -1343,6 +1344,7 @@ export type ExactWriteMutationInput = Readonly<{
   workspace_root: string
   workflow_store: DurableWorkflowStateStore
   lease: LeaseToken
+  workload_guard?: WorkloadAdmissionGuard
   on_mutation_applied?: () => Promise<void>
 }>
 
@@ -1362,6 +1364,11 @@ export async function executeExactFileWrite(input: ExactWriteMutationInput): Pro
     input.execution_attempt_id,
     input.fencing_epoch,
     async () => {
+      if (input.workload_guard?.assertMutationWithinAuthority) {
+        await input.workload_guard.assertMutationWithinAuthority()
+      } else {
+        await input.workload_guard?.assertMutation()
+      }
       await assertContainedPath(workspaceRoot, target)
       const before = await readFileState(target, input.logical_path)
       const operationId = input.operation_id ?? `operation-${randomUUID()}`

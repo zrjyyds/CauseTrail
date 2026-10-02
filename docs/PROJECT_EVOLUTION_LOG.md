@@ -2119,3 +2119,78 @@ graceful shutdown, real process kill/restart recovery or real Provider recovery.
 `PHASE9.5.4_FROZEN_READY_FOR_PROCESS_LIFECYCLE_CONTRACT`
 
 Next Exact Action: `PHASE9.5.5_PROCESS_LIFECYCLE_AND_GRACEFUL_SHUTDOWN_CONTRACT`
+
+## PHASE9.5.5.1 Process Lifecycle and Graceful Shutdown - Freeze Milestone
+
+Date: 2026-10-02 (Asia/Shanghai)
+
+Status: `PHASE9.5.5.1_FROZEN`
+
+Implementation subphase: `PHASE9.5.5.1_PROCESS_LIFECYCLE_AND_GRACEFUL_SHUTDOWN_IMPLEMENTATION`
+
+Starting HEAD: `2204448fc3e7edc33aadb389d119e02ad34e81ce`
+
+Phase 9.5.5.1 establishes the local process lifecycle foundation. A Runtime
+process has a restart-safe `ProcessInstanceIdentity`; PID is retained only for
+local liveness and diagnostics. Durable process lifecycle facts are separate
+from workflow authority, and `RuntimeProcessLock` provides conservative local
+ownership with stale-owner takeover only when the available evidence proves it
+safe.
+
+Startup persists `STARTING`, acquires process ownership, classifies the
+predecessor, passes the startup recovery gate, persists `ACTIVE`, and only then
+opens ordinary workload admission. A successor detects an earlier `ACTIVE` or
+`QUIESCING` process without a clean marker as an unclean termination fact. The
+old process is not required to report its own crash, and process history remains
+monotonic.
+
+Provider dispatch and mutating Tool execution require the current process owner
+in addition to the existing attempt, workflow fence and budget/resource
+guards. Graceful shutdown closes ordinary admission before classifying in-flight
+work, persists recovery facts and authoritative state, writes `STOPPED_CLEAN`,
+and only then releases workflow ownership and the runtime process lock.
+`STOPPED_CLEAN` describes completion of the process shutdown protocol; it does
+not imply workflow completion or absence of future recovery work.
+
+Graceful shutdown reduces recovery ambiguity but is not a prerequisite for
+crash recovery correctness. The local foundation does not require heartbeat;
+heartbeat diagnostics, unified child-process ownership, multi-workflow registry,
+service integration, real hard-kill recovery and distributed ownership remain
+deferred. Real OS hard-kill recovery is intentionally unverified and belongs to
+Phase 9.5.6.
+
+### D042 - Process ownership is restart-safe and successor-recovered
+
+Process ownership is restart-safe and independent of PID. Ordinary workload
+admission and mutation require the current process owner in addition to the
+existing workflow attempt and fencing checks. Unclean termination is detected
+by a successor from durable lifecycle facts, rather than requiring a dead
+process to record its own crash. Graceful shutdown is an optimization for
+cleanliness, not a prerequisite for crash recovery correctness.
+
+This decision freezes the local ProcessInstanceIdentity, durable lifecycle
+store, RuntimeProcessLock, startup recovery gate, RuntimeAdmissionGate,
+provider/tool ownership guards, clean-marker ordering and graceful shutdown
+foundation. It does not claim heartbeat implementation, unified child-process
+ownership, full Windows signal coverage, real hard-kill recovery, real Provider
+recovery, arbitrary shell recovery, external API recovery, destructive Git
+recovery or distributed ownership.
+
+### Verification evidence
+
+- Process lifecycle targeted validation: 5 suites, 24 tests, 24 passed, 0 failed, 0 skipped.
+- PL01-PL16 coverage: 12 fully covered, 4 partially covered, 0 deferred.
+- GS01-GS24 coverage: 10 fully covered, 11 partially covered, 3 deferred.
+- HK01-HK12 coverage: 0 fully covered, 6 partially covered, 6 deferred; all evidence is simulated or durable-state based.
+- Signal coverage: SIGINT full, SIGTERM partial, SIGBREAK deferred, CLI controlled stop full, fatal error partial.
+- Full regression: 106 suites, 872 tests, 872 passed, 0 failed, 0 skipped.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive lifecycle persistence matches: 0 across lifecycle head/history, lock metadata and shutdown metadata.
+- No real hard kill, real Provider request, heartbeat implementation or Phase 9.5.6 experiment was performed.
+
+### Gate
+
+`PHASE9.5.5_FROZEN_READY_FOR_REAL_KILL_RESTART_CONTRACT`
+
+Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_CONTRACT`

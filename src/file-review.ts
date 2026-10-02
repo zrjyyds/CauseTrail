@@ -78,6 +78,7 @@ export async function applyReviewedFileChange(
       workspace_root: context.side_effects.workspace_root,
       workflow_store: context.side_effects.workflow_store,
       lease: context.side_effects.lease,
+      workload_guard: context.side_effects.workload_guard,
     })
   } else {
     await mkdir(path.dirname(targetPath), { recursive: true })

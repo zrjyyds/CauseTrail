@@ -6,6 +6,7 @@ import type { AgentLoopObserver } from './debug/harness-trace.js'
 import type { LeaseToken } from './runtime/durable-state/workflow-state-store.js'
 import type { DurableSideEffectStore } from './runtime/durable-state/workspace-side-effects.js'
 import type { DurableWorkflowStateStore } from './runtime/durable-state/workflow-state-store.js'
+import type { WorkloadAdmissionGuard } from './runtime/durable-state/process-lifecycle.js'
 
 export type ExactWriteMutationContext = Readonly<{
   store: DurableSideEffectStore
@@ -19,6 +20,7 @@ export type ExactWriteMutationContext = Readonly<{
   workspace_root: string
   workflow_store: DurableWorkflowStateStore
   lease: LeaseToken
+  workload_guard?: WorkloadAdmissionGuard
 }>
 
 export type ToolContext = {
