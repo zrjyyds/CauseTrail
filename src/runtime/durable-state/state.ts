@@ -57,6 +57,9 @@ export const DurableWorkflowStateSchema = z.object({
   recovery_decision_refs: z.array(DurableReferenceSchema).max(10000),
   budget_state_ref: DurableReferenceSchema.nullable(),
   budget_recovery_ref: DurableReferenceSchema.nullable().optional(),
+  workspace_state_ref: DurableReferenceSchema.nullable().optional(),
+  side_effect_state_ref: DurableReferenceSchema.nullable().optional(),
+  workspace_admission_ref: DurableReferenceSchema.nullable().optional(),
   trace_ref: z.object({
     run_id: Id, session_id: Id, last_logical_sequence: Sequence,
     execution_attempt_id: ExecutionAttemptIdSchema.nullable(),

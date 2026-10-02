@@ -164,6 +164,8 @@ export class DurableWorkflowStateStore {
     checkpoint_refs?: DurableWorkflowState['checkpoint_refs']
     latest_stable_snapshot_ref?: DurableWorkflowState['latest_stable_snapshot_ref']
     budget_state_ref?: DurableWorkflowState['budget_state_ref']
+    workspace_state_ref?: DurableWorkflowState['workspace_state_ref']
+    side_effect_state_ref?: DurableWorkflowState['side_effect_state_ref']
     trace_ref?: DurableWorkflowState['trace_ref']
     context_ref?: DurableWorkflowState['context_ref']
   }, token: LeaseToken): Promise<DurableWorkflowState> {
@@ -189,6 +191,8 @@ export class DurableWorkflowStateStore {
         recovery_decision_refs: [],
         budget_state_ref: input.budget_state_ref ?? null,
         budget_recovery_ref: null,
+        workspace_state_ref: input.workspace_state_ref ?? null,
+        side_effect_state_ref: input.side_effect_state_ref ?? null,
         trace_ref: input.trace_ref ?? null,
         artifact_lineage_head_ref: null,
         context_ref: input.context_ref ?? null,
@@ -328,6 +332,65 @@ export class DurableWorkflowStateStore {
   }
 
   async inspectLease(): Promise<LeaseFile | null> { return this.readLeaseFile() }
+
+  /**
+   * Validate mutation authority at the operation boundary.
+   *
+   * A fencing epoch recorded on an operation is only evidence of what the
+   * caller believed when the operation was created.  The lease and the
+   * authoritative manifest must still name the same live attempt when the
+   * mutation is about to start.
+   */
+  async assertMutationAuthority(
+    token: LeaseToken,
+    executionAttemptId: string,
+    fencingEpoch: number,
+  ): Promise<DurableWorkflowState> {
+    if (token.fencing_epoch !== fencingEpoch) throw new DurableStateError('FENCED_WRITER')
+    return withWriterGate(path.dirname(this.files.manifest), async () => {
+      return this.assertMutationAuthorityUnderGate(token, executionAttemptId, fencingEpoch)
+    })
+  }
+
+  /**
+   * Hold the workflow writer gate across the caller's mutation boundary.  A
+   * check followed by a later filesystem write is insufficient: a takeover
+   * can otherwise advance the lease between those two operations.  Recovery
+   * mutations use this method so the authority check and the mutation are one
+   * local fenced interval.
+   */
+  async withMutationAuthority<T>(
+    token: LeaseToken,
+    executionAttemptId: string,
+    fencingEpoch: number,
+    mutation: (state: DurableWorkflowState) => Promise<T>,
+  ): Promise<T> {
+    if (token.fencing_epoch !== fencingEpoch) throw new DurableStateError('FENCED_WRITER')
+    return withWriterGate(path.dirname(this.files.manifest), async () => {
+      const current = await this.assertMutationAuthorityUnderGate(token, executionAttemptId, fencingEpoch)
+      return mutation(current)
+    })
+  }
+
+  private async assertMutationAuthorityUnderGate(
+    token: LeaseToken,
+    executionAttemptId: string,
+    fencingEpoch: number,
+  ): Promise<DurableWorkflowState> {
+    const lease = await this.assertLeaseUnderGate(token)
+    const current = (await this.loadManifestUnderGate()).payload
+    const active = current.execution_attempts.find(
+      attempt => attempt.execution_attempt_id === executionAttemptId,
+    )
+    if (lease.fencing_epoch !== fencingEpoch
+      || current.fencing_epoch !== fencingEpoch
+      || current.active_attempt_id !== executionAttemptId
+      || active === undefined
+      || (active.status !== 'CREATED' && active.status !== 'RUNNING')) {
+      throw new DurableStateError('FENCED_WRITER')
+    }
+    return current
+  }
 
   private async commitUnderGate(
     lease: LeaseFile,

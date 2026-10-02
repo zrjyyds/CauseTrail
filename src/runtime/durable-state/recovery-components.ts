@@ -37,12 +37,32 @@ import {
 import {
   contextReference,
   contextProjectionReference,
+  createContextIdentity,
+  createRecoveryProjection,
+  createFreshRecoveryAgentContext,
   ContextProjectionError,
   DurableContextProjectionStore,
   validateRecoveryProjection,
   type ContextProjectionRecord,
   type ContextProjectionValidation,
 } from '../context/context-projection.js'
+import {
+  type DurableWorkspaceStateStore,
+  DurableSideEffectStore,
+  type RecoveryWorkspaceAdmission,
+  type SideEffectRecoveryResult,
+  type SideEffectRecord,
+  type WorkspaceRecoveryResult,
+  type WorkspaceStateRef,
+  type WorkspaceTrustState,
+  workspaceStateReference,
+  prepareWorkspaceRecovery,
+  revalidateRecoveryWorkspace,
+  admitRecoveryWorkspace,
+  persistRecoveryWorkspaceMetadata,
+  sideEffectReference,
+  type WorkspaceRecoveryPlan,
+} from './workspace-side-effects.js'
 
 export const DURABLE_SNAPSHOT_SCHEMA_VERSION = 1 as const
 export const TRACE_SEGMENT_SCHEMA_VERSION = 1 as const
@@ -107,6 +127,13 @@ export const RECOVERY_READINESS_STATES = [
   'CONTEXT_POLICY_VIOLATION',
   'CONTEXT_SOURCE_UNAVAILABLE',
   'CONTEXT_DEGRADED',
+  'WORKSPACE_INVALID',
+  'WORKSPACE_DIRTY',
+  'WORKSPACE_DIVERGED',
+  'WORKSPACE_QUARANTINED',
+  'SIDE_EFFECT_AMBIGUOUS',
+  'SIDE_EFFECT_RECONCILIATION_REQUIRED',
+  'READY_TO_RESUME_EXECUTION',
   'STATE_CORRUPT',
   'LEASE_CONFLICT',
   'WORKSPACE_RECOVERY_REQUIRED',
@@ -1004,6 +1031,8 @@ export type RecoveryComponentRefs = Readonly<{
   budget: DurableReference
   trace: NonNullable<DurableWorkflowState['trace_ref']>
   context_projection?: DurableReference
+  workspace_state?: DurableReference
+  side_effect?: DurableReference
 }>
 
 export async function commitRecoverySet(input: Readonly<{
@@ -1018,7 +1047,15 @@ export async function commitRecoverySet(input: Readonly<{
   traceSegment: TraceSegmentRecord
   contextProjectionStore?: DurableContextProjectionStore
   contextProjection?: ContextProjectionRecord
+  workspaceStateStore?: DurableWorkspaceStateStore
+  workspaceState?: WorkspaceStateRef
+  sideEffectReference?: DurableReference
 }>): Promise<{ state: DurableWorkflowState, refs: RecoveryComponentRefs }> {
+  const workspaceState = input.workspaceState === undefined
+    ? null
+    : input.workspaceStateStore === undefined
+      ? (() => { throw new RecoveryComponentError('WORKSPACE_STATE_STORE_REQUIRED') })()
+      : (await input.workspaceStateStore.write(input.workspaceState)).record
   const snapshotResult = await input.snapshotStore.write(input.snapshot)
   const snapshot = snapshotResult.record
   const budget = await input.budgetStore.read(input.budgetKey)
@@ -1051,6 +1088,17 @@ export async function commitRecoverySet(input: Readonly<{
   if (snapshot.created_from_state_generation !== input.expectedGeneration) {
     throw new RecoveryComponentError('SNAPSHOT_GENERATION_CONFLICT')
   }
+  if (workspaceState !== null && workspaceState.workspace_id.length === 0) {
+    throw new RecoveryComponentError('WORKSPACE_IDENTITY_MISMATCH')
+  }
+  if (workspaceState !== null) {
+    const expectedWorkspaceRef = workspaceStateReference(workspaceState)
+    if (snapshot.workspace_state_ref !== expectedWorkspaceRef.ref) {
+      throw new RecoveryComponentError('WORKSPACE_REF_MISMATCH')
+    }
+  } else if (/^workspace-state-[a-f0-9]{64}$/.test(snapshot.workspace_state_ref)) {
+    throw new RecoveryComponentError('WORKSPACE_STATE_REQUIRED')
+  }
   if (projection !== null) {
     const expectedSnapshot = snapshotReference(snapshot)
     if (projection.snapshot_ref === null
@@ -1064,6 +1112,8 @@ export async function commitRecoverySet(input: Readonly<{
     budget: budgetReference(budget),
     trace: traceReference(trace),
     ...(projection === null ? {} : { context_projection: contextProjectionReference(projection) }),
+    ...(workspaceState === null ? {} : { workspace_state: workspaceStateReference(workspaceState) }),
+    ...(input.sideEffectReference === undefined ? {} : { side_effect: input.sideEffectReference }),
   })
   const state = await input.workflowStore.update(input.lease, input.expectedGeneration, current => ({
     ...current,
@@ -1072,6 +1122,8 @@ export async function commitRecoverySet(input: Readonly<{
     latest_stable_snapshot_ref: refs.snapshot,
     budget_state_ref: refs.budget,
     budget_recovery_ref: current.budget_recovery_ref ?? null,
+    ...(workspaceState === null ? {} : { workspace_state_ref: refs.workspace_state! }),
+    ...(input.sideEffectReference === undefined ? {} : { side_effect_state_ref: input.sideEffectReference }),
     trace_ref: refs.trace,
     ...(projection === null ? {} : {
       context_ref: {
@@ -1100,20 +1152,34 @@ export type RecoveryReadinessResult = Readonly<{
   budget_recovery_result: BudgetRecoveryResult | null
   trace_continuation: TraceSegmentRecord | null
   context_projection: ContextProjectionRecord | null
+  workspace_trust: WorkspaceTrustState | 'NOT_EVALUATED'
+  workspace_recovery: WorkspaceRecoveryResult | null
+  side_effect_recovery: SideEffectRecoveryResult | null
+  recovery_workspace: RecoveryWorkspaceAdmission | null
+  safe_to_resume_execution: boolean
   reason_codes: readonly string[]
 }>
 
 export async function evaluateRecoveryReadiness(input: Readonly<{
   state: DurableWorkflowState
+  workflowStore?: DurableWorkflowStateStore
+  lease?: LeaseToken
   snapshotStore: DurableSnapshotStore
   budgetStore: DurableBudgetLedgerStore
   traceStore: DurableTraceSegmentStore
   budgetRecoveryResult?: BudgetRecoveryResult | null
   requireWorkspaceRecovery?: boolean
+  workspaceStateStore?: DurableWorkspaceStateStore
+  workspaceRecovery?: WorkspaceRecoveryResult | null
+  sideEffectRecovery?: SideEffectRecoveryResult | null
+  sideEffectStore?: DurableSideEffectStore
+  recoveryWorkspace?: RecoveryWorkspaceAdmission | null
   contextProjectionStore?: DurableContextProjectionStore
   requireContextProjection?: boolean
 }>): Promise<RecoveryReadinessResult> {
   const state = input.state
+  const authoritativeWorkspaceRef = state.workspace_state_ref ?? null
+  const authoritativeSideEffectRef = state.side_effect_state_ref ?? null
   const snapshotResult = await input.snapshotStore.classify(
     state.latest_stable_snapshot_ref,
     state.state_generation,
@@ -1194,8 +1260,114 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
             : 'SOURCE_UNAVAILABLE'
     }
   }
+  const workspaceRecovery = input.workspaceRecovery ?? null
+  const workspaceTrust: WorkspaceTrustState | 'NOT_EVALUATED' = workspaceRecovery?.trust ?? 'NOT_EVALUATED'
+  const sideEffectRecovery = input.sideEffectRecovery ?? null
+  const recoveryWorkspace = input.recoveryWorkspace ?? null
   const reasons: string[] = []
   let identityMismatch = false
+  let workspaceReferenceUnavailable = false
+  let workspaceReferenceMismatch = false
+  let sideEffectReferenceUnavailable = false
+  let sideEffectReferenceMismatch = false
+  let durableSideEffect: SideEffectRecord | null = null
+  const workspaceRequired = input.requireWorkspaceRecovery === true || authoritativeWorkspaceRef !== null
+  let authorityInvalid = false
+  let unresolvedSideEffects = false
+  if (workspaceRequired) {
+    try {
+      if (input.workflowStore === undefined || input.lease === undefined) throw new Error()
+      const [manifest, lease] = await Promise.all([input.workflowStore.load(), input.workflowStore.inspectLease()])
+      if (sha256Canonical(manifest) !== sha256Canonical(state)
+        || lease?.state !== 'HELD'
+        || lease.lease_owner_id !== input.lease.lease_owner_id
+        || lease.fencing_epoch !== input.lease.fencing_epoch
+        || state.fencing_epoch !== input.lease.fencing_epoch) throw new Error()
+    } catch {
+      authorityInvalid = true
+      reasons.push('LEASE_CONFLICT')
+    }
+    if (authoritativeWorkspaceRef === null) {
+      workspaceReferenceUnavailable = true
+      reasons.push('WORKSPACE_SOURCE_UNAVAILABLE')
+    }
+  }
+
+  if (authoritativeWorkspaceRef !== null) {
+    if (input.workspaceStateStore === undefined) {
+      workspaceReferenceUnavailable = true
+      reasons.push('WORKSPACE_SOURCE_UNAVAILABLE')
+    } else {
+      try {
+        const loadedWorkspace = await input.workspaceStateStore.read(authoritativeWorkspaceRef)
+        if (recoveryWorkspace !== null && (recoveryWorkspace.workspace_id !== loadedWorkspace.workspace_id
+          || recoveryWorkspace.source_state_digest !== loadedWorkspace.state_digest
+          || recoveryWorkspace.workspace_generation !== loadedWorkspace.workspace_generation
+          || recoveryWorkspace.verified_state_digest !== loadedWorkspace.state_digest
+          || sha256Canonical(recoveryWorkspace.source_state_ref) !== sha256Canonical(authoritativeWorkspaceRef))) {
+          workspaceReferenceMismatch = true
+          reasons.push('WORKSPACE_REF_MISMATCH')
+        }
+        if (workspaceRecovery?.expected_state !== null
+          && workspaceRecovery?.expected_state !== undefined
+          && (workspaceRecovery.expected_state.state_digest !== loadedWorkspace.state_digest
+            || workspaceRecovery.expected_state.workspace_generation !== loadedWorkspace.workspace_generation)) {
+          workspaceReferenceMismatch = true
+          reasons.push('WORKSPACE_REF_MISMATCH')
+        }
+      } catch {
+        workspaceReferenceUnavailable = true
+        reasons.push('WORKSPACE_SOURCE_UNAVAILABLE')
+      }
+    }
+  }
+  // The ledger is the authority for outstanding operations. Caller-provided
+  // results cannot hide another unresolved operation (including older attempts).
+  if (workspaceRequired || authoritativeSideEffectRef !== null) {
+    if (input.sideEffectStore === undefined) {
+      sideEffectReferenceUnavailable = true
+      reasons.push('SIDE_EFFECT_SOURCE_UNAVAILABLE')
+    } else {
+      try {
+        const records = await input.sideEffectStore.list()
+        const attempts = new Set(state.execution_attempts.map(attempt => attempt.execution_attempt_id))
+        unresolvedSideEffects = records.some(record => {
+          if (!attempts.has(record.execution_attempt_id)) return false
+          if (record.effect_class === 'READ_ONLY' || record.status === 'ABORTED_BEFORE_EXECUTION') return false
+          return !(['COMMITTED_OBSERVED', 'RECONCILED'].includes(record.status)
+            && record.expected_post_state_ref !== null
+            && sha256Canonical(record.expected_post_state_ref) === sha256Canonical(record.observed_post_state_ref))
+        })
+        if (unresolvedSideEffects) reasons.push('SIDE_EFFECT_RECONCILIATION_REQUIRED')
+      } catch {
+        sideEffectReferenceUnavailable = true
+        reasons.push('SIDE_EFFECT_SOURCE_UNAVAILABLE')
+      }
+    }
+  }
+  if (authoritativeSideEffectRef !== null) {
+    if (input.sideEffectStore === undefined) {
+      sideEffectReferenceUnavailable = true
+      reasons.push('SIDE_EFFECT_SOURCE_UNAVAILABLE')
+    } else {
+      try {
+        durableSideEffect = await input.sideEffectStore.read(authoritativeSideEffectRef.ref)
+        if (authoritativeSideEffectRef.digest !== durableSideEffect.record_digest
+          || (authoritativeSideEffectRef.generation !== undefined
+            && authoritativeSideEffectRef.generation !== durableSideEffect.record_revision)) {
+          sideEffectReferenceMismatch = true
+          reasons.push('SIDE_EFFECT_REF_MISMATCH')
+        }
+        if (sideEffectRecovery === null
+          && !['RECONCILED', 'FAILED_OBSERVED', 'ABORTED_BEFORE_EXECUTION'].includes(durableSideEffect.status)) {
+          reasons.push('SIDE_EFFECT_RECONCILIATION_REQUIRED')
+        }
+      } catch {
+        sideEffectReferenceUnavailable = true
+        reasons.push('SIDE_EFFECT_SOURCE_UNAVAILABLE')
+      }
+    }
+  }
   if (snapshotResult.trust !== 'STABLE_VALID') reasons.push(`SNAPSHOT_${snapshotResult.trust}`)
   if (budgetTrust !== 'CLEAN') reasons.push(`BUDGET_${budgetTrust}`)
   if (traceTrust !== 'CONTINUOUS') reasons.push(`TRACE_${traceTrust}`)
@@ -1204,6 +1376,14 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
   if (input.budgetRecoveryResult !== undefined && input.budgetRecoveryResult !== null
     && !input.budgetRecoveryResult.provider_admission_allowed) {
     reasons.push(`BUDGET_RECOVERY_${input.budgetRecoveryResult.state}`)
+  }
+  if (workspaceRecovery !== null && workspaceRecovery.blocking) reasons.push(...workspaceRecovery.reason_codes)
+  if (sideEffectRecovery !== null) {
+    if (sideEffectRecovery.blocking) {
+      reasons.push(`SIDE_EFFECT_${sideEffectRecovery.state}`)
+      if (sideEffectRecovery.state === 'AMBIGUOUS_BLOCK') reasons.push('SIDE_EFFECT_AMBIGUOUS')
+    }
+    else if (sideEffectRecovery.state === 'SAFE_TO_RETRY') reasons.push('SIDE_EFFECT_RECONCILIATION_REQUIRED')
   }
   if (snapshotResult.record !== undefined) {
     const record = snapshotResult.record
@@ -1217,6 +1397,10 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
       || record.execution_domain_id !== state.current_execution_domain_ref.execution_domain_id
       || !attemptKnown) {
       reasons.push('SNAPSHOT_WORKFLOW_IDENTITY_MISMATCH')
+      identityMismatch = true
+    }
+    if (authoritativeWorkspaceRef !== null && record.workspace_state_ref !== authoritativeWorkspaceRef.ref) {
+      reasons.push('SNAPSHOT_WORKSPACE_STATE_REF_MISMATCH')
       identityMismatch = true
     }
   }
@@ -1241,26 +1425,61 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
     || contextTrust === 'SOURCE_UNAVAILABLE'
     || contextValidation?.blocking === true
   )
+  const workspaceRequiredButMissing = workspaceRequired
+    && (workspaceRecovery === null || recoveryWorkspace === null)
+  const workspaceBlocking = workspaceRequiredButMissing
+    || workspaceReferenceUnavailable
+    || workspaceReferenceMismatch
+    || (workspaceRecovery !== null && (
+      workspaceRecovery.blocking || workspaceRecovery.status !== 'STABLE_MATCH'
+    ))
+  const sideEffectRequired = authoritativeSideEffectRef !== null
+  const sideEffectBlocking = sideEffectReferenceUnavailable
+    || sideEffectReferenceMismatch
+    || unresolvedSideEffects
+    || (sideEffectRequired && durableSideEffect !== null && sideEffectRecovery === null
+      && !['RECONCILED', 'FAILED_OBSERVED', 'ABORTED_BEFORE_EXECUTION'].includes(durableSideEffect.status))
+    || (sideEffectRecovery !== null && (
+    sideEffectRecovery.blocking || sideEffectRecovery.state === 'SAFE_TO_RETRY'
+    ))
   const hardBlock = snapshotResult.trust !== 'STABLE_VALID'
+    || authorityInvalid
     || budgetTrust !== 'CLEAN'
     || identityMismatch
     || budgetUnsafe
     || contextBlocking
+    || workspaceBlocking
+    || sideEffectBlocking
   const status: RecoveryReadinessState = hardBlock
-    ? (snapshotResult.trust !== 'STABLE_VALID' ? 'SNAPSHOT_INVALID'
+    ? (authorityInvalid ? 'LEASE_CONFLICT' : snapshotResult.trust !== 'STABLE_VALID' ? 'SNAPSHOT_INVALID'
       : budgetTrust !== 'CLEAN' ? 'BUDGET_AMBIGUOUS'
         : budgetUnsafe ? 'BUDGET_AMBIGUOUS'
           : contextTrust === 'MISSING' ? 'CONTEXT_PROJECTION_MISSING'
             : contextTrust === 'STALE' ? 'CONTEXT_PROJECTION_STALE'
               : contextTrust === 'DIGEST_MISMATCH' ? 'CONTEXT_DIGEST_MISMATCH'
-                : contextTrust === 'POLICY_VIOLATION' ? 'CONTEXT_POLICY_VIOLATION'
-                  : contextTrust === 'SOURCE_UNAVAILABLE' ? 'CONTEXT_SOURCE_UNAVAILABLE'
-                    : 'STATE_CORRUPT')
-    : input.requireWorkspaceRecovery === true
-      ? 'WORKSPACE_RECOVERY_REQUIRED'
+                  : contextTrust === 'POLICY_VIOLATION' ? 'CONTEXT_POLICY_VIOLATION'
+                    : contextTrust === 'SOURCE_UNAVAILABLE' ? 'CONTEXT_SOURCE_UNAVAILABLE'
+                      : identityMismatch ? 'STATE_CORRUPT'
+                      : sideEffectRecovery?.state === 'AMBIGUOUS_BLOCK' ? 'SIDE_EFFECT_AMBIGUOUS'
+                      : workspaceRecovery?.status === 'EXTERNAL_DIVERGENCE' ? 'WORKSPACE_DIVERGED'
+                      : workspaceRecovery?.status === 'DIRTY_QUARANTINE_REQUIRED' ? 'WORKSPACE_DIRTY'
+                        : workspaceRecovery?.status === 'SIDE_EFFECT_RECONCILIATION_REQUIRED' ? 'SIDE_EFFECT_RECONCILIATION_REQUIRED'
+              : workspaceRecovery?.status === 'MISSING' || workspaceReferenceUnavailable || workspaceReferenceMismatch ? 'WORKSPACE_INVALID'
+                            : sideEffectRecovery !== null ? 'SIDE_EFFECT_AMBIGUOUS'
+                              : 'WORKSPACE_INVALID')
+    : workspaceRequired
+      ? 'READY_TO_RESUME_EXECUTION'
       : contextTrust === 'DEGRADED' ? 'CONTEXT_DEGRADED'
         : traceTrust !== 'CONTINUOUS' ? 'TRACE_DEGRADED' : 'READY'
-  const blocking = hardBlock || status === 'WORKSPACE_RECOVERY_REQUIRED'
+  const blocking = hardBlock
+  const safeToResume = !blocking
+    && workspaceRequired && contextRequired && (
+      workspaceRecovery?.status === 'STABLE_MATCH'
+      && recoveryWorkspace?.status === 'VERIFIED'
+      && !workspaceReferenceUnavailable
+      && !workspaceReferenceMismatch
+    )
+    && (sideEffectRecovery === null || ['COMMITTED_CONFIRMED', 'RECONCILED_ALREADY_APPLIED', 'NOT_EXECUTED'].includes(sideEffectRecovery.state))
   return Object.freeze({
     status,
     blocking,
@@ -1274,6 +1493,11 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
     budget_recovery_result: input.budgetRecoveryResult ?? null,
     trace_continuation: traceSegment,
     context_projection: contextProjection,
+    workspace_trust: workspaceTrust,
+    workspace_recovery: workspaceRecovery,
+    side_effect_recovery: sideEffectRecovery,
+    recovery_workspace: recoveryWorkspace,
+    safe_to_resume_execution: safeToResume,
     reason_codes: Object.freeze(reasons),
   })
 }
@@ -1286,18 +1510,35 @@ export async function recoverInterruptedAttempt(input: Readonly<{
   traceStore: DurableTraceSegmentStore
   takeover?: boolean
   requireWorkspaceRecovery?: boolean
+  workspaceStateStore?: DurableWorkspaceStateStore
+  workspaceRecovery?: WorkspaceRecoveryResult | null
+  sideEffectRecovery?: SideEffectRecoveryResult | null
+  sideEffectStore?: DurableSideEffectStore
+  recoveryWorkspace?: RecoveryWorkspaceAdmission | null
   contextProjectionStore?: DurableContextProjectionStore
   requireContextProjection?: boolean
+  workspacePlan?: WorkspaceRecoveryPlan
+  interruptionFailureRef?: DurableReference
+  recoveryObserver?: (phase: 'READINESS_EVALUATED' | 'READINESS_BLOCKED' | 'A1_INTERRUPTED' | 'A2_MINTED' | 'A2_CONTEXT_CREATED' | 'A2_WORKSPACE_ADMITTED') => void | Promise<void>
 }>): Promise<Readonly<{
   readiness: RecoveryReadinessResult
   state: DurableWorkflowState
   lease: LeaseToken
   resumed_attempt_id: string | null
+  context?: ReturnType<typeof createFreshRecoveryAgentContext>
+  workspace_admission?: RecoveryWorkspaceAdmission
 }>> {
   const lease = await input.workflowStore.acquireLease({ takeover: input.takeover === true })
   let state = await input.workflowStore.load()
   const activeAttempt = state.active_attempt_id
   if (activeAttempt === null) throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
+  if (state.workspace_state_ref != null) {
+    // Publish the takeover fence before any recovery-controlled work. A1 is
+    // still historical/current until all blocking components are assessed.
+    state = await input.workflowStore.update(lease, state.state_generation, current => ({
+      ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1,
+    }))
+  }
   const unresolved = (await input.dispatchStore.list()).filter(record => (
     record.execution_attempt_id === activeAttempt
     && !['COMMITTED_ACTUAL', 'COMMITTED_CONSERVATIVE', 'RELEASED_UNSENT'].includes(record.state)
@@ -1338,20 +1579,81 @@ export async function recoverInterruptedAttempt(input: Readonly<{
       budget_recovery_ref: budgetRecoveryRef,
     }))
   }
-  const readiness = await evaluateRecoveryReadiness({
+  let workspaceRecovery = input.workspaceRecovery ?? null
+  let recoveryWorkspace = input.recoveryWorkspace ?? null
+  let sideEffectRecovery = input.sideEffectRecovery ?? null
+  const componentAssessment = () => evaluateRecoveryReadiness({
     state,
+    workflowStore: input.workflowStore,
+    lease,
     snapshotStore: input.snapshotStore,
     budgetStore: input.budgetStore,
     traceStore: input.traceStore,
     budgetRecoveryResult: budgetResult,
     requireWorkspaceRecovery: input.requireWorkspaceRecovery,
+    workspaceStateStore: input.workspaceStateStore,
+    workspaceRecovery,
+    sideEffectRecovery,
+    sideEffectStore: input.sideEffectStore,
+    recoveryWorkspace,
     contextProjectionStore: input.contextProjectionStore,
-    requireContextProjection: input.requireContextProjection,
+    requireContextProjection: input.requireContextProjection === true || state.workspace_state_ref != null,
   })
+  let readiness = await componentAssessment()
+  await input.recoveryObserver?.('READINESS_EVALUATED')
+  if (input.workspacePlan !== undefined && state.workspace_state_ref != null
+    && input.workspaceStateStore !== undefined && input.sideEffectStore !== undefined
+    && readiness.snapshot_trust === 'STABLE_VALID' && readiness.budget_trust === 'CLEAN'
+    && budgetResult?.provider_admission_allowed !== false
+    && readiness.context_trust === 'VALID' && readiness.context_projection !== null
+    && readiness.recovery_snapshot?.workspace_state_ref === state.workspace_state_ref.ref) {
+    const stable = await input.workspaceStateStore.read(state.workspace_state_ref)
+    const result = await input.workflowStore.withMutationAuthority(lease, activeAttempt, lease.fencing_epoch, async () => (
+      prepareWorkspaceRecovery({
+        plan: input.workspacePlan!, state, stable,
+        workflow_id: readiness.recovery_snapshot!.workflow_id,
+        sideEffectStore: input.sideEffectStore!, fencing_epoch: lease.fencing_epoch,
+      })
+    ))
+    workspaceRecovery = result.workspace
+    sideEffectRecovery = result.side_effect
+    recoveryWorkspace = result.prepared
+    if (state.side_effect_state_ref != null) {
+      const latest = await input.sideEffectStore.read(state.side_effect_state_ref.ref)
+      state = await input.workflowStore.update(lease, state.state_generation, current => ({
+        ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1,
+        side_effect_state_ref: sideEffectReference(latest),
+      }))
+    }
+    readiness = await componentAssessment()
+  }
   if (readiness.blocking) {
+    await input.recoveryObserver?.('READINESS_BLOCKED')
     return Object.freeze({ readiness, state, lease, resumed_attempt_id: null })
   }
-  state = await input.workflowStore.transitionAttempt(lease, state.state_generation, activeAttempt, 'INTERRUPTED')
+  if (state.workspace_state_ref != null) {
+    if (!readiness.safe_to_resume_execution || recoveryWorkspace === null || input.workspaceStateStore === undefined) {
+      throw new RecoveryComponentError('WORKSPACE_RECOVERY_REQUIRED')
+    }
+    await input.workflowStore.withMutationAuthority(lease, activeAttempt, lease.fencing_epoch, async () => {
+      await revalidateRecoveryWorkspace({
+        admission: recoveryWorkspace!, expected: await input.workspaceStateStore!.read(state.workspace_state_ref!),
+        workflow_id: readiness.recovery_snapshot!.workflow_id, task_id: state.workflow.task_id,
+      })
+    })
+  }
+  state = await input.workflowStore.transitionAttempt(
+    lease, state.state_generation, activeAttempt, 'INTERRUPTED', input.interruptionFailureRef?.ref ?? null,
+  )
+  await input.recoveryObserver?.('A1_INTERRUPTED')
+  if (input.interruptionFailureRef !== undefined) {
+    state = await input.workflowStore.update(lease, state.state_generation, current => ({
+      ...current,
+      state_generation: current.state_generation + 1,
+      logical_sequence: current.logical_sequence + 1,
+      failure_refs: [...current.failure_refs, input.interruptionFailureRef!],
+    }))
+  }
   const source = state.execution_attempts.find(attempt => attempt.execution_attempt_id === activeAttempt)
   if (source === undefined) throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
   const traceSegment = readiness.trace_continuation
@@ -1385,17 +1687,63 @@ export async function recoverInterruptedAttempt(input: Readonly<{
     execution_attempts: [...state.execution_attempts, nextAttempt],
     active_attempt_id: nextAttempt.execution_attempt_id,
   })
-  const finalState = await input.workflowStore.update(lease, withAttempt.state_generation, current => ({
+  await input.recoveryObserver?.('A2_MINTED')
+  let finalState = await input.workflowStore.update(lease, withAttempt.state_generation, current => ({
     ...current,
     state_generation: current.state_generation + 1,
     logical_sequence: current.logical_sequence + 1,
     trace_ref: traceReference(nextSegment),
     budget_recovery_ref: budgetRecoveryRef,
   }))
+  let context: ReturnType<typeof createFreshRecoveryAgentContext> | undefined
+  let workspaceAdmission: RecoveryWorkspaceAdmission | undefined
+  if (state.workspace_state_ref != null && recoveryWorkspace !== null
+    && input.workspaceStateStore !== undefined && input.sideEffectStore !== undefined
+    && input.contextProjectionStore !== undefined && readiness.context_projection !== null) {
+    const previousProjection = readiness.context_projection
+    const identity = createContextIdentity({
+      ...previousProjection.target_identity,
+      context_id: `context-${randomUUID()}`,
+      execution_attempt_id: nextAttempt.execution_attempt_id,
+    })
+    const projection = createRecoveryProjection({
+      ...previousProjection, projection_id: `projection-${randomUUID()}`,
+      target_identity: identity, created_by: 'recovery-controller',
+      created_logical_sequence: finalState.logical_sequence,
+    })
+    await input.contextProjectionStore.writeProjection(projection)
+    context = createFreshRecoveryAgentContext({
+      agent_id: identity.owner_id, task_id: source.task_id, run_id: source.run_id,
+      session_id: nextSegment.session_id, execution_domain_id: source.execution_domain_id,
+      execution_attempt_id: nextAttempt.execution_attempt_id, projection, readiness,
+    })
+    await input.recoveryObserver?.('A2_CONTEXT_CREATED')
+    finalState = await input.workflowStore.update(lease, finalState.state_generation, current => ({
+      ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1,
+      context_ref: { context_id: identity.context_id, owner_id: identity.owner_id,
+        context_kind: identity.context_kind, version: identity.version, context_digest: identity.digest,
+        projection_ref: contextProjectionReference(projection) },
+    }))
+    workspaceAdmission = await admitRecoveryWorkspace({
+      readiness, workspace_result: readiness.workspace_recovery!, admission: recoveryWorkspace,
+      execution_attempt_id: nextAttempt.execution_attempt_id, fencing_epoch: lease.fencing_epoch,
+      workflow_store: input.workflowStore, lease,
+      workflow_id: readiness.recovery_snapshot!.workflow_id, task_id: source.task_id,
+    })
+    await input.recoveryObserver?.('A2_WORKSPACE_ADMITTED')
+    await persistRecoveryWorkspaceMetadata(path.dirname(input.workflowStore.files.manifest), workspaceAdmission)
+    finalState = await input.workflowStore.update(lease, finalState.state_generation, current => ({
+      ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1,
+      workspace_admission_ref: { ref: workspaceAdmission!.recovery_workspace_id,
+        digest: sha256Canonical(workspaceAdmission), generation: lease.fencing_epoch, durability: 'DURABLE' },
+    }))
+  }
   return Object.freeze({
     readiness,
     state: finalState,
     lease,
     resumed_attempt_id: nextAttempt.execution_attempt_id,
+    ...(context === undefined ? {} : { context }),
+    ...(workspaceAdmission === undefined ? {} : { workspace_admission: workspaceAdmission }),
   })
 }

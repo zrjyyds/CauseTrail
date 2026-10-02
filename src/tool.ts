@@ -3,12 +3,30 @@ import type { PermissionManager } from './permissions.js'
 import type { SkillSummary } from './skills.js'
 import type { McpServerSummary } from './mcp.js'
 import type { AgentLoopObserver } from './debug/harness-trace.js'
+import type { LeaseToken } from './runtime/durable-state/workflow-state-store.js'
+import type { DurableSideEffectStore } from './runtime/durable-state/workspace-side-effects.js'
+import type { DurableWorkflowStateStore } from './runtime/durable-state/workflow-state-store.js'
+
+export type ExactWriteMutationContext = Readonly<{
+  store: DurableSideEffectStore
+  workflow_id: string
+  execution_attempt_id: string
+  fencing_epoch: number
+  logical_sequence: number
+  operation_id?: string
+  tool_call_id?: string | null
+  target_scope_ref?: string
+  workspace_root: string
+  workflow_store: DurableWorkflowStateStore
+  lease: LeaseToken
+}>
 
 export type ToolContext = {
   cwd: string
   permissions?: PermissionManager
   observer?: AgentLoopObserver
   turnIndex?: number
+  side_effects?: ExactWriteMutationContext
 }
 
 export type BackgroundTaskResult = {

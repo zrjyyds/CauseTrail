@@ -2041,3 +2041,81 @@ distributed recovery.
 `PHASE9.5.3_FROZEN_READY_FOR_WORKSPACE_SIDE_EFFECT_RECOVERY_CONTRACT`
 
 Next Exact Action: `PHASE9.5.4_WORKSPACE_AND_SIDE_EFFECT_RECOVERY_CONTRACT`
+
+## PHASE9.5.4 Workspace and Side-Effect Recovery - Freeze Milestone
+
+Date: 2026-10-02 (Asia/Shanghai)
+
+Status: `PHASE9.5.4_FROZEN`
+
+Implementation subphase: `PHASE9.5.4.1_WORKSPACE_AND_SIDE_EFFECT_RECOVERY_IMPLEMENTATION`
+
+Starting HEAD: `940c6ed366e86b7080ef16548577abd243589d51`
+
+The first Phase 9.5.4.1 freeze audit was `FREEZE_BLOCKED_IMPLEMENTATION_GAPS`.
+Blockers B01-B07 identified authoritative workspace fencing, WorkspaceAdmission
+revalidation, parent-link containment, exact Snapshot/manifest/Workspace binding,
+full new-instance recovery evidence, artifact invalidation, and inconsistent
+coverage/security evidence. The implementation repair preserved that failed
+attempt and revalidated all seven blockers before this freeze retry.
+
+The frozen workspace foundation gives WorkspaceIdentity a logical identity
+independent of the filesystem path. Exact durable WorkspaceState references
+bind the stable recovery baseline to the committed Snapshot and manifest
+recovery set. The crash-time dirty directory is observed, preserved or
+quarantined, and is not implicitly trusted as A2's recovery workspace.
+
+Workspace mutation checks the current authoritative fencing epoch at the actual
+mutation boundary. WorkspaceAdmission performs immediate state, canonical-path
+and fencing revalidation. Supported exact-content writes persist intent before
+mutation and reconcile durable pre-state with the intended post-state before a
+retry. An observed third state is ambiguous and blocks automatic recovery.
+
+Unsupported opaque, destructive, arbitrary-shell, broad Git and external
+side-effects remain fail-closed or deferred. Artifact trust is revalidated when
+recovery-critical source content diverges. A recovered attempt is minted and
+admitted only after Snapshot, Budget, Trace, Context, Workspace, SideEffect and
+Lease/Fence readiness is safe. The committed recovery set includes an exact
+WorkspaceState reference alongside Snapshot, Budget, Trace and ContextProjection
+references.
+
+### D041 - Recovered attempts use revalidated workspaces and fail-closed side-effect reconciliation
+
+Unknown or third-state side-effect outcomes are never treated as safe to replay.
+Supported mutations must be reconciled against durable intent, authoritative
+fencing and observable pre/post state before retry. A recovered attempt is
+admitted only to a revalidated recovery workspace and is never implicitly
+admitted to the crashed attempt's dirty working directory.
+
+This decision freezes the controlled Git-backed workspace foundation, exact
+content-write reconciliation, dirty-workspace quarantine, authoritative
+mutation fencing, joint recovery readiness and A2 workspace admission. It does
+not claim arbitrary shell recovery, all Git mutation recovery, external API
+recovery, orphan child-process recovery, full non-Git rollback, heartbeat,
+graceful shutdown, real process kill/restart recovery or real Provider recovery.
+
+### Verification evidence
+
+- B01-B07: repaired and revalidated.
+- WSI01-WSI20: 20/20 passed.
+- SEI01-SEI26: 26/26 passed.
+- JRI01-JRI10: 10/10 passed.
+- Targeted repair validation: 4 suites, 68 tests, 68 passed, 0 failed, 0 skipped.
+- WS01-WS18 coverage: 10 fully covered, 8 partially covered, 0 deferred.
+- SE01-SE24 coverage: 13 fully covered, 5 partially covered, 6 deferred.
+- Full regression: 101 suites, 848 tests, 848 passed, 0 failed, 0 skipped.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive persisted-record matches: 0 across the generated manifest,
+  journal, lease, Snapshot, WorkspaceState, ContextProjection, SideEffect,
+  quarantine and RecoveryWorkspace metadata categories.
+- The full new-instance chain, duplicate-write prevention, historical crash
+  evidence preservation and ambiguous-third-state fail-closed behavior were
+  verified offline. No real kill/restart, Provider request, external side
+  effect, arbitrary shell replay or destructive Git recovery was performed.
+
+### Gate
+
+`PHASE9.5.4_FROZEN_READY_FOR_PROCESS_LIFECYCLE_CONTRACT`
+
+Next Exact Action: `PHASE9.5.5_PROCESS_LIFECYCLE_AND_GRACEFUL_SHUTDOWN_CONTRACT`
