@@ -5,7 +5,12 @@ import path from 'node:path'
 import { z } from 'zod'
 
 import { sha256Canonical } from '../../integration/supervisor-contract-v1/semantics.js'
-import { atomicReplace, isIoCode, withWriterGate } from './local-io.js'
+import {
+  atomicReplace,
+  isIoCode,
+  withWriterGate,
+  type WriterGateRecoveryAuthority,
+} from './local-io.js'
 import type { DurableWorkflowStateStore, LeaseToken } from './workflow-state-store.js'
 
 export const PROCESS_LIFECYCLE_SCHEMA_VERSION = 1 as const
@@ -728,6 +733,37 @@ export class RuntimeAdmissionGate {
     if (this.stateValue !== 'OPEN') {
       throw new ProcessLifecycleError('RUNTIME_ADMISSION_CLOSED', operation + ':' + this.stateValue)
     }
+  }
+}
+
+/**
+ * Creates the narrow bootstrap authority used only to retire a writer gate
+ * left by a predecessor process.  It is intentionally separate from workflow
+ * lease/fence authority: this object can reclaim serialization state before a
+ * successor has acquired the new workflow fence, but it cannot mutate workflow
+ * state or open workload admission.
+ */
+export function createWriterGateRecoveryAuthority(input: Readonly<{
+  process: ProcessLifecycleRecord
+  previous: ProcessLifecycleRecord | null
+  processLock: RuntimeProcessLock
+  admission: RuntimeAdmissionGate
+}>): WriterGateRecoveryAuthority {
+  return {
+    process_instance_id: input.process.identity.process_instance_id,
+    process_epoch: input.process.identity.process_epoch,
+    pid: input.process.identity.pid,
+    owner_token_ref: input.process.identity.owner_token_ref,
+    assert_runtime_owner: () => input.processLock.assertOwner(input.process.identity),
+    admission_state: () => input.admission.state(),
+    previous_process: input.previous === null ? null : {
+      process_instance_id: input.previous.identity.process_instance_id,
+      process_epoch: input.previous.identity.process_epoch,
+      pid: input.previous.identity.pid,
+      owner_token_ref: input.previous.identity.owner_token_ref,
+      state: input.previous.state,
+      clean_shutdown_marker: input.previous.clean_shutdown_marker,
+    },
   }
 }
 

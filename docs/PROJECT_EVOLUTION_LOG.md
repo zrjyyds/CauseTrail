@@ -2194,3 +2194,71 @@ recovery or distributed ownership.
 `PHASE9.5.5_FROZEN_READY_FOR_REAL_KILL_RESTART_CONTRACT`
 
 Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_CONTRACT`
+
+## PHASE9.5.6 P0 Workflow Writer-Gate Crash Recovery Repair - Freeze Milestone
+
+Date: 2026-10-02 (Asia/Shanghai)
+
+Status: `PHASE9.5.6_P0_FROZEN`
+
+Implementation subphase: `TARGETED_REPAIR_WORKFLOW_WRITER_GATE_CRASH_RECOVERY`
+
+Starting HEAD: `f2c34e75c6bdb2918a0623ce0a56685600e02d23`
+
+The initial Phase 9.5.6 real-kill contract exposed an
+`REAL_E2E_ARCHITECTURE_BLOCKER`: the old workflow writer gate was an
+exclusive-create `writer.lock` sentinel without owner metadata. If Process A
+applied the exact write after durable intent but crashed before completion and
+gate release, Process B could not pass the formal workflow lease takeover
+because the stranded gate blocked the lease writer path. The workflow fence
+therefore could not advance, and the recovery path formed a circular
+dependency.
+
+The targeted repair adds crash-recoverable writer-gate identity and a narrow
+startup-only reclamation path. A successor may reclaim a gate only after it
+owns the authoritative local `RuntimeProcessLock`, proves the predecessor
+identity and stale-owner condition, and keeps ordinary admission closed. The
+old gate is archived and a reclamation record is persisted; the successor then
+continues through the normal workflow lease/fence takeover. Ordinary mutation
+still requires the current workflow fence.
+
+### D043 - Workflow writer gates are crash-recoverable serialization primitives
+
+A workflow writer gate is a crash-recoverable serialization primitive, not an
+authority token. During startup recovery, only the current `RuntimeProcessLock`
+owner may reclaim a gate proven to belong to a stale process. Workflow
+lease/fence takeover follows reclamation and remains the authoritative
+mutation boundary. Unknown, corrupt, legacy-unidentified, live or ambiguous
+gate ownership fails closed, and stale-gate history is preserved rather than
+blindly deleted.
+
+This decision preserves the separation between local Runtime process
+ownership, writer serialization and workflow mutation authority. It does not
+claim real OS hard-kill recovery, real Provider recovery, arbitrary shell
+recovery, child-process recovery, distributed ownership or multi-host gate
+recovery.
+
+### Verification evidence
+
+- Original gate: `REAL_E2E_ARCHITECTURE_BLOCKER` caused by the stranded writer
+  gate blocking formal workflow lease takeover.
+- P0 repair: resolved and offline verified.
+- WGR01-WGR30: 30 scenario mappings passed across 8 physical tests.
+- Targeted repair validation: 1 suite, 8 tests, 8 passed, 0 failed, 0 skipped.
+- Exact-write invocation count: 1.
+- Manual/controller gate deletion count: 0.
+- Full regression: 107 suites, 880 tests, 880 passed, 0 failed, 0 skipped.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive persisted writer-gate and recovery metadata matches: 0.
+- The exact-write stale-gate recovery chain, new-instance reconstruction,
+  fence advancement, historical gate/A1 preservation and
+  `RECONCILED_ALREADY_APPLIED` outcome were verified offline. No hard kill,
+  victim process, real Provider request or Phase 9.5.6.1 execution was
+  performed.
+
+### Gate
+
+`PHASE9.5.6_P0_FROZEN_READY_FOR_REAL_KILL_RESTART_CONTRACT_REVALIDATION`
+
+Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_CONTRACT_REVALIDATION`

@@ -12,6 +12,7 @@ import {
   atomicReplace,
   isIoCode,
   withWriterGate,
+  type WriterGateRecoveryAuthority,
 } from './local-io.js'
 import {
   assertStateProgression,
@@ -65,6 +66,7 @@ export type DurableStateStoreOptions = Readonly<{
   workflow: DurableWorkflowIdentity
   journal_limit_bytes?: number
   manifest_replace_fault?: 'BEFORE' | 'AFTER'
+  writer_gate_recovery_authority?: WriterGateRecoveryAuthority
 }>
 
 export type AcquireLeaseOptions = Readonly<{
@@ -102,6 +104,7 @@ export class DurableWorkflowStateStore {
   private readonly workflow: DurableWorkflowIdentity
   private readonly journalLimitBytes: number
   private manifestReplaceFault: 'BEFORE' | 'AFTER' | undefined
+  private writerGateRecoveryAuthority: WriterGateRecoveryAuthority | undefined
 
   constructor(options: DurableStateStoreOptions) {
     const parsedWorkflow = WorkflowIdentitySchema.safeParse(options.workflow)
@@ -109,6 +112,7 @@ export class DurableWorkflowStateStore {
     this.workflow = parsedWorkflow.data
     this.journalLimitBytes = options.journal_limit_bytes ?? 1024 * 1024
     this.manifestReplaceFault = options.manifest_replace_fault
+    this.writerGateRecoveryAuthority = options.writer_gate_recovery_authority
     this.files = {
       manifest: path.join(options.directory, 'manifest.json'),
       journal: path.join(options.directory, 'recovery.journal'),
@@ -119,8 +123,26 @@ export class DurableWorkflowStateStore {
 
   get workflowIdentity(): DurableWorkflowIdentity { return this.workflow }
 
+  setWriterGateRecoveryAuthority(authority: WriterGateRecoveryAuthority | undefined): void {
+    this.writerGateRecoveryAuthority = authority
+  }
+
+  private withWorkflowWriterGate<T>(action: () => Promise<T>, allowStaleReclaim = false): Promise<T> {
+    const authority = this.writerGateRecoveryAuthority
+    return withWriterGate(path.dirname(this.files.manifest), action, {
+      scope_ref: `workflow:${this.workflow.task_id}:${this.workflow.run_id}`,
+      owner: authority ? {
+        process_instance_id: authority.process_instance_id,
+        process_epoch: authority.process_epoch,
+        pid: authority.pid,
+        owner_token_ref: authority.owner_token_ref,
+      } : undefined,
+      recovery: allowStaleReclaim ? authority : undefined,
+    })
+  }
+
   async acquireLease(options: AcquireLeaseOptions = {}): Promise<LeaseToken> {
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       const existing = await this.readLeaseFile()
       const manifestExists = await this.exists(this.files.manifest)
       const journalExists = await this.existsWithBytes(this.files.journal)
@@ -146,11 +168,11 @@ export class DurableWorkflowStateStore {
       }
       await this.writeLeaseFile(lease)
       return { lease_owner_id: owner, fencing_epoch: epoch, workflow: this.workflow }
-    })
+    }, options.takeover === true)
   }
 
   async releaseLease(token: LeaseToken): Promise<void> {
-    await withWriterGate(path.dirname(this.files.manifest), async () => {
+    await this.withWorkflowWriterGate(async () => {
       const lease = await this.assertLeaseUnderGate(token)
       await this.writeLeaseFile({ ...lease, state: 'RELEASED' })
     })
@@ -169,7 +191,7 @@ export class DurableWorkflowStateStore {
     trace_ref?: DurableWorkflowState['trace_ref']
     context_ref?: DurableWorkflowState['context_ref']
   }, token: LeaseToken): Promise<DurableWorkflowState> {
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       await this.assertLeaseUnderGate(token)
       if (await this.exists(this.files.manifest) || await this.existsWithBytes(this.files.journal)) {
         throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
@@ -246,7 +268,7 @@ export class DurableWorkflowStateStore {
     expectedGeneration: number,
     nextState: DurableWorkflowState,
   ): Promise<DurableWorkflowState> {
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       const lease = await this.assertLeaseUnderGate(token)
       const current = await this.loadManifestUnderGate()
       return this.commitUnderGate(lease, current.payload, expectedGeneration, nextState)
@@ -258,7 +280,7 @@ export class DurableWorkflowStateStore {
     expectedGeneration: number,
     update: (current: DurableWorkflowState) => DurableWorkflowState,
   ): Promise<DurableWorkflowState> {
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       const lease = await this.assertLeaseUnderGate(token)
       const current = await this.loadManifestUnderGate()
       if (current.generation !== expectedGeneration) throw new DurableStateError('STALE_STATE_WRITE')
@@ -347,7 +369,7 @@ export class DurableWorkflowStateStore {
     fencingEpoch: number,
   ): Promise<DurableWorkflowState> {
     if (token.fencing_epoch !== fencingEpoch) throw new DurableStateError('FENCED_WRITER')
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       return this.assertMutationAuthorityUnderGate(token, executionAttemptId, fencingEpoch)
     })
   }
@@ -366,7 +388,7 @@ export class DurableWorkflowStateStore {
     mutation: (state: DurableWorkflowState) => Promise<T>,
   ): Promise<T> {
     if (token.fencing_epoch !== fencingEpoch) throw new DurableStateError('FENCED_WRITER')
-    return withWriterGate(path.dirname(this.files.manifest), async () => {
+    return this.withWorkflowWriterGate(async () => {
       const current = await this.assertMutationAuthorityUnderGate(token, executionAttemptId, fencingEpoch)
       return mutation(current)
     })
