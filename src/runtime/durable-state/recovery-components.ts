@@ -63,6 +63,12 @@ import {
   sideEffectReference,
   type WorkspaceRecoveryPlan,
 } from './workspace-side-effects.js'
+import {
+  createWorkspaceExecutionBinding,
+  persistWorkspaceExecutionBinding,
+  workspaceExecutionBindingReference,
+  type WorkspaceExecutionBinding,
+} from './workspace-resume-guard.js'
 
 export const DURABLE_SNAPSHOT_SCHEMA_VERSION = 1 as const
 export const TRACE_SEGMENT_SCHEMA_VERSION = 1 as const
@@ -1300,10 +1306,13 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
     } else {
       try {
         const loadedWorkspace = await input.workspaceStateStore.read(authoritativeWorkspaceRef)
+        const approvedReconciledWorkspace = recoveryWorkspace?.approved_post_states !== undefined
+          && recoveryWorkspace.approved_post_states.length > 0
+          && workspaceRecovery?.status === 'APPROVED_RECONCILED_MATCH'
         if (recoveryWorkspace !== null && (recoveryWorkspace.workspace_id !== loadedWorkspace.workspace_id
           || recoveryWorkspace.source_state_digest !== loadedWorkspace.state_digest
           || recoveryWorkspace.workspace_generation !== loadedWorkspace.workspace_generation
-          || recoveryWorkspace.verified_state_digest !== loadedWorkspace.state_digest
+          || (!approvedReconciledWorkspace && recoveryWorkspace.verified_state_digest !== loadedWorkspace.state_digest)
           || sha256Canonical(recoveryWorkspace.source_state_ref) !== sha256Canonical(authoritativeWorkspaceRef))) {
           workspaceReferenceMismatch = true
           reasons.push('WORKSPACE_REF_MISMATCH')
@@ -1431,7 +1440,8 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
     || workspaceReferenceUnavailable
     || workspaceReferenceMismatch
     || (workspaceRecovery !== null && (
-      workspaceRecovery.blocking || workspaceRecovery.status !== 'STABLE_MATCH'
+      workspaceRecovery.blocking
+      || !['STABLE_MATCH', 'APPROVED_RECONCILED_MATCH'].includes(workspaceRecovery.status)
     ))
   const sideEffectRequired = authoritativeSideEffectRef !== null
   const sideEffectBlocking = sideEffectReferenceUnavailable
@@ -1474,7 +1484,7 @@ export async function evaluateRecoveryReadiness(input: Readonly<{
   const blocking = hardBlock
   const safeToResume = !blocking
     && workspaceRequired && contextRequired && (
-      workspaceRecovery?.status === 'STABLE_MATCH'
+      (workspaceRecovery?.status === 'STABLE_MATCH' || workspaceRecovery?.status === 'APPROVED_RECONCILED_MATCH')
       && recoveryWorkspace?.status === 'VERIFIED'
       && !workspaceReferenceUnavailable
       && !workspaceReferenceMismatch
@@ -1517,6 +1527,7 @@ export async function recoverInterruptedAttempt(input: Readonly<{
   recoveryWorkspace?: RecoveryWorkspaceAdmission | null
   contextProjectionStore?: DurableContextProjectionStore
   requireContextProjection?: boolean
+  process_instance_id?: string
   workspacePlan?: WorkspaceRecoveryPlan
   interruptionFailureRef?: DurableReference
   recoveryObserver?: (phase: 'READINESS_EVALUATED' | 'READINESS_BLOCKED' | 'A1_INTERRUPTED' | 'A2_MINTED' | 'A2_CONTEXT_CREATED' | 'A2_WORKSPACE_ADMITTED') => void | Promise<void>
@@ -1527,6 +1538,7 @@ export async function recoverInterruptedAttempt(input: Readonly<{
   resumed_attempt_id: string | null
   context?: ReturnType<typeof createFreshRecoveryAgentContext>
   workspace_admission?: RecoveryWorkspaceAdmission
+  workspace_execution_binding?: WorkspaceExecutionBinding
 }>> {
   const lease = await input.workflowStore.acquireLease({ takeover: input.takeover === true })
   let state = await input.workflowStore.load()
@@ -1697,6 +1709,7 @@ export async function recoverInterruptedAttempt(input: Readonly<{
   }))
   let context: ReturnType<typeof createFreshRecoveryAgentContext> | undefined
   let workspaceAdmission: RecoveryWorkspaceAdmission | undefined
+  let workspaceExecutionBinding: WorkspaceExecutionBinding | undefined
   if (state.workspace_state_ref != null && recoveryWorkspace !== null
     && input.workspaceStateStore !== undefined && input.sideEffectStore !== undefined
     && input.contextProjectionStore !== undefined && readiness.context_projection !== null) {
@@ -1737,6 +1750,21 @@ export async function recoverInterruptedAttempt(input: Readonly<{
       workspace_admission_ref: { ref: workspaceAdmission!.recovery_workspace_id,
         digest: sha256Canonical(workspaceAdmission), generation: lease.fencing_epoch, durability: 'DURABLE' },
     }))
+    if (input.process_instance_id !== undefined) {
+      workspaceExecutionBinding = createWorkspaceExecutionBinding({
+        admission: workspaceAdmission,
+        workspace_state_ref: finalState.workspace_state_ref!,
+        execution_attempt_id: nextAttempt.execution_attempt_id,
+        process_instance_id: input.process_instance_id,
+        fencing_epoch: lease.fencing_epoch,
+        readiness_generation: finalState.state_generation,
+      })
+      await persistWorkspaceExecutionBinding(path.dirname(input.workflowStore.files.manifest), workspaceExecutionBinding)
+      finalState = await input.workflowStore.update(lease, finalState.state_generation, current => ({
+        ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1,
+        workspace_execution_binding_ref: workspaceExecutionBindingReference(workspaceExecutionBinding!),
+      }))
+    }
   }
   return Object.freeze({
     readiness,
@@ -1745,5 +1773,6 @@ export async function recoverInterruptedAttempt(input: Readonly<{
     resumed_attempt_id: nextAttempt.execution_attempt_id,
     ...(context === undefined ? {} : { context }),
     ...(workspaceAdmission === undefined ? {} : { workspace_admission: workspaceAdmission }),
+    ...(workspaceExecutionBinding === undefined ? {} : { workspace_execution_binding: workspaceExecutionBinding }),
   })
 }

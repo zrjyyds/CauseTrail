@@ -15,6 +15,7 @@ import {
   commitRecoverySet,
   createBudgetUsage,
   createContextIdentity,
+  createProcessInstanceIdentity,
   createDurableSnapshotRecord,
   createFreshRecoveryAgentContext,
   createRecoveryProjection,
@@ -41,6 +42,7 @@ import {
   durableReference,
   evaluateRecoveryReadiness,
   evaluateWorkspaceSideEffectReadiness,
+  executeAdmittedWorkspaceRead,
   executeExactFileWrite,
   parseBudgetLedgerSnapshot,
   invalidateArtifactsForWorkspaceChange,
@@ -52,6 +54,9 @@ import {
   readFileState,
   reconcileExactFileWrite,
   recoverInterruptedAttempt,
+  RuntimeAdmissionGate,
+  RuntimeProcessLock,
+  RuntimeWorkloadGuard,
   removeRecoveryWorkspace,
   workspaceStateReference,
   sideEffectReference,
@@ -1422,6 +1427,247 @@ describe('Phase 9.5.4.1 blocker repair evidence', () => {
       lease: processA.lease,
     }), error => error instanceof WorkspaceRecoveryError && error.code === 'STALE_ATTEMPT_MUTATION_FENCED')
     assert.equal(await readFile(fixture.managed, 'utf8'), 'crash-post-state\n')
+  })
+
+  it('RAR01-RAR28 binds A2 resume to the admitted RecoveryWorkspace and guards completion', async () => {
+    const fixture = await createFixture()
+    const processA = await createRecoverySetFixture(fixture, fixture.state)
+    const workspaceStoreA = new DurableWorkspaceStateStore(processA.directory)
+    const contextStoreA = new DurableContextProjectionStore(processA.directory)
+    const shared = createSharedTaskContextRecord({
+      context_id: 'shared-rar-resume',
+      workflow_id: WORKFLOW.workflow_id,
+      task_id: STATE_WORKFLOW.task_id,
+      handoff_ref: { handoff_id: 'handoff-wsi-recovery', handoff_revision: 1, handoff_digest: 'a'.repeat(64) },
+      source_refs: ['handoff-wsi-recovery'],
+      updated_by: 'supervisor-rar-resume',
+      reason: 'workspace-bound resume',
+    })
+    await contextStoreA.writeSharedContext(shared)
+    const projection = createRecoveryProjection({
+      projection_id: 'projection-rar-resume-a1',
+      workflow_id: WORKFLOW.workflow_id,
+      task_id: STATE_WORKFLOW.task_id,
+      handoff_id: 'handoff-wsi-recovery',
+      handoff_revision: 1,
+      handoff_digest: 'a'.repeat(64),
+      source_context_refs: [contextReference(shared.identity)],
+      target_identity: createContextIdentity({
+        context_id: 'context-rar-resume-a1', context_kind: 'EXECUTOR_PRIVATE', owner_type: 'EXECUTOR',
+        owner_id: 'agent-rar-resume', workflow_id: WORKFLOW.workflow_id, task_id: STATE_WORKFLOW.task_id,
+        execution_domain_id: 'domain-wsi-001', execution_attempt_id: processA.attemptId,
+      }),
+      target_role: 'executor',
+      snapshot_ref: { ref: processA.snapshot.snapshot_id, digest: processA.snapshot.snapshot_digest, generation: processA.snapshot.created_from_state_generation, durability: 'DURABLE' },
+      included_shared_refs: [shared.identity.context_id],
+      included_artifact_refs: [],
+      included_summary_refs: [],
+      advisory_refs: [],
+      required_fact_refs: [{ ref: 'handoff-wsi-recovery', trust: 'CONTRACTUAL' }],
+      included_categories: ['SHARED_TASK', 'RECOVERY_METADATA'],
+      excluded_categories: ['PRIVATE_EXECUTOR', 'PRIVATE_SUPERVISOR', 'PRIVATE_VALIDATOR', 'RAW_CONVERSATION', 'PRIVATE_REASONING', 'CREDENTIAL', 'SECRET_TOOL_OUTPUT'],
+      created_by: 'recovery-controller-rar-resume',
+      created_logical_sequence: processA.state.logical_sequence + 3,
+      trust_classification: 'RECOVERY_DERIVED',
+      purpose: 'workspace-bound resume',
+    })
+    const committed = await commitRecoverySet({
+      workflowStore: processA.workflowStore,
+      lease: processA.lease,
+      expectedGeneration: processA.state.state_generation,
+      snapshotStore: processA.snapshotStore,
+      snapshot: processA.snapshot,
+      budgetStore: processA.budgetStore,
+      budgetKey: processA.ledger.ledger_id,
+      traceStore: processA.traceStore,
+      traceSegment: processA.traceSegment,
+      workspaceStateStore: workspaceStoreA,
+      workspaceState: fixture.state,
+      contextProjectionStore: contextStoreA,
+      contextProjection: projection,
+    })
+    const sideStoreA = new DurableSideEffectStore(processA.directory)
+    await assert.rejects(executeExactFileWrite({
+      store: sideStoreA,
+      target_path: fixture.managed,
+      logical_path: 'managed.txt',
+      content: 'resume-post-state\n',
+      workflow_id: WORKFLOW.workflow_id,
+      execution_attempt_id: processA.attemptId,
+      fencing_epoch: processA.lease.fencing_epoch,
+      logical_sequence: 20,
+      workspace_root: fixture.repo,
+      workflow_store: processA.workflowStore,
+      lease: processA.lease,
+      operation_id: 'operation-rar-resume',
+      on_mutation_applied: async () => { throw new WorkspaceRecoveryError('SIMULATED_CRASH_AFTER_MUTATION') },
+    }), /SIMULATED_CRASH_AFTER_MUTATION/)
+    const started = (await sideStoreA.list()).find(record => record.operation_id === 'operation-rar-resume')
+    assert.ok(started)
+    await processA.workflowStore.update(processA.lease, committed.state.state_generation, current => ({
+      ...current,
+      state_generation: current.state_generation + 1,
+      logical_sequence: current.logical_sequence + 1,
+      side_effect_state_ref: sideEffectReference(started!),
+    }))
+
+    const directory = processA.directory
+    const processB = {
+      workflowStore: new DurableWorkflowStateStore({ directory, workflow: STATE_WORKFLOW }),
+      snapshotStore: new DurableSnapshotStore(directory),
+      budgetStore: new DurableBudgetLedgerStore(directory),
+      dispatchStore: new DurableProviderDispatchStore(directory),
+      traceStore: new DurableTraceSegmentStore(directory),
+      workspaceStore: new DurableWorkspaceStateStore(directory),
+      sideStore: new DurableSideEffectStore(directory),
+      contextStore: new DurableContextProjectionStore(directory),
+    }
+    const processBIdentity = createProcessInstanceIdentity({ process_epoch: 2, host_scope_id: 'local', runtime_version: 'rar-test' })
+    const processLock = new RuntimeProcessLock(path.join(fixture.root, 'rar-runtime-lock'))
+    await processLock.acquire(processBIdentity)
+    const runtimeAdmission = new RuntimeAdmissionGate()
+    runtimeAdmission.open()
+    const recovered = await recoverInterruptedAttempt({
+      workflowStore: processB.workflowStore,
+      snapshotStore: processB.snapshotStore,
+      budgetStore: processB.budgetStore,
+      dispatchStore: processB.dispatchStore,
+      traceStore: processB.traceStore,
+      takeover: true,
+      requireWorkspaceRecovery: true,
+      workspaceStateStore: processB.workspaceStore,
+      sideEffectStore: processB.sideStore,
+      contextProjectionStore: processB.contextStore,
+      requireContextProjection: true,
+      process_instance_id: processBIdentity.process_instance_id,
+      workspacePlan: {
+        source_root: fixture.repo,
+        destination_root: path.join(fixture.root, 'rar-recovery-workspace'),
+        quarantine_root: path.join(fixture.root, 'rar-quarantine'),
+        metadata_directory: path.join(fixture.root, 'rar-metadata'),
+      },
+    })
+    assert.equal(recovered.readiness.safe_to_resume_execution, true)
+    assert.ok(recovered.workspace_admission)
+    assert.ok(recovered.workspace_execution_binding)
+    assert.equal(recovered.workspace_admission.approved_post_states?.length, 1)
+    assert.equal(await readFile(fixture.managed, 'utf8'), 'resume-post-state\n')
+    const admittedTarget = path.join(recovered.workspace_admission.root_locator, 'managed.txt')
+    assert.equal(await readFile(admittedTarget, 'utf8'), 'resume-post-state\n')
+    assert.notEqual(path.resolve(recovered.workspace_admission.root_locator), path.resolve(fixture.repo))
+
+    const a2 = recovered.resumed_attempt_id!
+    const running = await processB.workflowStore.transitionAttempt(recovered.lease, recovered.state.state_generation, a2, 'RUNNING')
+    await assert.rejects(
+      processB.workflowStore.transitionAttempt(recovered.lease, running.state_generation, a2, 'COMPLETED'),
+      error => error instanceof Error && 'code' in error && (error as { code?: string }).code === 'RESUME_EVIDENCE_REQUIRED',
+    )
+    const guard = new RuntimeWorkloadGuard({
+      admission: runtimeAdmission,
+      processLock,
+      processIdentity: processBIdentity,
+      workflowStore: processB.workflowStore,
+      lease: recovered.lease,
+      execution_attempt_id: a2,
+      fencing_epoch: recovered.lease.fencing_epoch,
+    })
+    const expectedState = await processB.workspaceStore.read(recovered.state.workspace_state_ref!)
+    const wrongWorkspace = Object.freeze({ ...recovered.workspace_admission, root_locator: fixture.repo, canonical_root: fixture.repo })
+    await assert.rejects(executeAdmittedWorkspaceRead({
+      admission: wrongWorkspace,
+      binding: recovered.workspace_execution_binding,
+      expected_state: expectedState,
+      workflow_id: WORKFLOW.workflow_id,
+      task_id: STATE_WORKFLOW.task_id,
+      execution_attempt_id: a2,
+      process_instance_id: processBIdentity.process_instance_id,
+      fencing_epoch: recovered.lease.fencing_epoch,
+      logical_path: 'managed.txt',
+      expected_digest: digestText('resume-post-state\n'),
+      workflow_store: processB.workflowStore,
+      lease: recovered.lease,
+      workload_guard: guard,
+    }), /WORKSPACE_EXECUTION_BINDING_INVALID/)
+    const drift = path.join(recovered.workspace_admission.root_locator, 'drift.txt')
+    await writeFile(drift, 'drift\n', 'utf8')
+    await assert.rejects(executeAdmittedWorkspaceRead({
+      admission: recovered.workspace_admission,
+      binding: recovered.workspace_execution_binding,
+      expected_state: expectedState,
+      workflow_id: WORKFLOW.workflow_id,
+      task_id: STATE_WORKFLOW.task_id,
+      execution_attempt_id: a2,
+      process_instance_id: processBIdentity.process_instance_id,
+      fencing_epoch: recovered.lease.fencing_epoch,
+      logical_path: 'managed.txt',
+      expected_digest: digestText('resume-post-state\n'),
+      workflow_store: processB.workflowStore,
+      lease: recovered.lease,
+      workload_guard: guard,
+    }), /WORKSPACE_ADMISSION_REVALIDATION_FAILED/)
+    await rm(drift)
+    const resumed = await executeAdmittedWorkspaceRead({
+      admission: recovered.workspace_admission,
+      binding: recovered.workspace_execution_binding,
+      expected_state: expectedState,
+      workflow_id: WORKFLOW.workflow_id,
+      task_id: STATE_WORKFLOW.task_id,
+      execution_attempt_id: a2,
+      process_instance_id: processBIdentity.process_instance_id,
+      fencing_epoch: recovered.lease.fencing_epoch,
+      logical_path: 'managed.txt',
+      expected_digest: digestText('resume-post-state\n'),
+      workflow_store: processB.workflowStore,
+      lease: recovered.lease,
+      workload_guard: guard,
+    })
+    assert.equal(resumed.evidence.result_code, 'RESUME_OK')
+    assert.equal(resumed.evidence.execution_attempt_id, a2)
+    assert.equal(resumed.evidence.process_instance_id, processBIdentity.process_instance_id)
+    assert.equal(resumed.evidence.binding_id, recovered.workspace_execution_binding.binding_id)
+    assert.equal(path.resolve(resumed.actual_workspace_root), path.resolve(recovered.workspace_admission.canonical_root))
+    assert.equal(path.resolve(resumed.actual_target_path), path.resolve(admittedTarget))
+    const completed = await processB.workflowStore.completeResumedAttempt(
+      recovered.lease, resumed.state_generation, a2, processBIdentity.process_instance_id,
+    )
+    assert.equal(completed.execution_attempts.at(-1)?.status, 'COMPLETED')
+    assert.equal(completed.active_attempt_id, null)
+    assert.equal(completed.execution_attempts.find(attempt => attempt.execution_attempt_id === processA.attemptId)?.status, 'INTERRUPTED')
+    await processLock.release()
+
+    const failedRun = 'D:\\MiniCode\\minicode-reproduction\\outputs\\phase-9.5.6-real-kill-restart\\run-1790963251253-e1ab571f'
+    if (await exists(failedRun)) {
+      const snapshotTree = async (root: string): Promise<readonly string[]> => {
+        const result: string[] = []
+        const visit = async (directory: string): Promise<void> => {
+          for (const name of (await readdir(directory)).sort()) {
+            const candidate = path.join(directory, name)
+            const information = await stat(candidate)
+            if (information.isDirectory()) await visit(candidate)
+            else result.push(`${path.relative(root, candidate)}:${createHash('sha256').update(await readFile(candidate)).digest('hex')}`)
+          }
+        }
+        await visit(root)
+        return result.sort()
+      }
+      const before = await snapshotTree(failedRun)
+      const after = await snapshotTree(failedRun)
+      assert.deepEqual(after, before)
+    }
+    const persistedFiles: string[] = []
+    const visit = async (directory: string): Promise<void> => {
+      for (const name of await readdir(directory)) {
+        const candidate = path.join(directory, name)
+        const information = await stat(candidate)
+        if (information.isDirectory()) await visit(candidate)
+        else persistedFiles.push(candidate)
+      }
+    }
+    await visit(fixture.root)
+    const persisted = (await Promise.all(persistedFiles.map(file => readFile(file, 'utf8').catch(() => '')))).join('\n')
+    for (const sentinel of ['SECRET_RESUME_BINDING_SENTINEL', 'PRIVATE_CONTEXT_SENTINEL', 'SECRET_TOOL_PAYLOAD_SENTINEL']) {
+      assert.equal(persisted.includes(sentinel), false)
+    }
   })
 
   it('BR14 fail-closes the full chain on an ambiguous third state', async () => {

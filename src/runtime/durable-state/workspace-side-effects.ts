@@ -31,6 +31,7 @@ export type WorkspaceTrustState = (typeof WORKSPACE_TRUST_STATES)[number]
 
 export const WORKSPACE_RECOVERY_RESULTS = [
   'STABLE_MATCH',
+  'APPROVED_RECONCILED_MATCH',
   'RESTORE_REQUIRED',
   'DIRTY_QUARANTINE_REQUIRED',
   'EXTERNAL_DIVERGENCE',
@@ -200,7 +201,7 @@ function withinRoot(root: string, target: string): boolean {
  * This catches a junction/symlink in a parent directory even when the final
  * file does not exist yet.
  */
-async function assertContainedPath(root: string, target: string): Promise<void> {
+export async function assertContainedPath(root: string, target: string): Promise<void> {
   const lexicalRoot = path.resolve(root)
   const lexicalTarget = path.resolve(target)
   if (!withinRoot(lexicalRoot, lexicalTarget)) throw new WorkspaceRecoveryError('WORKSPACE_SCOPE_ESCAPE')
@@ -680,6 +681,12 @@ export type WorkspaceRecoveryResult = Readonly<{
   observed_state: WorkspaceStateRef | null
 }>
 
+export type RecoveryWorkspaceApprovedPostState = Readonly<{
+  logical_path: string
+  content_digest: string
+  workspace_content_digest: string
+}>
+
 function stateMap(state: WorkspaceStateRef): Map<string, ManagedFileRef> {
   return new Map(state.managed_file_refs.map(ref => [ref.logical_path, ref]))
 }
@@ -759,6 +766,40 @@ export function compareWorkspaceState(input: Readonly<{
     return Object.freeze({ status: 'DIRTY_QUARANTINE_REQUIRED', trust: 'UNTRACKED_UNVERIFIED', blocking: true, reason_codes: Object.freeze([...new Set(reasons)]), affected_paths: Object.freeze(changedPaths.sort()), expected_state: expected, observed_state: observed })
   }
   return Object.freeze({ status: 'DIRTY_QUARANTINE_REQUIRED', trust: 'DIRTY_AFTER_STABLE_SNAPSHOT', blocking: true, reason_codes: Object.freeze([...new Set(reasons.length > 0 ? reasons : ['WORKSPACE_DIRTY_AFTER_CRASH'])]), affected_paths: Object.freeze(changedPaths.sort()), expected_state: expected, observed_state: observed })
+}
+
+function normalizeApprovedPostStates(values: readonly RecoveryWorkspaceApprovedPostState[]): readonly RecoveryWorkspaceApprovedPostState[] {
+  const normalized = values.map((value, index) => Object.freeze({
+    logical_path: normalizeLogicalPath(text(value.logical_path, `approved_post_states[${index}].logical_path`, 1024)),
+    content_digest: digest(value.content_digest, `approved_post_states[${index}].content_digest`),
+    workspace_content_digest: digest(value.workspace_content_digest, `approved_post_states[${index}].workspace_content_digest`),
+  })).sort((left, right) => left.logical_path.localeCompare(right.logical_path))
+  if (new Set(normalized.map(value => value.logical_path)).size !== normalized.length) {
+    throw new WorkspaceRecoveryError('WORKSPACE_RECORD_INVALID')
+  }
+  return Object.freeze(normalized)
+}
+
+function approvedPostMap(values: readonly RecoveryWorkspaceApprovedPostState[]): Readonly<Record<string, string | null>> {
+  return Object.freeze(Object.fromEntries(values.map(value => [value.logical_path, value.workspace_content_digest])))
+}
+
+function acceptApprovedReconciledState(
+  result: WorkspaceRecoveryResult,
+  approvedPostStates: readonly RecoveryWorkspaceApprovedPostState[],
+): WorkspaceRecoveryResult {
+  if (result.status !== 'SIDE_EFFECT_RECONCILIATION_REQUIRED' || result.affected_paths.length === 0) return result
+  const approved = new Map(approvedPostStates.map(value => [value.logical_path, value.workspace_content_digest]))
+  if (!result.affected_paths.every(logicalPath => approved.get(logicalPath) === result.observed_state?.managed_file_refs.find(ref => ref.logical_path === logicalPath)?.content_digest)) {
+    return result
+  }
+  return Object.freeze({
+    ...result,
+    status: 'APPROVED_RECONCILED_MATCH',
+    trust: 'STABLE_MATCH',
+    blocking: false,
+    reason_codes: Object.freeze(['APPROVED_RECONCILED_STATE']),
+  })
 }
 
 export type WorkspaceArtifactTrustImpact = Readonly<{
@@ -856,6 +897,7 @@ export type RecoveryWorkspaceAdmission = Readonly<{
   root_locator: string
   canonical_root: string
   verified_state_digest: string
+  approved_post_states?: readonly RecoveryWorkspaceApprovedPostState[]
   status: 'VERIFIED'
 }>
 
@@ -870,6 +912,7 @@ export async function prepareRecoveryWorkspace(input: Readonly<{
   execution_attempt_id?: string | null
   fencing_epoch: number
   managed_paths?: readonly string[]
+  approved_post_states?: readonly RecoveryWorkspaceApprovedPostState[]
 }>): Promise<{ admission: RecoveryWorkspaceAdmission, observation: WorkspaceObservation }> {
   const stable = parseWorkspaceStateRef(input.stable_state)
   const source = path.resolve(text(input.source_root, 'source_root'))
@@ -880,7 +923,7 @@ export async function prepareRecoveryWorkspace(input: Readonly<{
   await mkdir(path.dirname(destination), { recursive: true })
   try {
     await runGit(source, ['worktree', 'add', '--detach', destination, stable.git_head_ref])
-    const observation = await inspectWorkspace({
+    let observation = await inspectWorkspace({
       workspace_root: destination,
       workspace_id: input.workspace_id,
       workflow_id: input.workflow_id,
@@ -893,8 +936,42 @@ export async function prepareRecoveryWorkspace(input: Readonly<{
       captured_logical_sequence: 0,
       baseline_ref: stable.git_head_ref,
     })
-    const comparison = compareWorkspaceState({ expected: stable, observed: observation.state })
-    if (comparison.status !== 'STABLE_MATCH') throw new WorkspaceRecoveryError('RECOVERY_WORKSPACE_VERIFY_FAILED')
+    const baselineComparison = compareWorkspaceState({ expected: stable, observed: observation.state })
+    if (baselineComparison.status !== 'STABLE_MATCH') throw new WorkspaceRecoveryError('RECOVERY_WORKSPACE_VERIFY_FAILED')
+    const approvedPostStates = normalizeApprovedPostStates(input.approved_post_states ?? [])
+    for (const approved of approvedPostStates) {
+      const sourceTarget = path.resolve(source, normalizeLogicalPath(approved.logical_path))
+      const destinationTarget = path.resolve(destination, normalizeLogicalPath(approved.logical_path))
+      await assertContainedPath(source, sourceTarget)
+      await assertContainedPath(destination, destinationTarget)
+      const bytes = await readFile(sourceTarget)
+      if (fileDigest(bytes) !== approved.content_digest) throw new WorkspaceRecoveryError('RECOVERY_WORKSPACE_POST_STATE_MISMATCH')
+      const content = bytes.toString('utf8')
+      if (!Buffer.from(content, 'utf8').equals(bytes)) throw new WorkspaceRecoveryError('RECOVERY_WORKSPACE_POST_STATE_UNSUPPORTED')
+      await mkdir(path.dirname(destinationTarget), { recursive: true })
+      await assertContainedPath(destination, destinationTarget)
+      await atomicReplace(destinationTarget, content)
+    }
+    if (approvedPostStates.length > 0) {
+      observation = await inspectWorkspace({
+        workspace_root: destination,
+        workspace_id: input.workspace_id,
+        workflow_id: input.workflow_id,
+        task_id: input.task_id,
+        execution_domain_id: input.execution_domain_id ?? null,
+        execution_attempt_id: input.execution_attempt_id,
+        workspace_generation: stable.workspace_generation,
+        managed_paths: input.managed_paths ?? stable.managed_file_refs.map(ref => ref.logical_path),
+        captured_by_attempt_id: input.execution_attempt_id,
+        captured_logical_sequence: 0,
+        baseline_ref: stable.git_head_ref,
+      })
+      const approvedComparison = acceptApprovedReconciledState(
+        compareWorkspaceState({ expected: stable, observed: observation.state, known_post_state: approvedPostMap(approvedPostStates) }),
+        approvedPostStates,
+      )
+      if (approvedComparison.blocking) throw new WorkspaceRecoveryError('RECOVERY_WORKSPACE_VERIFY_FAILED')
+    }
     const admission: RecoveryWorkspaceAdmission = Object.freeze({
       schema_version: WORKSPACE_SCHEMA_VERSION,
       recovery_workspace_id: `recovery-workspace-${randomUUID()}`,
@@ -909,6 +986,7 @@ export async function prepareRecoveryWorkspace(input: Readonly<{
       root_locator: destination,
       canonical_root: await realpath(destination),
       verified_state_digest: observation.state.state_digest,
+      approved_post_states: approvedPostStates,
       status: 'VERIFIED',
     })
     return Object.freeze({ admission, observation })
@@ -936,11 +1014,11 @@ export async function revalidateRecoveryWorkspace(input: Readonly<{
 }>): Promise<WorkspaceRecoveryResult> {
   const expected = parseWorkspaceStateRef(input.expected)
   const receipt = input.admission
+  const approvedPostStates = normalizeApprovedPostStates(receipt.approved_post_states ?? [])
   if (sha256Canonical(receipt.source_state_ref) !== sha256Canonical(workspaceStateReference(expected))
     || receipt.workspace_id !== expected.workspace_id
     || receipt.workspace_generation !== expected.workspace_generation
-    || receipt.source_state_digest !== expected.state_digest
-    || receipt.verified_state_digest !== expected.state_digest) {
+    || receipt.source_state_digest !== expected.state_digest) {
     throw new WorkspaceRecoveryError('WORKSPACE_ADMISSION_STATE_MISMATCH')
   }
   if (await realpath(receipt.root_locator) !== receipt.canonical_root) {
@@ -954,7 +1032,13 @@ export async function revalidateRecoveryWorkspace(input: Readonly<{
     workspace_generation: expected.workspace_generation,
     managed_paths: expected.managed_file_refs.map(ref => ref.logical_path),
   })
-  const result = compareWorkspaceState({ expected, observed: observed.state })
+  if (observed.state.state_digest !== receipt.verified_state_digest) {
+    throw new WorkspaceRecoveryError('WORKSPACE_ADMISSION_REVALIDATION_FAILED')
+  }
+  const result = acceptApprovedReconciledState(
+    compareWorkspaceState({ expected, observed: observed.state, known_post_state: approvedPostMap(approvedPostStates) }),
+    approvedPostStates,
+  )
   if (result.blocking) throw new WorkspaceRecoveryError('WORKSPACE_ADMISSION_REVALIDATION_FAILED')
   return result
 }
@@ -1008,6 +1092,7 @@ export async function prepareWorkspaceRecovery(input: Readonly<{
   const effects = (await input.sideEffectStore.list()).filter(effect => attempts.has(effect.execution_attempt_id))
   let sideEffect: SideEffectRecoveryResult | null = null
   const knownPost: Record<string, string | null> = {}
+  const approvedPostStates = new Map<string, RecoveryWorkspaceApprovedPostState>()
   for (const effect of effects) {
     if (effect.effect_class === 'READ_ONLY' || effect.status === 'ABORTED_BEFORE_EXECUTION') continue
     const logicalPath = effect.expected_post_state_ref?.logical_path ?? effect.target_scope_ref
@@ -1021,7 +1106,18 @@ export async function prepareWorkspaceRecovery(input: Readonly<{
     if (result.blocking || result.state === 'SAFE_TO_RETRY') break
     // Reconciliation verified raw bytes. Workspace comparison uses the Git
     // clean-filter identity, so use this observation only after that proof.
-    knownPost[logicalPath] = observation.state.managed_file_refs.find(ref => ref.logical_path === logicalPath)?.content_digest ?? null
+    const workspacePostDigest = observation.state.managed_file_refs.find(ref => ref.logical_path === logicalPath)?.content_digest ?? null
+    knownPost[logicalPath] = workspacePostDigest
+    if (result.state === 'RECONCILED_ALREADY_APPLIED'
+      && effect.expected_post_state_ref?.content_digest !== null
+      && effect.expected_post_state_ref?.content_digest !== undefined
+      && workspacePostDigest !== null) {
+      approvedPostStates.set(logicalPath, Object.freeze({
+        logical_path: logicalPath,
+        content_digest: effect.expected_post_state_ref.content_digest,
+        workspace_content_digest: workspacePostDigest,
+      }))
+    }
   }
   let workspace = compareWorkspaceState({ expected: input.stable, observed: observation.state, known_post_state: knownPost })
   if (sideEffect?.blocking || sideEffect?.state === 'SAFE_TO_RETRY') {
@@ -1047,6 +1143,7 @@ export async function prepareWorkspaceRecovery(input: Readonly<{
     source_root: root, destination_root: input.plan.destination_root, stable_state: input.stable,
     workspace_id: input.stable.workspace_id, workflow_id: input.workflow_id, task_id: input.state.workflow.task_id,
     fencing_epoch: input.fencing_epoch,
+    approved_post_states: Object.freeze([...approvedPostStates.values()]),
   })
   await persistRecoveryWorkspaceMetadata(input.plan.metadata_directory, prepared.admission)
   workspace = await revalidateRecoveryWorkspace({ admission: prepared.admission, expected: input.stable,
@@ -1526,10 +1623,11 @@ export function evaluateWorkspaceSideEffectReadiness(input: Readonly<{
   recovery_workspace?: RecoveryWorkspaceAdmission | null
 }>): WorkspaceSideEffectReadiness {
   const reasons: string[] = []
+  const workspaceReady = input.workspace.status === 'STABLE_MATCH' || input.workspace.status === 'APPROVED_RECONCILED_MATCH'
   if (!input.lease_valid) reasons.push('LEASE_CONFLICT')
   if (!input.components_safe) reasons.push('RECOVERY_COMPONENT_INVALID')
   if (!input.context_safe) reasons.push('CONTEXT_INVALID')
-  if (input.workspace.status !== 'STABLE_MATCH' || input.workspace.blocking) {
+  if (!workspaceReady || input.workspace.blocking) {
     reasons.push(...input.workspace.reason_codes)
   }
   if (input.side_effect !== null) {
@@ -1543,7 +1641,7 @@ export function evaluateWorkspaceSideEffectReadiness(input: Readonly<{
   else if (input.workspace.status === 'EXTERNAL_DIVERGENCE') status = 'WORKSPACE_DIVERGED'
   else if (input.workspace.status === 'DIRTY_QUARANTINE_REQUIRED') status = 'WORKSPACE_DIRTY'
   else if (input.workspace.status === 'SIDE_EFFECT_RECONCILIATION_REQUIRED') status = 'SIDE_EFFECT_RECONCILIATION_REQUIRED'
-  else if (input.workspace.status !== 'STABLE_MATCH') status = 'WORKSPACE_INVALID'
+  else if (!workspaceReady) status = 'WORKSPACE_INVALID'
   else if (input.side_effect?.blocking === true) status = 'SIDE_EFFECT_AMBIGUOUS'
   else if (input.side_effect?.state === 'SAFE_TO_RETRY') status = 'SIDE_EFFECT_RECONCILIATION_REQUIRED'
   else if (input.recovery_workspace?.status !== 'VERIFIED') status = 'WORKSPACE_INVALID'
@@ -1577,7 +1675,8 @@ export async function admitRecoveryWorkspace(input: WorkspaceAdmissionInput): Pr
   if (input.readiness.blocking || input.readiness.safe_to_resume_execution !== true) {
     throw new WorkspaceRecoveryError('WORKSPACE_RECOVERY_NOT_READY')
   }
-  if (input.workspace_result.status !== 'STABLE_MATCH' || input.workspace_result.blocking) {
+  const workspaceReady = input.workspace_result.status === 'STABLE_MATCH' || input.workspace_result.status === 'APPROVED_RECONCILED_MATCH'
+  if (!workspaceReady || input.workspace_result.blocking) {
     throw new WorkspaceRecoveryError('WORKSPACE_RECOVERY_NOT_READY')
   }
   if (input.admission.status !== 'VERIFIED'

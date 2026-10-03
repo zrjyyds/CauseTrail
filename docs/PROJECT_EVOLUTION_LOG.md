@@ -2262,3 +2262,72 @@ recovery.
 `PHASE9.5.6_P0_FROZEN_READY_FOR_REAL_KILL_RESTART_CONTRACT_REVALIDATION`
 
 Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_CONTRACT_REVALIDATION`
+
+## PHASE9.5.6 Real E2E Workspace Admission and Resume Guard - Freeze Milestone
+
+Date: 2026-10-03 (Asia/Shanghai)
+
+Status: `PHASE9.5.6_RESUME_GUARD_FROZEN`
+
+Implementation subphase: `TARGETED_REPAIR_REAL_E2E_WORKSPACE_ADMISSION_RESUME_GUARD`
+
+Starting HEAD: `bc761a85bb3a9cc65160c2ac21f3fdbd3824fa5d`
+
+The first real hard-kill run, `run-1790963251253-e1ab571f`, was actually
+executed and preserved as a failure record. Process A was force-terminated,
+Process B was a new OS process, writer-gate reclamation and workflow fencing
+worked, and the durable recovery chain reached A2. The run then exposed a
+runtime boundary gap: WorkspaceAdmission was recorded but did not constrain
+the actual resumed read, and durable workflow completion did not require valid
+post-recovery execution evidence. The old result artifact is retained and is
+not accepted as a successful recovery proof.
+
+The targeted repair introduces an immutable WorkspaceExecutionBinding and
+ResumeExecutionEvidence. A recovered A2 execution is bound to the exact
+admitted RecoveryWorkspace, WorkspaceState reference, Process B identity,
+current workflow fence and canonical root. The resume boundary revalidates
+those facts before reading. Recovery completion consumes evidence produced by
+that execution and rejects missing, invalid, stale, wrong-attempt,
+wrong-process or wrong-workspace evidence. Normal non-recovery completion
+remains compatible.
+
+### D044 - Recovered execution uses an exact admitted workspace binding
+
+A recovered execution is authorized against an exact immutable Workspace
+binding, not an arbitrary filesystem path. The binding identifies the
+WorkspaceAdmission, WorkspaceState, canonical RecoveryWorkspace root,
+recovery attempt, current process and workflow fence. A recovery successor may
+transition to `COMPLETED` only from execution evidence produced by the current
+recovery attempt against that admitted workspace. Missing or invalid recovery
+execution evidence leaves the workflow non-`COMPLETED`, while the Controller
+and harness remain evidence-only and cannot mint runtime authority.
+
+This decision preserves the existing Snapshot, Budget, Trace, Context,
+Workspace, SideEffect, ProcessLifecycle, RuntimeProcessLock, writer-gate and
+workflow-fencing authority boundaries. It does not claim that the previous
+real hard-kill run passed, does not upgrade HK05, and does not claim the
+repaired runtime has completed a second real hard-kill rerun.
+
+### Verification evidence
+
+- Real Run 1: executed once and failed validation at the WorkspaceAdmission /
+  resumed-execution boundary; its evidence remains immutable.
+- Gap A `WORKSPACE_ADMISSION_NOT_BOUND_TO_RESUMED_EXECUTION`: resolved and
+  offline verified.
+- Gap B `WORKFLOW_COMPLETION_NOT_GUARDED_BY_VALID_RECOVERY_RESUME`: resolved
+  and offline verified.
+- RAR01-RAR28: 28 scenario mappings passed through one physical repair test.
+- Targeted validation: 11 suites, 105 tests, 105 passed, 0 failed, 0 skipped.
+- Full regression: 108 suites, 885 tests, 885 passed, 0 failed, 0 skipped.
+- `npm run check`: PASS.
+- `npm run lint`: PASS.
+- Sensitive persisted-record matches: 0.
+- Real hard-kill rerun: not executed.
+- Real Provider calls: 0.
+- HK01-HK12 remains 0 FULL / 6 PARTIAL / 6 DEFERRED; HK05 remains PARTIAL.
+
+### Gate
+
+`PHASE9.5.6_RESUME_GUARD_FROZEN_READY_FOR_REAL_E2E_RERUN_CONTRACT_REVALIDATION`
+
+Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_RERUN_CONTRACT_REVALIDATION`

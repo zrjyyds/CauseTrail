@@ -26,6 +26,14 @@ import {
   validateDurableState,
   WorkflowIdentitySchema,
 } from './state.js'
+import {
+  readResumeExecutionEvidence,
+  readWorkspaceExecutionBinding,
+  resumeExecutionEvidenceReference,
+  workspaceExecutionBindingReference,
+  type ResumeExecutionEvidence,
+  type WorkspaceExecutionBinding,
+} from './workspace-resume-guard.js'
 
 const LeaseSchema = z.object({
   schema_version: z.literal(1),
@@ -215,6 +223,9 @@ export class DurableWorkflowStateStore {
         budget_recovery_ref: null,
         workspace_state_ref: input.workspace_state_ref ?? null,
         side_effect_state_ref: input.side_effect_state_ref ?? null,
+        workspace_admission_ref: null,
+        workspace_execution_binding_ref: null,
+        resume_execution_evidence_ref: null,
         trace_ref: input.trace_ref ?? null,
         artifact_lineage_head_ref: null,
         context_ref: input.context_ref ?? null,
@@ -337,6 +348,9 @@ export class DurableWorkflowStateStore {
   ): Promise<DurableWorkflowState> {
     return this.update(token, expectedGeneration, current => {
       if (current.active_attempt_id !== attemptId) throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
+      if (status === 'COMPLETED' && current.workspace_admission_ref !== null && current.workspace_admission_ref !== undefined) {
+        throw new DurableStateError('RESUME_EVIDENCE_REQUIRED')
+      }
       const index = current.execution_attempts.findIndex(attempt => attempt.execution_attempt_id === attemptId)
       if (index < 0) throw new DurableStateError('RECOVERY_STATE_AMBIGUOUS')
       const nextAttempt = transitionExecutionAttempt(
@@ -350,6 +364,103 @@ export class DurableWorkflowStateStore {
         active_attempt_id: nextAttempt.status === 'CREATED' || nextAttempt.status === 'RUNNING'
           ? nextAttempt.execution_attempt_id : null,
       }
+    })
+  }
+
+  async recordResumeExecutionEvidence(
+    token: LeaseToken,
+    expectedGeneration: number,
+    binding: WorkspaceExecutionBinding,
+    evidence: ResumeExecutionEvidence,
+  ): Promise<DurableWorkflowState> {
+    const bindingRef = workspaceExecutionBindingReference(binding)
+    const evidenceRef = resumeExecutionEvidenceReference(evidence)
+    return this.update(token, expectedGeneration, current => {
+      if (current.active_attempt_id !== evidence.execution_attempt_id
+        || current.fencing_epoch !== token.fencing_epoch
+        || current.workspace_admission_ref?.ref !== binding.admission_id
+        || current.workspace_execution_binding_ref?.ref !== binding.binding_id
+        || current.workspace_execution_binding_ref.digest !== bindingRef.digest
+        || evidence.binding_id !== binding.binding_id
+        || evidence.admission_id !== binding.admission_id
+        || evidence.execution_attempt_id !== binding.execution_attempt_id
+        || evidence.process_instance_id !== binding.process_instance_id
+        || evidence.fencing_epoch !== binding.fencing_epoch
+        || evidence.workspace_id !== binding.workspace_id
+        || evidence.canonical_root !== binding.canonical_root
+        || evidence.workspace_state_ref.digest !== binding.workspace_state_ref.digest) {
+        throw new DurableStateError('RESUME_EVIDENCE_INVALID')
+      }
+      return {
+        ...current,
+        state_generation: current.state_generation + 1,
+        logical_sequence: current.logical_sequence + 1,
+        resume_execution_evidence_ref: evidenceRef,
+      }
+    })
+  }
+
+  async completeResumedAttempt(
+    token: LeaseToken,
+    expectedGeneration: number,
+    attemptId: string,
+    processInstanceId: string,
+  ): Promise<DurableWorkflowState> {
+    return this.withWorkflowWriterGate(async () => {
+      const lease = await this.assertLeaseUnderGate(token)
+      const current = await this.loadManifestUnderGate()
+      if (current.generation !== expectedGeneration) throw new DurableStateError('STALE_STATE_WRITE')
+      const state = current.payload
+      if (state.active_attempt_id !== attemptId
+        || state.workspace_admission_ref === null || state.workspace_admission_ref === undefined
+        || state.workspace_execution_binding_ref === null || state.workspace_execution_binding_ref === undefined
+        || state.resume_execution_evidence_ref === null || state.resume_execution_evidence_ref === undefined) {
+        throw new DurableStateError('RESUME_EVIDENCE_REQUIRED')
+      }
+      const attempt = state.execution_attempts.find(item => item.execution_attempt_id === attemptId)
+      if (attempt === undefined || attempt.status !== 'RUNNING') throw new DurableStateError('RESUME_EVIDENCE_INVALID')
+      let binding: WorkspaceExecutionBinding
+      let evidence: ResumeExecutionEvidence
+      try {
+        binding = await readWorkspaceExecutionBinding(path.dirname(this.files.manifest), state.workspace_execution_binding_ref.ref)
+        evidence = await readResumeExecutionEvidence(path.dirname(this.files.manifest), state.resume_execution_evidence_ref.ref)
+      } catch {
+        throw new DurableStateError('RESUME_EVIDENCE_INVALID')
+      }
+      const bindingRef = workspaceExecutionBindingReference(binding)
+      const evidenceRef = resumeExecutionEvidenceReference(evidence)
+      if (state.workspace_execution_binding_ref.ref !== binding.binding_id
+        || state.workspace_execution_binding_ref.digest !== bindingRef.digest
+        || state.resume_execution_evidence_ref.ref !== evidence.evidence_id
+        || state.resume_execution_evidence_ref.digest !== evidenceRef.digest
+        || state.workspace_admission_ref.ref !== binding.admission_id
+        || binding.execution_attempt_id !== attemptId
+        || binding.process_instance_id !== processInstanceId
+        || binding.fencing_epoch !== lease.fencing_epoch
+        || binding.workspace_state_ref.digest !== state.workspace_state_ref?.digest
+        || evidence.result_code !== 'RESUME_OK'
+        || evidence.binding_id !== binding.binding_id
+        || evidence.admission_id !== binding.admission_id
+        || evidence.execution_attempt_id !== attemptId
+        || evidence.process_instance_id !== processInstanceId
+        || evidence.fencing_epoch !== lease.fencing_epoch
+        || evidence.workspace_state_ref.digest !== binding.workspace_state_ref.digest
+        || evidence.canonical_root !== binding.canonical_root
+        || evidence.produced_logical_sequence > state.logical_sequence) {
+        throw new DurableStateError('RESUME_EVIDENCE_INVALID')
+      }
+      const index = state.execution_attempts.findIndex(item => item.execution_attempt_id === attemptId)
+      if (index < 0) throw new DurableStateError('RESUME_EVIDENCE_INVALID')
+      const completed = transitionExecutionAttempt(
+        state.execution_attempts[index]!, 'COMPLETED', state.logical_sequence + 1, null,
+      )
+      return this.commitUnderGate(lease, state, expectedGeneration, {
+        ...state,
+        state_generation: state.state_generation + 1,
+        logical_sequence: state.logical_sequence + 1,
+        execution_attempts: state.execution_attempts.map((item, itemIndex) => itemIndex === index ? completed : item),
+        active_attempt_id: null,
+      })
     })
   }
 

@@ -20,6 +20,8 @@ export type DurableStateReason =
   | 'WRITER_GATE_OWNER_MISMATCH' | 'WRITER_GATE_CORRUPT'
   | 'WRITER_GATE_RECOVERY_NOT_AUTHORIZED' | 'WRITER_GATE_RECOVERY_FAILED'
   | 'WRITER_GATE_ALREADY_RECLAIMED' | 'WRITER_GATE_STALE_RECLAIMED'
+  | 'WORKSPACE_EXECUTION_BINDING_INVALID' | 'RESUME_EVIDENCE_REQUIRED'
+  | 'RESUME_EVIDENCE_INVALID'
 
 /** Never includes caller payloads, raw filesystem errors, paths or credentials. */
 export class DurableStateError extends Error {
@@ -64,6 +66,8 @@ export const DurableWorkflowStateSchema = z.object({
   workspace_state_ref: DurableReferenceSchema.nullable().optional(),
   side_effect_state_ref: DurableReferenceSchema.nullable().optional(),
   workspace_admission_ref: DurableReferenceSchema.nullable().optional(),
+  workspace_execution_binding_ref: DurableReferenceSchema.nullable().optional(),
+  resume_execution_evidence_ref: DurableReferenceSchema.nullable().optional(),
   trace_ref: z.object({
     run_id: Id, session_id: Id, last_logical_sequence: Sequence,
     execution_attempt_id: ExecutionAttemptIdSchema.nullable(),
@@ -93,7 +97,9 @@ export type DurableWorkflowSeed = Pick<DurableWorkflowState,
   'current_handoff_ref' | 'current_execution_domain_ref' | 'permission_scope_ref' | 'resource_scope_ref'>
   & Partial<Pick<DurableWorkflowState,
     'checkpoint_refs' | 'latest_stable_snapshot_ref' | 'failure_refs' | 'recovery_decision_refs'
-    | 'budget_state_ref' | 'budget_recovery_ref' | 'trace_ref' | 'artifact_lineage_head_ref' | 'context_ref'>>
+    | 'budget_state_ref' | 'budget_recovery_ref' | 'trace_ref' | 'artifact_lineage_head_ref' | 'context_ref'
+    | 'workspace_state_ref' | 'side_effect_state_ref' | 'workspace_admission_ref'
+    | 'workspace_execution_binding_ref' | 'resume_execution_evidence_ref'>>
 
 const ManifestSchema = z.object({
   schema_version: z.literal(DURABLE_STATE_SCHEMA_VERSION),
