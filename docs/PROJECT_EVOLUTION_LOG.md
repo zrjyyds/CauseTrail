@@ -2331,3 +2331,80 @@ repaired runtime has completed a second real hard-kill rerun.
 `PHASE9.5.6_RESUME_GUARD_FROZEN_READY_FOR_REAL_E2E_RERUN_CONTRACT_REVALIDATION`
 
 Next Exact Action: `PHASE9.5.6_REAL_KILL_RESTART_RECOVERY_E2E_RERUN_CONTRACT_REVALIDATION`
+
+
+## PHASE 9.5.6 Real Hard-Kill Restart Recovery E2E - Evidence Freeze
+
+Date: 2026-10-04 (Asia/Shanghai)
+
+Status: \`PHASE9.5.6_REAL_E2E_FROZEN\`
+
+Code baseline before evidence freeze: \`bc32ea1995ba62d02f68ef456fac010f8807c35b\`
+
+This is an evidence milestone for the frozen Phase 9.5.6 implementation. No runtime semantics, harness behavior, test behavior, or deferred capability was added in this freeze.
+
+### Preserved Run 1 failure
+
+Real Run 1, \`run-1790963251253-e1ab571f\`, was executed once and remains preserved and immutable. It proved the real Windows hard-kill front half and most successor recovery, but exposed the WorkspaceAdmission/resumed-execution and completion-guard gap. The D044 contract audit still rejects it as valid recovery because it has no valid admitted-workspace execution binding or ResumeExecutionEvidence. Its historical result is not reclassified.
+
+### Fresh Run 2
+
+A completely fresh Run 2, \`run-1791046913880-cce95c0c\`, used a new run ID, nonce, state roots, temporary Git workspace, Process A, Process B, A1 and A2. Process A was a direct child of the Controller and was force-terminated once on Windows with:
+
+\`taskkill.exe /PID 8396 /F\`
+
+The pre-kill evidence proves that the real writer gate was active and owned by A, the SideEffect intent was durable, Q had been written, completion was absent, and the crash barrier was reached before the kill. A exited without STOPPED_CLEAN or graceful shutdown. The stale writer gate survived and was formally reclaimed by B.
+
+### D043 real evidence
+
+Process B was a new OS/runtime process. It detected A's unclean termination, took RuntimeProcessLock ownership, proved the stale gate owner, reclaimed the gate with Controller deletion and mutation counts both zero, preserved the old gate history, took over the workflow lease after reclamation, and advanced the workflow fence from 1 to 2.
+
+Snapshot, Budget, Trace, Context, Workspace and SideEffect recovery passed. The SideEffect outcome was \`RECONCILED_ALREADY_APPLIED\`; A invoked the exact target write once, B invoked it zero times, and the total remained exactly one.
+
+### D044 real evidence
+
+A1 became \`INTERRUPTED\`. A2 was created after RecoveryReadiness, received a fresh Context, and obtained a durable WorkspaceAdmission plus immutable WorkspaceExecutionBinding for Process B, fence 2, the exact WorkspaceState reference and the canonical admitted RecoveryWorkspace.
+
+A2's resumed read used the admitted RecoveryWorkspace rather than the crash workspace. Runtime-produced ResumeExecutionEvidence recorded \`RESUME_OK\), was bound to A2, the admission, Process B and fence 2, and was produced at logical sequence 13. The A2 completion transition occurred at logical sequence 14 and was accepted only after that evidence. Process B then shut down with STOPPED_CLEAN.
+
+### Frozen capability claims
+
+The following capabilities are verified for the single-machine Windows isolated Runtime fixture, the supported exact-write SideEffect path and the specific HK05 crash window:
+
+- real Windows hard-kill recovery for HK05;
+- unclean Process successor recovery;
+- real stale writer-gate reclamation;
+- real workflow lease/fence takeover;
+- supported exact-write reconciliation without duplicate invocation;
+- A1-to-A2 recovery successor lineage;
+- admitted RecoveryWorkspace resume;
+- evidence-guarded recovery completion.
+
+The result is bounded to one controlled victim process, one supported exact-write effect, no real Provider, no victim child process and local single-machine ownership.
+
+The result does not claim all hard-kill windows, arbitrary shell or external API exactly-once behavior, real Provider crash recovery, child-process orphan recovery, multi-host or distributed recovery, power-loss recovery, kernel-crash recovery or filesystem-corruption recovery.
+
+### Verification
+
+- Run 2 result: \`REAL_HARD_KILL_RECOVERY_PASS\`.
+- SC: 42/42 pass.
+- FC: none triggered.
+- SAFE: 19/19 pass.
+- RK: 45/45 pass, none not reached.
+- HK coverage: 1 FULL / 5 PARTIAL / 6 DEFERRED.
+- HK05: FULL.
+- Sensitive matches: 0.
+- Targeted verification: 14 suites, 193 tests, 193 pass, 0 fail, 0 skip.
+- \`npm run check\`: PASS.
+- \`npm run lint\`: PASS.
+- Full regression: 108 suites, 885 tests, 885 pass, 0 fail, 0 skip.
+- Source remained clean at the frozen code baseline.
+- Run 2 evidence and the preserved Run 1 evidence were not modified during the freeze audit.
+
+No new Architecture Decision was required. D043 and D044 already define the authority and admitted-workspace boundaries; this entry records their real HK05 evidence milestone.
+
+### Gate
+
+\`PHASE9.5.6_REAL_E2E_FROZEN_READY_FOR_PHASE9.5_FINAL_AUDIT\`
+
+Next Exact Action: \`PHASE9.5_RELIABILITY_HARDENING_FINAL_AUDIT\`
