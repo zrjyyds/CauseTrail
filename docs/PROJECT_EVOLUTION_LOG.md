@@ -2408,3 +2408,60 @@ No new Architecture Decision was required. D043 and D044 already define the auth
 \`PHASE9.5.6_REAL_E2E_FROZEN_READY_FOR_PHASE9.5_FINAL_AUDIT\`
 
 Next Exact Action: \`PHASE9.5_RELIABILITY_HARDENING_FINAL_AUDIT\`
+
+## Phase 9.6 Reliability Evaluation - BENCHMARK_V1 Protocol Freeze
+
+Date: 2026-10-05 (Asia/Shanghai)
+
+Status: `BENCHMARK_V1_HARNESS_AND_MANIFEST_FROZEN`
+
+### D045 - BENCHMARK_V1 freezes an external, versioned reliability comparison protocol
+
+BENCHMARK_V1 compares the exact historical PRE_HARDENING runtime commit
+`a3baa70639219b8f02c7d4324a2d0a5c097564e8` with the exact HARDENED runtime
+commit `8ec82887b7963bb1caa38269779622fa562cf9eb` through external
+VersionEvaluationAdapters. The benchmark adapter does not backport recovery
+semantics, repair manifests, mint attempts, advance fences or emulate missing
+historical capabilities. A missing capability is recorded as `UNSUPPORTED`;
+an adapter incompatibility remains `HARNESS_INCOMPATIBLE`.
+
+BENCHMARK_V1 freezes the S0-S8 scenario semantics, exact repetitions and
+seeds, timeout policy, deterministic P-to-Q workload, result classifications,
+11-field evidence-completeness denominator, failure-attribution and recovery-
+correctness definitions, safety metrics, monotonic timing and recovery-latency
+formulas, storage categories, aggregation rules, p95 suppression for N<10,
+descriptive-only statistics, canonicality requirements and the single-machine
+Windows/no-Provider/no-child-process boundary. S6 is the only real hard-kill
+scenario and requires the exact-PID `/F` safety gate without `/IM` or `/T`.
+
+The BENCHMARK_V1 manifest is immutable after this freeze. Any change to the
+scenario meaning, repetitions, seeds, timeouts, metrics, classifications,
+canonicality rules, evidence requirements or supported boundary requires a new
+benchmark version.
+
+Smoke and development runs are noncanonical and cannot enter official
+BENCHMARK_V1 aggregates. This entry freezes the evaluation protocol and
+instrumentation only; it records no benchmark comparison result and makes no
+claim that the hardened runtime outperforms the historical baseline.
+
+### Verification evidence
+
+- Manifest: `benchmarks/reliability/benchmark-v1.manifest.json`.
+- Canonical manifest digest:
+  `sha256:14bfadb764b75529d53cc3a5f0bf619ee0a96c1690380fa97f7355b01adccf6b`.
+- Scenario count: 9, S0-S8; S6 is the only real hard-kill scenario.
+- Repetitions: S0-S5/S7-S8 = 10; S6 = 5.
+- PRE_HARDENING S0 smoke: PASS; HARDENED S0 smoke: PASS.
+- Smoke purpose: `IMPLEMENTATION_SMOKE`; canonical result count: 0.
+- Real Provider calls: 0; victim child processes: 0.
+- Benchmark-specific tests: 3 suites, 10 tests, 10 passed, 0 failed, 0 skipped.
+- Full regression: 111 suites, 895 tests, 895 passed, 0 failed, 0 skipped.
+- `npm run check`: PASS; `npm run lint`: PASS.
+- Sensitive matches in generated smoke evidence: 0.
+- No canonical benchmark replicate or S6 benchmark run was executed.
+
+### Gate
+
+`READY_FOR_PHASE9.6.2_RELIABILITY_BENCHMARK_EXECUTION`
+
+Next Exact Action: `PHASE9.6.2_RELIABILITY_BENCHMARK_EXECUTION`

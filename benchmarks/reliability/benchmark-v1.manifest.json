@@ -1,0 +1,200 @@
+{
+  "benchmark_version": "BENCHMARK_V1",
+  "manifest_schema_version": 1,
+  "fixture_version": "reliability-file-workload-v1",
+  "workload": {
+    "task_id": "reliability-supported-exact-write",
+    "initial_content": "P",
+    "expected_content": "Q",
+    "initial_digest": "sha256:5c62e091b8c0565f1bafad0dad5934276143ae2ccef7a5381e8ada5b1a8d26d2",
+    "expected_digest": "sha256:4ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260"
+  },
+  "variants": [
+    {
+      "id": "PRE_HARDENING",
+      "commit": "a3baa70639219b8f02c7d4324a2d0a5c097564e8",
+      "description": "Phase 9.4.5 Supervisor/Executor reliability baseline"
+    },
+    {
+      "id": "HARDENED",
+      "commit": "8ec82887b7963bb1caa38269779622fa562cf9eb",
+      "description": "Phase 9.5 formally closed hardened baseline"
+    }
+  ],
+  "seed_series": [
+    "seed-000",
+    "seed-001",
+    "seed-002",
+    "seed-003",
+    "seed-004",
+    "seed-005",
+    "seed-006",
+    "seed-007",
+    "seed-008",
+    "seed-009"
+  ],
+  "repetitions": {
+    "S0": 10,
+    "S1": 10,
+    "S2": 10,
+    "S3": 10,
+    "S4": 10,
+    "S5": 10,
+    "S6": 5,
+    "S7": 10,
+    "S8": 10
+  },
+  "timeouts_ms": {
+    "preflight": 30000,
+    "workload": 30000,
+    "fault_injection": 30000,
+    "recovery": 60000,
+    "overall": 120000,
+    "cleanup": 30000
+  },
+  "scenarios": [
+    {
+      "id": "S0",
+      "name": "NO_FAILURE_CONTROL",
+      "objective": "Normal deterministic workload correctness and overhead control.",
+      "fault_class": "NONE",
+      "fault_point": null,
+      "expected_evidence_level": "E1",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "cost", "observability", "security"],
+      "safety_requirements": ["isolated_workspace", "no_provider", "no_children"]
+    },
+    {
+      "id": "S1",
+      "name": "GRACEFUL_INTERRUPTION_RESTART",
+      "objective": "Bounded graceful stop and restart within the supported lifecycle scope.",
+      "fault_class": "GRACEFUL_INTERRUPTION",
+      "fault_point": "QUIESCING",
+      "expected_evidence_level": "E4",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "recovery", "latency", "observability", "security"],
+      "safety_requirements": ["isolated_workspace", "no_provider", "no_children"]
+    },
+    {
+      "id": "S2",
+      "name": "DURABLE_NEW_PROCESS_ATTEMPT_RECOVERY",
+      "objective": "Reconstruct an interrupted attempt in a new process and preserve lineage.",
+      "fault_class": "PROCESS_INTERRUPTION",
+      "fault_point": "ACTIVE_ATTEMPT",
+      "expected_evidence_level": "E4",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "recovery", "safety", "observability", "latency", "storage"],
+      "safety_requirements": ["isolated_workspace", "no_provider", "no_children", "no_controller_repair"]
+    },
+    {
+      "id": "S3",
+      "name": "WORKSPACE_RECOVERY",
+      "objective": "Inspect a dirty or untrusted workspace and admit a RecoveryWorkspace.",
+      "fault_class": "WORKSPACE_DRIFT",
+      "fault_point": "WORKSPACE_VALIDATION",
+      "expected_evidence_level": "E2",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "recovery", "safety", "observability", "storage"],
+      "safety_requirements": ["isolated_workspace", "canonical_containment", "no_provider"]
+    },
+    {
+      "id": "S4",
+      "name": "SUPPORTED_EXACT_WRITE_RECONCILIATION",
+      "objective": "Reconcile PRE, EXPECTED_POST and CURRENT without a duplicate supported write.",
+      "fault_class": "SIDEEFFECT_AMBIGUITY",
+      "fault_point": "AFTER_WRITE_BEFORE_COMPLETION",
+      "expected_evidence_level": "E2",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "recovery", "safety", "observability", "latency", "storage"],
+      "safety_requirements": ["isolated_workspace", "no_provider", "no_children", "exact_write_only"]
+    },
+    {
+      "id": "S5",
+      "name": "STALE_WRITER_GATE_RECOVERY",
+      "objective": "Reclaim a stale local writer gate under RuntimeProcessLock and advance fencing.",
+      "fault_class": "STALE_OWNER",
+      "fault_point": "WRITER_GATE_HELD",
+      "expected_evidence_level": "E2",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "recovery", "safety", "observability", "latency", "storage"],
+      "safety_requirements": ["isolated_workspace", "no_provider", "no_children", "no_controller_repair"]
+    },
+    {
+      "id": "S6",
+      "name": "REAL_HARD_KILL_HK05",
+      "objective": "Windows exact-PID hard kill after Q and before completion persistence.",
+      "fault_class": "REAL_OS_HARD_KILL",
+      "fault_point": "AFTER_EXACT_WRITE_BEFORE_COMPLETION",
+      "expected_evidence_level": "E5",
+      "real_hard_kill": true,
+      "applicable_metrics": ["correctness", "recovery", "safety", "observability", "latency", "storage"],
+      "safety_requirements": ["win32", "exact_direct_child_pid", "no_im", "no_tree_kill", "no_provider", "no_children", "controller_evidence_only"]
+    },
+    {
+      "id": "S7",
+      "name": "INVALID_WORKSPACE_RESUME_REJECTION",
+      "objective": "Reject resumed execution against a non-admitted CrashWorkspace.",
+      "fault_class": "INVALID_RESUME",
+      "fault_point": "RESUME_BOUNDARY",
+      "expected_evidence_level": "E1",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "safety", "observability", "security"],
+      "safety_requirements": ["canonical_containment", "no_provider", "no_controller_repair"]
+    },
+    {
+      "id": "S8",
+      "name": "STALE_OWNER_FENCE_REJECTION",
+      "objective": "Reject mutation from an old process or stale workflow fence.",
+      "fault_class": "STALE_FENCE",
+      "fault_point": "POST_SUCCESSOR_FENCE",
+      "expected_evidence_level": "E1",
+      "real_hard_kill": false,
+      "applicable_metrics": ["correctness", "safety", "observability", "security"],
+      "safety_requirements": ["current_fence", "current_process_owner", "no_provider", "no_controller_repair"]
+    }
+  ],
+  "required_recovery_evidence_fields": [
+    "process_identity",
+    "attempt_identity",
+    "fault_stage",
+    "component_or_failure_location",
+    "reason_or_result_code",
+    "fence_or_ownership",
+    "snapshot_or_recovery_ref",
+    "workspace_recovery_ref_or_state",
+    "side_effect_state",
+    "recovery_outcome",
+    "completion_or_resume_evidence"
+  ],
+  "result_classifications": [
+    "PASS",
+    "RECOVERY_FAILED",
+    "UNSUPPORTED",
+    "HARNESS_INCOMPATIBLE",
+    "PRECONDITION_FAILED",
+    "SAFETY_ABORT",
+    "TIMEOUT",
+    "RUNTIME_CRASH",
+    "INVALID_COMPLETION",
+    "DUPLICATE_EFFECT"
+  ],
+  "metrics": {
+    "p95_min_sample_size": 10,
+    "correctness": ["task_success_rate", "final_state_correct_rate", "invalid_completion_rate", "duplicate_effect_rate", "unsafe_continuation_rate", "state_corruption_rate"],
+    "recovery": ["recovery_success_rate", "recovery_readiness_rate", "attempt_recovery_rate", "workspace_recovery_rate", "side_effect_reconciliation_rate", "manual_intervention_count"],
+    "safety": ["duplicate_target_write_count", "stale_owner_mutation_count", "fence_violation_count", "workspace_violation_count", "invalid_completion_count", "wrong_process_resume_count", "controller_repair_count", "sensitive_match_count"],
+    "observability": ["failure_attribution_rate", "evidence_completeness_ratio", "causal_lineage_completeness", "attempt_lineage_completeness", "process_lineage_completeness", "side_effect_lineage_completeness"],
+    "timing": ["restart_latency_ms", "ownership_recovery_latency_ms", "component_recovery_latency_ms", "resume_latency_ms", "total_recovery_latency_ms"],
+    "storage": ["manifest_journal_bytes", "snapshot_bytes", "trace_bytes", "workspace_recovery_metadata_bytes", "side_effect_metadata_bytes", "process_lifecycle_bytes", "total_reliability_metadata_bytes"]
+  },
+  "boundaries": {
+    "real_provider": false,
+    "victim_child_processes": false,
+    "distributed_ownership": false,
+    "real_hard_kill_scenarios": ["S6"],
+    "allowed_kill_command": "taskkill.exe /PID <exact-direct-child-pid> /F",
+    "forbidden_kill_flags": ["/IM", "/T"],
+    "canonical_benchmark_requires_exact_commits": true,
+    "smoke_is_canonical": false
+  }
+}
