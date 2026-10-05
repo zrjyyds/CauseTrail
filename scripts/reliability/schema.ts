@@ -36,6 +36,9 @@ export function validateBenchmarkRunRecord(
   if (record.benchmark_version !== 'BENCHMARK_V1') errors.push('benchmark_version must be BENCHMARK_V1')
   if (!['IMPLEMENTATION_SMOKE', 'CANONICAL_BENCHMARK', 'NONCANONICAL_BENCHMARK'].includes(String(record.purpose))) errors.push('purpose is invalid')
   if (typeof record.canonical_benchmark_run !== 'boolean') errors.push('canonical_benchmark_run must be boolean')
+  if (record.canonical_benchmark_run && (typeof record.canonical_execution_id !== 'string' || record.canonical_execution_id.length === 0)) {
+    errors.push('canonical_execution_id is required for canonical records')
+  }
   if (!variants.includes(record.runtime_variant as VariantId)) errors.push('runtime_variant is invalid')
   if (typeof record.source_commit !== 'string' || !/^[0-9a-f]{40}$/.test(record.source_commit)) errors.push('source_commit must be an exact commit')
   if (!scenarios.includes(record.scenario_id as ScenarioId)) errors.push('scenario_id is invalid')
@@ -46,13 +49,17 @@ export function validateBenchmarkRunRecord(
   for (const field of ['task_success', 'final_state_correct', 'invalid_completion', 'state_corruption']) {
     if (typeof record[field] !== 'boolean') errors.push(field + ' must be boolean')
   }
+  if (typeof record.runtime_execution_performed !== 'boolean') errors.push('runtime_execution_performed must be boolean')
   for (const field of ['duplicate_effect_count', 'unsafe_continuation_count', 'manual_intervention_count']) {
     if (!isFiniteNonNegative(record[field])) errors.push(field + ' must be non-negative')
   }
   if (record.evidence_completeness !== null && !isFiniteNonNegative(record.evidence_completeness)) errors.push('evidence_completeness must be null or non-negative')
   if (typeof record.evidence_completeness === 'number' && record.evidence_completeness > 1) errors.push('evidence_completeness must be <= 1')
   if (typeof record.timing !== 'object' || record.timing === null) errors.push('timing is required')
-  else if (!isFiniteNonNegative((record.timing as Record<string, unknown>).total_latency_ms)) errors.push('timing.total_latency_ms must be non-negative')
+  else {
+    const totalLatency = (record.timing as Record<string, unknown>).total_latency_ms
+    if (totalLatency !== null && !isFiniteNonNegative(totalLatency)) errors.push('timing.total_latency_ms must be null or non-negative')
+  }
   if (typeof record.storage !== 'object' || record.storage === null) errors.push('storage is required')
   if (typeof record.safety !== 'object' || record.safety === null) errors.push('safety is required')
   if (typeof record.evidence_directory !== 'string' || record.evidence_directory.length === 0) errors.push('evidence_directory is required')

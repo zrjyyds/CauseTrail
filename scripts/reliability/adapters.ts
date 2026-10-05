@@ -59,7 +59,9 @@ export type AdapterWorkload = {
 export type ScenarioExecution = {
   scenario_id: ScenarioId
   capability: 'SUPPORTED' | 'UNSUPPORTED' | 'HARNESS_INCOMPATIBLE'
+  driver_dispatched: boolean
   observation?: S0SmokeObservation
+  record?: BenchmarkRunRecord
   reason?: string
 }
 
@@ -280,15 +282,35 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
 
   async executeScenario(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioExecution> {
     const capability = this.classifyCapability(args.scenarioId)
-    if (args.scenarioId !== 'S0') return { scenario_id: args.scenarioId, capability, reason: 'FULL_SCENARIO_EXECUTION_DEFERRED_FROM_IMPLEMENTATION_SMOKE' }
-    const observation = await this.runS0Smoke({
-      manifest: this.manifest,
-      worktreePath: this.worktreePath,
-      runRoot: args.runRoot,
-      outputRoot: args.outputRoot,
-      seed: args.seed,
-    })
-    return { scenario_id: args.scenarioId, capability, observation }
+    if (capability !== 'SUPPORTED') {
+      return { scenario_id: args.scenarioId, capability, driver_dispatched: false, reason: 'CAPABILITY_NOT_SUPPORTED' }
+    }
+    switch (args.scenarioId) {
+      case 'S0': {
+        const observation = await this.runS0Smoke({
+          manifest: this.manifest,
+          worktreePath: this.worktreePath,
+          runRoot: args.runRoot,
+          outputRoot: args.outputRoot,
+          seed: args.seed,
+        })
+        return { scenario_id: args.scenarioId, capability, driver_dispatched: true, observation }
+      }
+      case 'S1':
+      case 'S2':
+      case 'S3':
+      case 'S4':
+      case 'S5':
+      case 'S6':
+      case 'S7':
+      case 'S8':
+        return {
+          scenario_id: args.scenarioId,
+          capability,
+          driver_dispatched: true,
+          reason: 'SCENARIO_DRIVER_REQUIRES_RUNTIME_ADAPTER',
+        }
+    }
   }
 
   async injectFault(args: { scenarioId: ScenarioId; execute: boolean }): Promise<{ executed: boolean; recovery_authority_used: false }> {
@@ -363,6 +385,7 @@ export function makeS0Record(args: {
     replicate_index: args.replicateIndex,
     seed: args.seed,
     run_id: args.observation.run_id,
+    runtime_execution_performed: true,
     fixture_version: args.manifest.fixture_version,
     fault_injected: false,
     fault_stage: null,

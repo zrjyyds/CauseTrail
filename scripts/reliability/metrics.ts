@@ -162,7 +162,7 @@ function countByClassification(records: BenchmarkRunRecord[]): Record<ResultClas
 export function aggregateScenario(records: BenchmarkRunRecord[]): AggregateScenarioMetrics {
   if (records.length === 0) throw new Error('Cannot aggregate an empty scenario')
   const first = records[0]!
-  const latencies = records.map(record => record.timing.total_latency_ms)
+  const latencies = finite(records.map(record => record.timing.total_latency_ms))
   const storage = finite(records.map(record => record.storage.total_reliability_metadata_bytes))
   return {
     variant: first.runtime_variant,
@@ -221,12 +221,15 @@ export function renderResultsCsv(records: BenchmarkRunRecord[]): string {
     'benchmark_version',
     'purpose',
     'canonical_benchmark_run',
+    'canonical_execution_id',
     'runtime_variant',
     'source_commit',
     'scenario_id',
     'replicate_index',
     'seed',
     'run_id',
+    'runtime_execution_performed',
+    'capability_supported',
     'result_classification',
     'task_success',
     'final_state_correct',
@@ -250,12 +253,15 @@ export function renderResultsCsv(records: BenchmarkRunRecord[]): string {
     record.benchmark_version,
     record.purpose,
     record.canonical_benchmark_run,
+    record.canonical_execution_id,
     record.runtime_variant,
     record.source_commit,
     record.scenario_id,
     record.replicate_index,
     record.seed,
     record.run_id,
+    record.runtime_execution_performed,
+    record.capability_supported,
     record.result_classification,
     record.task_success,
     record.final_state_correct,
@@ -331,7 +337,7 @@ export function renderOverheadTable(records: BenchmarkRunRecord[]): string {
     const pre = records.filter(record => record.runtime_variant === 'PRE_HARDENING' && record.scenario_id === 'S0')
     const hardened = records.filter(record => record.runtime_variant === 'HARDENED' && record.scenario_id === 'S0')
     const values = (variantRecords: BenchmarkRunRecord[]): number[] => variantRecords.map(record => {
-      if (metric === 'runtime_latency_ms') return record.timing.total_latency_ms
+      if (metric === 'runtime_latency_ms') return record.timing.total_latency_ms ?? NaN
       if (metric === 'metadata_bytes') return record.storage.total_reliability_metadata_bytes ?? NaN
       if (metric === 'snapshot_bytes') return record.storage.snapshot_bytes ?? NaN
       return record.storage.trace_bytes ?? NaN
@@ -360,6 +366,18 @@ export function renderFaultEvidenceMatrix(records: BenchmarkRunRecord[]): string
   ].join('\n')
 }
 
+export function renderPrimaryResultTable(records: BenchmarkRunRecord[]): string {
+  const aggregate = aggregateAll(records)
+  const format = (value: number | null): string => value === null ? 'N/A' : String(value)
+  const rows = aggregate.by_scenario.map(item => `| ${item.scenario_id} | ${item.variant} | ${item.sample_count} | ${format(item.final_state_correct_rate)} | ${format(item.invalid_completion_rate)} | ${format(item.duplicate_effect_rate)} | ${format(item.total_latency_ms.mean)} | ${format(item.evidence_completeness_mean)} | ${format(item.manual_intervention_mean)} |`)
+  return [
+    '| Scenario | Variant | N | Correct Recovery | Invalid Completion | Duplicate Effect | Recovery Latency | Evidence Completeness | Manual Intervention |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|',
+    ...rows,
+    '',
+  ].join('\n')
+}
+
 export async function writeBenchmarkOutputs(args: {
   outputRoot: string
   manifest: BenchmarkManifest
@@ -367,10 +385,20 @@ export async function writeBenchmarkOutputs(args: {
   records: BenchmarkRunRecord[]
   capabilities: unknown
   purpose: 'IMPLEMENTATION_SMOKE' | 'CANONICAL_BENCHMARK' | 'NONCANONICAL_BENCHMARK'
+  canonicalExecutionId?: string
 }): Promise<void> {
   for (const record of args.records) assertValidBenchmarkRunRecord(record, args.manifest)
   const aggregate = aggregateAll(args.records)
   const canonical = args.purpose === 'CANONICAL_BENCHMARK'
+  if (canonical) {
+    if (!args.canonicalExecutionId) throw new Error('CANONICAL_EXECUTION_ID_REQUIRED_FOR_OUTPUTS')
+    if (args.records.some(record => record.canonical_execution_id !== args.canonicalExecutionId)) {
+      throw new Error('CANONICAL_OUTPUT_EXECUTION_ID_MISMATCH')
+    }
+    if (args.records.some(record => record.purpose !== 'CANONICAL_BENCHMARK' || !record.canonical_benchmark_run)) {
+      throw new Error('CANONICAL_OUTPUT_CONTAINS_NONCANONICAL_RECORD')
+    }
+  }
   await writeFile(path.join(args.outputRoot, 'manifest.json'), JSON.stringify({
     ...args.manifest,
     manifest_digest: args.manifestDigest,
@@ -386,6 +414,7 @@ export async function writeBenchmarkOutputs(args: {
     ...aggregate,
   }, null, 2) + '\n', 'utf8')
   await writeFile(path.join(args.outputRoot, 'benchmark_report.md'), renderBenchmarkMarkdown(args.manifest, args.records, aggregate, args.purpose), 'utf8')
+  await writeFile(path.join(args.outputRoot, 'primary_result_table.md'), renderPrimaryResultTable(args.records), 'utf8')
   await writeFile(path.join(args.outputRoot, 'overhead_table.md'), renderOverheadTable(args.records), 'utf8')
   await writeFile(path.join(args.outputRoot, 'fault_evidence_matrix.md'), renderFaultEvidenceMatrix(args.records), 'utf8')
 }

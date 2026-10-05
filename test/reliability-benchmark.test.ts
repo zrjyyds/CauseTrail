@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { describe, it } from 'node:test'
+import os from 'node:os'
 import path from 'node:path'
 
 import {
@@ -7,28 +9,135 @@ import {
   makeS0Record,
   PreHardeningEvaluationAdapter,
 } from '../scripts/reliability/adapters.js'
+import {
+  assertCanonicalAggregationReady,
+  buildCanonicalExecutionPlan,
+  canonicalKey,
+  createCanonicalExecutionIdentity,
+  createExecutionOutputRoot,
+  createUnsupportedRecord,
+  planCounts,
+  type FrozenCapabilityMatrix,
+} from '../scripts/reliability/canonical.js'
 import { ContractFaultInjector } from '../scripts/reliability/fault-injector.js'
 import {
   calculateEvidenceCompleteness,
   countManualInterventions,
   decomposeTiming,
+  aggregateScenario,
   failureAttributable,
   isRecoveryCorrect,
   percentile,
 } from '../scripts/reliability/metrics.js'
+import { parseArgs, validateFullModeOptions } from '../scripts/run-reliability-benchmark.js'
 import { validateBenchmarkRunRecord } from '../scripts/reliability/schema.js'
 import { loadManifest, validateManifest } from '../scripts/reliability/manifest.js'
 import {
   assertSafeBenchmarkPath,
   verifyWorktreeClean,
 } from '../scripts/reliability/worktree.js'
-import type { BenchmarkManifest } from '../scripts/reliability/benchmark-types.js'
+import type { BenchmarkManifest, BenchmarkRunRecord } from '../scripts/reliability/benchmark-types.js'
 
 const repoRoot = path.resolve(process.cwd())
 
 async function manifest(): Promise<BenchmarkManifest> {
   const loaded = await loadManifest(path.join(repoRoot, 'benchmarks', 'reliability', 'benchmark-v1.manifest.json'))
   return loaded.manifest
+}
+
+function frozenCapabilityMatrix(): FrozenCapabilityMatrix {
+  return {
+    benchmark_version: 'BENCHMARK_V1',
+    generated_for: 'IMPLEMENTATION_SMOKE',
+    variants: [
+      {
+        variant: 'PRE_HARDENING',
+        commit: 'a3baa70639219b8f02c7d4324a2d0a5c097564e8',
+        capabilities: {
+          S0: 'SUPPORTED', S1: 'UNSUPPORTED', S2: 'UNSUPPORTED', S3: 'UNSUPPORTED',
+          S4: 'UNSUPPORTED', S5: 'UNSUPPORTED', S6: 'UNSUPPORTED', S7: 'UNSUPPORTED', S8: 'UNSUPPORTED',
+        },
+        probed_at: '2026-10-05T00:00:00.000Z',
+      },
+      {
+        variant: 'HARDENED',
+        commit: '8ec82887b7963bb1caa38269779622fa562cf9eb',
+        capabilities: {
+          S0: 'SUPPORTED', S1: 'SUPPORTED', S2: 'SUPPORTED', S3: 'SUPPORTED',
+          S4: 'SUPPORTED', S5: 'SUPPORTED', S6: 'SUPPORTED', S7: 'SUPPORTED', S8: 'SUPPORTED',
+        },
+        probed_at: '2026-10-05T00:00:00.000Z',
+      },
+    ],
+  }
+}
+
+function syntheticCanonicalRecord(manifest: BenchmarkManifest, slot: ReturnType<typeof buildCanonicalExecutionPlan>[number], executionId: string): BenchmarkRunRecord {
+  const recovery = slot.scenario_id === 'S0' ? null : true
+  return {
+    benchmark_version: 'BENCHMARK_V1',
+    purpose: 'CANONICAL_BENCHMARK',
+    canonical_benchmark_run: true,
+    canonical_execution_id: executionId,
+    runtime_variant: slot.variant,
+    source_commit: slot.source_commit,
+    scenario_id: slot.scenario_id,
+    replicate_index: slot.replicate_index,
+    seed: slot.seed,
+    run_id: `${executionId}:${slot.key}`,
+    runtime_execution_performed: true,
+    fixture_version: manifest.fixture_version,
+    fault_injected: slot.scenario_id !== 'S0',
+    fault_stage: slot.fault_point,
+    evidence_level: slot.expected_evidence_level as BenchmarkRunRecord['evidence_level'],
+    capability_supported: 'SUPPORTED',
+    result_classification: 'PASS',
+    task_success: true,
+    final_state_correct: true,
+    invalid_completion: false,
+    duplicate_effect_count: 0,
+    unsafe_continuation_count: 0,
+    state_corruption: false,
+    recovery_success: recovery,
+    recovery_readiness: recovery,
+    attempt_recovery: recovery,
+    workspace_recovery: recovery,
+    side_effect_reconciliation: recovery,
+    manual_intervention_count: 0,
+    failure_attributable: recovery,
+    evidence_completeness: recovery === null ? null : 1,
+    timing: {
+      restart_latency_ms: recovery === null ? null : 1,
+      ownership_recovery_latency_ms: recovery === null ? null : 1,
+      component_recovery_latency_ms: recovery === null ? null : 1,
+      resume_latency_ms: recovery === null ? null : 1,
+      total_recovery_latency_ms: recovery === null ? null : 1,
+      total_latency_ms: 1,
+      milestones: {},
+    },
+    storage: {
+      manifest_journal_bytes: null,
+      snapshot_bytes: null,
+      trace_bytes: null,
+      workspace_recovery_metadata_bytes: null,
+      side_effect_metadata_bytes: null,
+      process_lifecycle_bytes: null,
+      other_reliability_metadata_bytes: null,
+      total_reliability_metadata_bytes: null,
+      quality: 'PARTIAL_OBSERVABILITY',
+    },
+    safety: {
+      duplicate_target_write_count: 0,
+      stale_owner_mutation_count: 0,
+      fence_violation_count: 0,
+      workspace_violation_count: 0,
+      invalid_completion_count: 0,
+      wrong_process_resume_count: 0,
+      controller_repair_count: 0,
+      sensitive_match_count: 0,
+    },
+    evidence_directory: 'C:\\temp\\synthetic-benchmark-evidence',
+  }
 }
 
 describe('BENCHMARK_V1 manifest', () => {
@@ -193,5 +302,161 @@ describe('benchmark safety and classification', () => {
     })
     assert.deepEqual(validateBenchmarkRunRecord(record, loaded), [])
     assert.notDeepEqual(validateBenchmarkRunRecord({ ...record, canonical_benchmark_run: true }, loaded), [])
+  })
+})
+
+describe('canonical BENCHMARK_V1 orchestration plumbing', () => {
+  it('materializes 170 frozen slots with 95 executable and 75 unsupported', async () => {
+    const loaded = await manifest()
+    const plan = buildCanonicalExecutionPlan(loaded, frozenCapabilityMatrix())
+    const counts = planCounts(plan)
+    assert.equal(plan.length, 170)
+    assert.equal(counts.by_variant.PRE_HARDENING.planned, 85)
+    assert.equal(counts.by_variant.HARDENED.planned, 85)
+    assert.equal(counts.executable, 95)
+    assert.equal(counts.unsupported, 75)
+    assert.equal(counts.harness_incompatible, 0)
+    assert.equal(new Set(plan.map(slot => canonicalKey(slot))).size, 170)
+  })
+
+  it('creates canonical UNSUPPORTED and HARNESS_INCOMPATIBLE records without execution', async () => {
+    const loaded = await manifest()
+    const plan = buildCanonicalExecutionPlan(loaded, frozenCapabilityMatrix())
+    const identity = createCanonicalExecutionIdentity({
+      harness_commit: '5741a613175debdfadda5c0e3663c2683f73aa9e',
+      manifest_digest: 'sha256:' + 'a'.repeat(64),
+      manifest: loaded,
+    })
+    const unsupportedSlot = plan.find(slot => slot.variant === 'PRE_HARDENING' && slot.scenario_id === 'S1')!
+    const unsupported = createUnsupportedRecord({
+      manifest: loaded,
+      slot: unsupportedSlot,
+      identity,
+      evidenceDirectory: 'C:\\temp\\unsupported',
+    })
+    assert.equal(unsupported.result_classification, 'UNSUPPORTED')
+    assert.equal(unsupported.runtime_execution_performed, false)
+    assert.equal(unsupported.timing.total_latency_ms, null)
+    assert.deepEqual(validateBenchmarkRunRecord(unsupported, loaded), [])
+
+    const incompatible = createUnsupportedRecord({
+      manifest: loaded,
+      slot: { ...unsupportedSlot, capability: 'HARNESS_INCOMPATIBLE' },
+      identity,
+      evidenceDirectory: 'C:\\temp\\incompatible',
+    })
+    assert.equal(incompatible.result_classification, 'HARNESS_INCOMPATIBLE')
+    assert.equal(incompatible.runtime_execution_performed, false)
+    assert.deepEqual(validateBenchmarkRunRecord(incompatible, loaded), [])
+  })
+
+  it('routes every S1-S8 dispatch through the adapter seam without fabricating a result', async () => {
+    const loaded = await manifest()
+    const adapter = new (await import('../scripts/reliability/adapters.js')).HardenedEvaluationAdapter(repoRoot, loaded, repoRoot)
+    for (const scenarioId of ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8'] as const) {
+      const execution = await adapter.executeScenario({
+        scenarioId,
+        runRoot: 'C:\\temp\\run-root',
+        outputRoot: 'C:\\temp\\evidence',
+        seed: 'seed-000',
+      })
+      assert.equal(execution.scenario_id, scenarioId)
+      assert.equal(execution.capability, 'SUPPORTED')
+      assert.equal(execution.driver_dispatched, true)
+      assert.equal(execution.record, undefined)
+    }
+  })
+
+  it('accepts full preflight arguments and rejects unsafe canonical overrides', () => {
+    const options = parseArgs([
+      '--full',
+      '--dry-run',
+      '--preflight',
+      '--output-root',
+      'C:\\temp\\reliability benchmark',
+    ])
+    assert.equal(options.full, true)
+    assert.equal(options.preflight, true)
+    assert.doesNotThrow(() => validateFullModeOptions(options, true))
+    assert.throws(() => validateFullModeOptions(parseArgs(['--full']), false), /EXPLICIT_REAL_HARD_KILL_PERMISSION/)
+    assert.throws(() => validateFullModeOptions(parseArgs(['--full', '--replicates', '1']), true), /FROZEN_MANIFEST_SELECTION/)
+  })
+
+  it('creates a safe noncanonical output root and rejects collisions', async () => {
+    const loaded = await manifest()
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'minicode-reliability-path-test-'))
+    try {
+      const identity = createCanonicalExecutionIdentity({
+        harness_commit: '5741a613175debdfadda5c0e3663c2683f73aa9e',
+        manifest_digest: 'sha256:' + 'b'.repeat(64),
+        manifest: loaded,
+      })
+      const parent = path.join(tempRoot, 'parent with spaces')
+      const first = await createExecutionOutputRoot({
+        parent_root: parent,
+        identity,
+        source_root: repoRoot,
+        outputs_root: path.join(tempRoot, 'outputs'),
+        prefix: 'tooling-repair-smoke',
+      })
+      assert.match(first, /tooling-repair-smoke-/)
+      await assert.rejects(() => createExecutionOutputRoot({
+        parent_root: parent,
+        identity,
+        source_root: repoRoot,
+        outputs_root: path.join(tempRoot, 'outputs'),
+        prefix: 'tooling-repair-smoke',
+      }), /CANONICAL_OUTPUT_ROOT_COLLISION/)
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks aggregation before 170 records and accepts exactly 170 synthetic records', async () => {
+    const loaded = await manifest()
+    const plan = buildCanonicalExecutionPlan(loaded, frozenCapabilityMatrix())
+    const identity = createCanonicalExecutionIdentity({
+      harness_commit: '5741a613175debdfadda5c0e3663c2683f73aa9e',
+      manifest_digest: 'sha256:' + 'c'.repeat(64),
+      manifest: loaded,
+    })
+    const records = plan.map(slot => slot.capability === 'SUPPORTED'
+      ? syntheticCanonicalRecord(loaded, slot, identity.execution_id)
+      : createUnsupportedRecord({
+        manifest: loaded,
+        slot,
+        identity,
+        evidenceDirectory: 'C:\\temp\\synthetic-unsupported',
+      }))
+    assert.throws(() => assertCanonicalAggregationReady({
+      manifest: loaded,
+      identity,
+      plan,
+      records: records.slice(0, 169),
+    }), /170_RECORDS/)
+    assert.doesNotThrow(() => assertCanonicalAggregationReady({ manifest: loaded, identity, plan, records }))
+    const aggregate = aggregateScenario([records.find(record => record.result_classification === 'UNSUPPORTED')!])
+    assert.equal(aggregate.total_latency_ms.mean, null)
+    assert.equal(aggregate.total_latency_ms.p95, null)
+  })
+
+  it('rejects smoke records from canonical aggregation', async () => {
+    const loaded = await manifest()
+    const plan = buildCanonicalExecutionPlan(loaded, frozenCapabilityMatrix())
+    const identity = createCanonicalExecutionIdentity({
+      harness_commit: '5741a613175debdfadda5c0e3663c2683f73aa9e',
+      manifest_digest: 'sha256:' + 'd'.repeat(64),
+      manifest: loaded,
+    })
+    const records = plan.map(slot => slot.capability === 'SUPPORTED'
+      ? syntheticCanonicalRecord(loaded, slot, identity.execution_id)
+      : createUnsupportedRecord({ manifest: loaded, slot, identity, evidenceDirectory: 'C:\\temp\\evidence' }))
+    const smoke = { ...records[0]!, purpose: 'IMPLEMENTATION_SMOKE' as const, canonical_benchmark_run: true }
+    assert.throws(() => assertCanonicalAggregationReady({
+      manifest: loaded,
+      identity,
+      plan,
+      records: [smoke, ...records.slice(1)],
+    }), /Invalid benchmark run record/)
   })
 })

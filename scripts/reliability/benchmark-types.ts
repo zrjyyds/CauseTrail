@@ -92,7 +92,7 @@ export type TimingMetrics = {
   component_recovery_latency_ms: number | null
   resume_latency_ms: number | null
   total_recovery_latency_ms: number | null
-  total_latency_ms: number
+  total_latency_ms: number | null
   milestones: TimingMilestones
 }
 
@@ -123,12 +123,14 @@ export type BenchmarkRunRecord = {
   benchmark_version: 'BENCHMARK_V1'
   purpose: 'IMPLEMENTATION_SMOKE' | 'CANONICAL_BENCHMARK' | 'NONCANONICAL_BENCHMARK'
   canonical_benchmark_run: boolean
+  canonical_execution_id?: string
   runtime_variant: VariantId
   source_commit: string
   scenario_id: ScenarioId
   replicate_index: number
   seed: string
   run_id: string
+  runtime_execution_performed: boolean
   fixture_version: string
   fault_injected: boolean
   fault_stage: string | null
