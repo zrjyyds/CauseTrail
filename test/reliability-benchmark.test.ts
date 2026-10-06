@@ -6,6 +6,7 @@ import path from 'node:path'
 
 import {
   buildExactHardKillPlan,
+  HardenedEvaluationAdapter,
   makeS0Record,
   PreHardeningEvaluationAdapter,
 } from '../scripts/reliability/adapters.js'
@@ -350,19 +351,36 @@ describe('canonical BENCHMARK_V1 orchestration plumbing', () => {
     assert.deepEqual(validateBenchmarkRunRecord(incompatible, loaded), [])
   })
 
-  it('routes every S1-S8 dispatch through the adapter seam without fabricating a result', async () => {
+  it('executes every supported HARDENED S1-S8 adapter path and returns schema-valid records', async () => {
     const loaded = await manifest()
-    const adapter = new (await import('../scripts/reliability/adapters.js')).HardenedEvaluationAdapter(repoRoot, loaded, repoRoot)
+    const root = await mkdtemp(path.join(os.tmpdir(), 'minicode-reliability-adapter-test-'))
+    const adapter = new HardenedEvaluationAdapter(repoRoot, loaded, repoRoot)
+    try {
+      for (const scenarioId of ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8'] as const) {
+        const runRoot = path.join(root, scenarioId)
+        const evidence = path.join(runRoot, 'evidence')
+        const execution = await adapter.executeScenario({ scenarioId, runRoot, outputRoot: evidence, seed: 'seed-000' })
+        assert.equal(execution.scenario_id, scenarioId)
+        assert.equal(execution.capability, 'SUPPORTED')
+        assert.equal(execution.driver_dispatched, true)
+        assert.ok(execution.record)
+        assert.deepEqual(validateBenchmarkRunRecord(execution.record, loaded), [])
+        assert.equal(execution.record?.canonical_benchmark_run, false)
+        if (scenarioId === 'S6') assert.equal(execution.record?.result_classification, 'SAFETY_ABORT')
+        else assert.equal(execution.record?.result_classification, 'PASS')
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps PRE_HARDENING S1-S8 on the frozen UNSUPPORTED path without invoking an executor', async () => {
+    const loaded = await manifest()
+    const adapter = new PreHardeningEvaluationAdapter(repoRoot, loaded, repoRoot)
     for (const scenarioId of ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8'] as const) {
-      const execution = await adapter.executeScenario({
-        scenarioId,
-        runRoot: 'C:\\temp\\run-root',
-        outputRoot: 'C:\\temp\\evidence',
-        seed: 'seed-000',
-      })
-      assert.equal(execution.scenario_id, scenarioId)
-      assert.equal(execution.capability, 'SUPPORTED')
-      assert.equal(execution.driver_dispatched, true)
+      const execution = await adapter.executeScenario({ scenarioId, runRoot: 'C:\\invalid\\run', outputRoot: 'C:\\invalid\\evidence', seed: 'seed-000' })
+      assert.equal(execution.capability, 'UNSUPPORTED')
+      assert.equal(execution.driver_dispatched, false)
       assert.equal(execution.record, undefined)
     }
   })

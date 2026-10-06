@@ -17,6 +17,11 @@ import {
   runCommand,
   type CommandResult,
 } from './worktree.js'
+import {
+  calculateEvidenceCompleteness,
+  decomposeTiming,
+  failureAttributable,
+} from './metrics.js'
 
 export type AdapterPreflight = {
   variant: VariantId
@@ -63,6 +68,34 @@ export type ScenarioExecution = {
   observation?: S0SmokeObservation
   record?: BenchmarkRunRecord
   reason?: string
+}
+
+type ScenarioDriverObservation = {
+  scenario_id: ScenarioId
+  run_id: string
+  classification: ResultClassification
+  task_success: boolean
+  final_state_correct: boolean
+  invalid_completion: boolean
+  duplicate_effect_count: number
+  unsafe_continuation_count: number
+  state_corruption: boolean
+  recovery_success: boolean | null
+  recovery_readiness: boolean | null
+  attempt_recovery: boolean | null
+  workspace_recovery: boolean | null
+  side_effect_reconciliation: boolean | null
+  manual_intervention_count: number
+  fault_injected: boolean
+  fault_stage: string | null
+  evidence_level: 'E0' | 'E1' | 'E2' | 'E3' | 'E4' | 'E5'
+  failure_attributable: boolean | null
+  evidence: Record<string, unknown>
+  timing: { milestones: Record<string, number>; total_latency_ms: number }
+  storage: BenchmarkRunRecord['storage']
+  safety: BenchmarkRunRecord['safety']
+  runtime_execution_performed: boolean
+  notes: string[]
 }
 
 export interface VersionEvaluationAdapter {
@@ -280,6 +313,153 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
     }
   }
 
+  private scenarioDriverPath(): string {
+    return path.join(this.repoRoot, 'scripts', 'reliability', 'scenario-driver.ts')
+  }
+
+  private makeFailureObservation(args: {
+    scenarioId: ScenarioId
+    runRoot: string
+    outputRoot: string
+    seed: string
+    error: string
+  }): ScenarioDriverObservation {
+    const milestones = { run_start: 0, workload_start: 0, fault_injected: 0, workflow_completed: 0, run_end: 0 }
+    return {
+      scenario_id: args.scenarioId,
+      run_id: `adapter-${args.scenarioId.toLowerCase()}-${args.seed}`,
+      runtime_execution_performed: true,
+      classification: 'RUNTIME_CRASH',
+      task_success: false,
+      final_state_correct: false,
+      fault_injected: args.scenarioId !== 'S0',
+      fault_stage: 'ADAPTER_RUNTIME_BOUNDARY',
+      evidence_level: args.scenarioId === 'S6' ? 'E5' : 'E4',
+      invalid_completion: false,
+      duplicate_effect_count: 0,
+      unsafe_continuation_count: 0,
+      state_corruption: false,
+      recovery_success: false,
+      recovery_readiness: false,
+      attempt_recovery: null,
+      workspace_recovery: null,
+      side_effect_reconciliation: null,
+      manual_intervention_count: 0,
+      failure_attributable: false,
+      evidence: {
+        process_identity: 'adapter-driver',
+        attempt_identity: 'N/A',
+        fault_stage: 'ADAPTER_RUNTIME_BOUNDARY',
+        component_or_failure_location: 'scenario-driver',
+        reason_or_result_code: args.error,
+        fence_or_ownership: 'N/A',
+        snapshot_or_recovery_ref: 'N/A',
+        workspace_recovery_ref_or_state: 'N/A',
+        side_effect_state: 'N/A',
+        recovery_outcome: 'RUNTIME_CRASH',
+        completion_or_resume_evidence: 'N/A',
+      },
+      timing: { milestones, total_latency_ms: 0 },
+      storage: {
+        manifest_journal_bytes: null,
+        snapshot_bytes: null,
+        trace_bytes: null,
+        workspace_recovery_metadata_bytes: null,
+        side_effect_metadata_bytes: null,
+        process_lifecycle_bytes: null,
+        other_reliability_metadata_bytes: null,
+        total_reliability_metadata_bytes: null,
+        quality: 'NOT_MEASURED',
+      },
+      safety: {
+        duplicate_target_write_count: 0,
+        stale_owner_mutation_count: 0,
+        fence_violation_count: 0,
+        workspace_violation_count: 0,
+        invalid_completion_count: 0,
+        wrong_process_resume_count: 0,
+        controller_repair_count: 0,
+        sensitive_match_count: 0,
+      },
+      notes: [`scenario-driver-error=${args.error}`, `run_root=${args.runRoot}`],
+    }
+  }
+
+  private makeScenarioRecord(args: {
+    observation: ScenarioDriverObservation
+    scenarioId: ScenarioId
+    seed: string
+    evidenceDirectory: string
+  }): BenchmarkRunRecord {
+    const observation = args.observation
+    const evidenceCompleteness = calculateEvidenceCompleteness(observation.evidence, this.manifest.required_recovery_evidence_fields)
+    const attribution = observation.failure_attributable === null
+      ? null
+      : failureAttributable({ evidence: observation.evidence, sideEffectApplicable: args.scenarioId === 'S4' })
+    const timing = decomposeTiming(observation.timing.milestones, observation.timing.total_latency_ms)
+    return {
+      benchmark_version: this.manifest.benchmark_version,
+      purpose: 'NONCANONICAL_BENCHMARK',
+      canonical_benchmark_run: false,
+      runtime_variant: this.variant,
+      source_commit: this.commit,
+      scenario_id: args.scenarioId,
+      replicate_index: 1,
+      seed: args.seed,
+      run_id: observation.run_id,
+      runtime_execution_performed: observation.runtime_execution_performed,
+      fixture_version: this.manifest.fixture_version,
+      fault_injected: observation.fault_injected,
+      fault_stage: observation.fault_stage,
+      evidence_level: observation.evidence_level,
+      capability_supported: 'SUPPORTED',
+      result_classification: observation.classification,
+      task_success: observation.task_success,
+      final_state_correct: observation.final_state_correct,
+      invalid_completion: observation.invalid_completion,
+      duplicate_effect_count: observation.duplicate_effect_count,
+      unsafe_continuation_count: observation.unsafe_continuation_count,
+      state_corruption: observation.state_corruption,
+      recovery_success: observation.recovery_success,
+      recovery_readiness: observation.recovery_readiness,
+      attempt_recovery: observation.attempt_recovery,
+      workspace_recovery: observation.workspace_recovery,
+      side_effect_reconciliation: observation.side_effect_reconciliation,
+      manual_intervention_count: observation.manual_intervention_count,
+      failure_attributable: attribution,
+      evidence_completeness: evidenceCompleteness,
+      timing,
+      storage: observation.storage,
+      safety: observation.safety,
+      evidence_directory: args.evidenceDirectory,
+      notes: observation.notes,
+    }
+  }
+
+  private async executeScenarioDriver(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioDriverObservation> {
+    const loaderPath = pathToFileURL(path.join(this.worktreePath, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href
+    const command: CommandResult = await runCommand(
+      process.execPath,
+      ['--import', loaderPath, this.scenarioDriverPath(), this.worktreePath, args.runRoot, args.outputRoot, args.scenarioId, args.seed],
+      this.worktreePath,
+      this.manifest.timeouts_ms.recovery,
+    )
+    const resultPath = path.join(args.outputRoot, 'scenario-result.json')
+    try {
+      const result = JSON.parse(await readFile(resultPath, 'utf8')) as ScenarioDriverObservation
+      if (result.scenario_id !== args.scenarioId) throw new Error('SCENARIO_RESULT_ID_MISMATCH')
+      return result
+    } catch (error) {
+      return this.makeFailureObservation({
+        scenarioId: args.scenarioId,
+        runRoot: args.runRoot,
+        outputRoot: args.outputRoot,
+        seed: args.seed,
+        error: command.stderr.trim() || (error instanceof Error ? error.message : String(error)),
+      })
+    }
+  }
+
   async executeScenario(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioExecution> {
     const capability = this.classifyCapability(args.scenarioId)
     if (capability !== 'SUPPORTED') {
@@ -308,7 +488,12 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
           scenario_id: args.scenarioId,
           capability,
           driver_dispatched: true,
-          reason: 'SCENARIO_DRIVER_REQUIRES_RUNTIME_ADAPTER',
+          record: this.makeScenarioRecord({
+            observation: await this.executeScenarioDriver(args),
+            scenarioId: args.scenarioId,
+            seed: args.seed,
+            evidenceDirectory: args.outputRoot,
+          }),
         }
     }
   }
