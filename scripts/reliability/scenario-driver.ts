@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
+import { createS6ProductionGraph, invokeHistoricalHK05Runner } from './s6-production-bridge.js'
+import { classifyScenarioDriverError, toolingErrorMessage } from './tooling-errors.js'
 
 const execFile = promisify(execFileCallback)
 
@@ -578,10 +580,8 @@ async function runS6(root: string, options: Readonly<{
 }>): Promise<ScenarioResult> {
   const start = performance.now()
   if (options.canonical && options.allowRealHardKill) {
-    const runner = await import(pathToFileURL(path.join(options.worktree, 'scripts', 'run-real-kill-restart-e2e.ts')).href) as {
-      runRealKillRestartScenario: (input: Readonly<{ output_root: string; fixture_root: string }>) => Promise<Readonly<Record<string, unknown>>>
-    }
-    const result = await runner.runRealKillRestartScenario({
+    const graph = await createS6ProductionGraph({ runtimeWorktree: options.worktree, runRoot: root })
+    const result = await invokeHistoricalHK05Runner(graph.runner, {
       output_root: options.outputRoot,
       fixture_root: path.join(root, 's6-hk05-fixture'),
     })
@@ -707,7 +707,16 @@ async function main(): Promise<void> {
       default: throw new Error('UNSUPPORTED_SCENARIO_DRIVER:' + scenario)
     }
   } catch (error) {
-    const message = error instanceof Error ? `${error.name}:${error.message}` : String(error)
+    if (classifyScenarioDriverError(error) === 'SYSTEMIC_TOOLING') {
+      await writeFile(path.join(outputRoot, 'scenario-tooling-error.json'), JSON.stringify({
+        code: 'BENCHMARK_TOOLING_SYSTEMIC_ERROR',
+        scenario_id: scenario,
+        seed,
+        error: toolingErrorMessage(error),
+      }, null, 2) + '\n', 'utf8')
+      return
+    }
+    const message = toolingErrorMessage(error)
     result = resultBase({
       scenario_id: scenario,
       run_id: `adapter-${scenario.toLowerCase()}-${seed}`,

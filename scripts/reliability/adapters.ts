@@ -22,6 +22,7 @@ import {
   decomposeTiming,
   failureAttributable,
 } from './metrics.js'
+import { BenchmarkToolingError } from './tooling-errors.js'
 
 export type AdapterPreflight = {
   variant: VariantId
@@ -463,6 +464,13 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
       this.manifest.timeouts_ms.recovery,
     )
     const resultPath = path.join(args.outputRoot, 'scenario-result.json')
+    const toolingErrorPath = path.join(args.outputRoot, 'scenario-tooling-error.json')
+    const toolingError = await readFile(toolingErrorPath, 'utf8')
+      .then(value => JSON.parse(value) as { error?: unknown })
+      .catch(() => null)
+    if (toolingError !== null) {
+      throw new BenchmarkToolingError(typeof toolingError.error === 'string' ? toolingError.error : 'SCENARIO_TOOLING_ERROR')
+    }
     try {
       const result = JSON.parse(await readFile(resultPath, 'utf8')) as ScenarioDriverObservation
       if (result.scenario_id !== args.scenarioId) throw new Error('SCENARIO_RESULT_ID_MISMATCH')
@@ -580,11 +588,31 @@ export function makeS0Record(args: {
   seed: string
   evidenceDirectory: string
   purpose?: 'IMPLEMENTATION_SMOKE' | 'CANONICAL_BENCHMARK' | 'NONCANONICAL_BENCHMARK'
+  canonicalExecutionId?: string
 }): BenchmarkRunRecord {
   const supported = args.adapter.classifyCapability('S0')
   const passed = supported === 'SUPPORTED' && args.observation.task_success && args.observation.final_state_correct
   const purpose = args.purpose ?? 'IMPLEMENTATION_SMOKE'
+  if (purpose === 'CANONICAL_BENCHMARK' && !args.canonicalExecutionId) {
+    throw new Error('CANONICAL_S0_EXECUTION_ID_REQUIRED')
+  }
+  if (purpose === 'CANONICAL_BENCHMARK') {
+    const normalizedEvidencePath = path.normalize(args.evidenceDirectory).toLowerCase()
+    const forbiddenSmokeMarkers = [
+      'implementation-smoke',
+      'tooling-repair-smoke',
+      'adapter-repair-smoke',
+      'phase9.5',
+      'phase-9.5',
+    ]
+    if (forbiddenSmokeMarkers.some(marker => normalizedEvidencePath.includes(marker))) {
+      throw new Error('CANONICAL_S0_SMOKE_EVIDENCE_PATH_FORBIDDEN')
+    }
+  }
   const classification: ResultClassification = passed ? 'PASS' : supported !== 'SUPPORTED' ? supported : 'RUNTIME_CRASH'
+  const canonicalRunId = purpose === 'CANONICAL_BENCHMARK'
+    ? `${args.canonicalExecutionId}:BENCHMARK_V1:${args.adapter.variant}:S0:${args.replicateIndex}`
+    : args.observation.run_id
   return {
     benchmark_version: args.manifest.benchmark_version,
     purpose,
@@ -594,7 +622,7 @@ export function makeS0Record(args: {
     scenario_id: 'S0',
     replicate_index: args.replicateIndex,
     seed: args.seed,
-    run_id: args.observation.run_id,
+    run_id: canonicalRunId,
     runtime_execution_performed: true,
     fixture_version: args.manifest.fixture_version,
     fault_injected: false,
@@ -647,8 +675,13 @@ export function makeS0Record(args: {
       sensitive_match_count: 0,
     },
     evidence_directory: args.evidenceDirectory,
+    ...(purpose === 'CANONICAL_BENCHMARK' ? { canonical_execution_id: args.canonicalExecutionId } : {}),
     notes: [
-      'IMPLEMENTATION_SMOKE only; not a canonical benchmark result',
+      purpose === 'IMPLEMENTATION_SMOKE'
+        ? 'IMPLEMENTATION_SMOKE only; not a canonical benchmark result'
+        : purpose === 'CANONICAL_BENCHMARK'
+          ? 'Canonical S0 control record'
+          : 'Noncanonical S0 control record',
       'real_provider_calls=' + args.observation.real_provider_calls,
       'victim_child_processes=' + args.observation.child_process_count,
       ...(args.observation.error ? [args.observation.error] : []),

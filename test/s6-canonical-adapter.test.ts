@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { describe, it } from 'node:test'
+import os from 'node:os'
+import path from 'node:path'
 
 import {
   assertS6CanonicalExecutorReady,
@@ -10,6 +13,15 @@ import {
   validateS6PreKill,
   type S6PreKillContext,
 } from '../scripts/reliability/s6-hk05.js'
+import {
+  assertHistoricalHK05Runner,
+  executeS6ProductionGraphShadow,
+  invokeHistoricalHK05Runner,
+} from '../scripts/reliability/s6-production-bridge.js'
+import {
+  BenchmarkToolingError,
+  classifyScenarioDriverError,
+} from '../scripts/reliability/tooling-errors.js'
 
 function validContext(overrides: Partial<S6PreKillContext> = {}): S6PreKillContext {
   const targetPid = process.pid + 1000
@@ -114,9 +126,53 @@ describe('S6 canonical adapter safety and executor bridge', () => {
   })
 
   it('exposes the reusable Phase 9.5.6 controller route without starting it', async () => {
-    const harness = await import('../scripts/run-real-kill-restart-e2e.js') as {
-      runRealKillRestartScenario?: unknown
-    }
+    const harness: unknown = await import('../scripts/run-real-kill-restart-e2e.js')
+    assertHistoricalHK05Runner(harness)
     assert.equal(typeof harness.runRealKillRestartScenario, 'function')
+  })
+
+  it('constructs the production HK05 graph against the selected Runtime root', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'minicode-s6-production-graph-'))
+    try {
+      const shadow = await executeS6ProductionGraphShadow({
+        runtimeWorktree: process.cwd(),
+        runRoot: root,
+      })
+      assert.equal(typeof shadow.graph.runner.runRealKillRestartScenario, 'function')
+      assert.equal(shadow.route.normalized.scenario_id, 'S6')
+      assert.equal(shadow.route.normalized.classification, 'PASS')
+      assert.equal(shadow.executor.invocations.length, 1)
+      assert.equal(shadow.historical_result.shadow, true)
+      assert.equal(shadow.successor_invocation_count, 1)
+      assert.deepEqual(shadow.executor.invocations[0]?.args, [
+        '/PID',
+        String(shadow.executor.invocations[0]?.request.pid),
+        '/F',
+      ])
+      assert.equal(shadow.executor.invocations[0]?.executable, 'taskkill.exe')
+      assert.equal(shadow.executor.invocations[0]?.shell, false)
+      assert.equal(shadow.executor.invocations[0]?.args.includes('/IM'), false)
+      assert.equal(shadow.executor.invocations[0]?.args.includes('/T'), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects a missing production callable as systemic tooling failure', () => {
+    assert.throws(() => assertHistoricalHK05Runner({}), error => error instanceof BenchmarkToolingError)
+    assert.equal(classifyScenarioDriverError(new BenchmarkToolingError('missing')), 'SYSTEMIC_TOOLING')
+    assert.equal(classifyScenarioDriverError(new TypeError('runtime failure')), 'RUNTIME_FAILURE')
+  })
+
+  it('converts a production binding TypeError into a systemic tooling error', async () => {
+    const runner = {
+      runRealKillRestartScenario: async () => {
+        throw new TypeError('runner.runRealKillRestartScenario is not a function')
+      },
+    }
+    await assert.rejects(
+      () => invokeHistoricalHK05Runner(runner, { output_root: 'C:\\temp\\s6-output', fixture_root: 'C:\\temp\\s6-fixture' }),
+      error => error instanceof BenchmarkToolingError && error.code === 'BENCHMARK_TOOLING_SYSTEMIC_ERROR',
+    )
   })
 })

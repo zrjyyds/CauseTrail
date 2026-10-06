@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import os from 'node:os'
 import path from 'node:path'
@@ -251,6 +251,56 @@ describe('benchmark safety and classification', () => {
     assert.equal(record.result_classification, 'PASS')
     assert.equal(record.canonical_benchmark_run, false)
     assert.equal(record.purpose, 'IMPLEMENTATION_SMOKE')
+    assert.equal(record.notes.some(note => note.includes('IMPLEMENTATION_SMOKE only')), true)
+
+    const canonical = makeS0Record({
+      manifest: loaded,
+      adapter,
+      observation: {
+        run_id: 'canonical-s0-test',
+        output_directory: 'C:\\temp\\canonical-evidence',
+        target_content: 'Q',
+        target_digest: loaded.workload.expected_digest,
+        expected_digest: loaded.workload.expected_digest,
+        task_success: true,
+        final_state_correct: true,
+        event_count: 2,
+        timing: { run_start: 0, workload_start: 1, run_end: 2, total_latency_ms: 2 },
+        child_process_count: 0,
+        real_provider_calls: 0,
+      },
+      replicateIndex: 1,
+      seed: 'seed-000',
+      evidenceDirectory: 'C:\\temp\\canonical-evidence',
+      purpose: 'CANONICAL_BENCHMARK',
+      canonicalExecutionId: 'canonical-s0-test',
+    })
+    assert.equal(canonical.notes.some(note => note.includes('IMPLEMENTATION_SMOKE only')), false)
+    assert.equal(canonical.notes.includes('Canonical S0 control record'), true)
+    assert.equal(canonical.canonical_execution_id, 'canonical-s0-test')
+    assert.equal(canonical.run_id, 'canonical-s0-test:BENCHMARK_V1:PRE_HARDENING:S0:1')
+    assert.throws(() => makeS0Record({
+      manifest: loaded,
+      adapter,
+      observation: {
+        run_id: 'canonical-s0-test',
+        output_directory: 'C:\\temp\\implementation-smoke-evidence',
+        target_content: 'Q',
+        target_digest: loaded.workload.expected_digest,
+        expected_digest: loaded.workload.expected_digest,
+        task_success: true,
+        final_state_correct: true,
+        event_count: 2,
+        timing: { run_start: 0, workload_start: 1, run_end: 2, total_latency_ms: 2 },
+        child_process_count: 0,
+        real_provider_calls: 0,
+      },
+      replicateIndex: 1,
+      seed: 'seed-000',
+      evidenceDirectory: 'C:\\temp\\implementation-smoke-evidence',
+      purpose: 'CANONICAL_BENCHMARK',
+      canonicalExecutionId: 'canonical-s0-test',
+    }), /CANONICAL_S0_SMOKE_EVIDENCE_PATH_FORBIDDEN/)
   })
 
   it('protects worktree cleanup paths and leaves a clean exact-commit worktree observable', async () => {
@@ -418,6 +468,7 @@ describe('canonical BENCHMARK_V1 orchestration plumbing', () => {
         prefix: 'tooling-repair-smoke',
       })
       assert.match(first, /tooling-repair-smoke-/)
+      assert.deepEqual(await readdir(first), [])
       await assert.rejects(() => createExecutionOutputRoot({
         parent_root: parent,
         identity,
@@ -425,6 +476,33 @@ describe('canonical BENCHMARK_V1 orchestration plumbing', () => {
         outputs_root: path.join(tempRoot, 'outputs'),
         prefix: 'tooling-repair-smoke',
       }), /CANONICAL_OUTPUT_ROOT_COLLISION/)
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps Attempt 4 artifacts out of a fresh Attempt 5 output root', async () => {
+    const loaded = await manifest()
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'minicode-reliability-attempt-isolation-'))
+    try {
+      const previousRoot = path.join(tempRoot, 'benchmark-v1-canonical-canonical-1791277346045-fa8686ed')
+      await mkdir(previousRoot, { recursive: true })
+      await writeFile(path.join(previousRoot, 'results.csv'), 'historical-attempt-4\n', 'utf8')
+      const identity = createCanonicalExecutionIdentity({
+        harness_commit: '0275843ddc251aafd039401b5e38283d9c39dcbe',
+        manifest_digest: 'sha256:' + 'e'.repeat(64),
+        manifest: loaded,
+      })
+      const freshRoot = await createExecutionOutputRoot({
+        parent_root: tempRoot,
+        identity,
+        source_root: repoRoot,
+        outputs_root: path.join(tempRoot, 'outputs'),
+        prefix: 'benchmark-v1-canonical',
+      })
+      assert.notEqual(freshRoot, previousRoot)
+      assert.deepEqual(await readdir(freshRoot), [])
+      assert.equal((await readdir(previousRoot)).includes('results.csv'), true)
     } finally {
       await rm(tempRoot, { recursive: true, force: true })
     }

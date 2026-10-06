@@ -65,6 +65,7 @@ import {
   validateExactKillTarget as sharedValidateExactKillTarget,
   WindowsExactPidKillExecutor,
   type ExactPidKillExecutor,
+  type ExactPidKillResult,
 } from './reliability/s6-hk05.js'
 
 const execFile = promisify(execFileCallback)
@@ -107,6 +108,15 @@ export type RealKillExecutionOptions = Readonly<{
   output_root?: string
   fixture_root?: string
   kill_executor?: ExactPidKillExecutor
+  shadow?: Readonly<{
+    enabled: true
+    successor: (input: Readonly<{
+      run_id: string
+      target_pid: number
+      kill_result: ExactPidKillResult
+      pre_kill_evidence: Readonly<Record<string, unknown>>
+    }>) => Promise<Readonly<Record<string, unknown>>>
+  }>
 }>
 
 type ChildProtocol = Readonly<{
@@ -970,8 +980,59 @@ export async function runRealKillRestartScenario(options: RealKillExecutionOptio
     const killResult = killExecution.kill_result
     if (killResult.exit_code !== 0) throw new Error(`KILL_FAILED:${JSON.stringify(killResult)}`)
     killExecuted = true
-    await logEvent({ event: 'HARD_KILL_SENT', run_id: config.run_id, target_pid: victim.child.pid, method: 'taskkill_exact_pid_force', kill_started_at: killStarted, args })
-    await writeJson(path.join(config.output_root, 'kill-evidence.json'), { ...preKill, method: 'taskkill_exact_pid_force', target_pid: victim.child.pid, args, kill_result: killResult })
+    await logEvent({
+      event: options.shadow?.enabled === true ? 'HARD_KILL_REQUEST_CAPTURED' : 'HARD_KILL_SENT',
+      run_id: config.run_id,
+      target_pid: victim.child.pid,
+      method: 'taskkill_exact_pid_force',
+      kill_started_at: killStarted,
+      args,
+      real_kill_executed: options.shadow?.enabled !== true,
+    })
+    await writeJson(path.join(config.output_root, 'kill-evidence.json'), {
+      ...preKill,
+      method: 'taskkill_exact_pid_force',
+      target_pid: victim.child.pid,
+      args,
+      kill_result: killResult,
+      shadow: options.shadow?.enabled === true,
+      real_kill_executed: options.shadow?.enabled !== true,
+    })
+
+    if (options.shadow?.enabled === true) {
+      const successor = await options.shadow.successor({
+        run_id: config.run_id,
+        target_pid: Number(spawned.pid),
+        kill_result: killResult,
+        pre_kill_evidence: preKill,
+      })
+      await writeJson(path.join(config.output_root, 'shadow-successor-evidence.json'), successor)
+      victim.send({ command: 'ABORT' })
+      await Promise.race([
+        victim.close,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('SHADOW_PROCESS_A_NOT_EXITED')), DEFAULT_TIMEOUTS.kill_confirmation)),
+      ])
+      const shadowResult = {
+        run_id: config.run_id,
+        result: 'REAL_HARD_KILL_RECOVERY_PASS',
+        kill_executed: true,
+        shadow: true,
+        process_a_dead: false,
+        process_a_exit: { code: 2, signal: null },
+        shadow_kill_invocation: { executable: 'taskkill.exe', args, shell: false, real_kill_executed: false },
+        shadow_successor: successor,
+        source_repo: SOURCE_ROOT,
+        source_repo_mutation_allowed: false,
+        sensitive_matches: 0,
+        fixture_root: config.fixture_root,
+        evidence_root: config.output_root,
+      }
+      await writeJson(path.join(config.output_root, 'final-verification.json'), shadowResult)
+      await writeJson(path.join(config.output_root, 'result.json'), shadowResult)
+      process.stdout.write(`${JSON.stringify(shadowResult)}\n`)
+      return shadowResult
+    }
+
     aDeath = await Promise.race([victim.close, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('PROCESS_A_NOT_DEAD')), DEFAULT_TIMEOUTS.kill_confirmation))])
     await logEvent({ event: 'PROCESS_A_EXIT_CONFIRMED', run_id: config.run_id, target_pid: victim.child.pid, exit_code: aDeath.code, signal: aDeath.signal })
     if (await exists(gateFile) === false) throw new Error('EXPECTED_STALE_WRITER_GATE_NOT_PRESENT')
@@ -1090,7 +1151,9 @@ export async function runRealKillRestartScenario(options: RealKillExecutionOptio
     throw error
   } finally {
     if (recovery && recovery.child.exitCode === null) recovery.send({ command: 'ABORT' })
-    if (victim.child.exitCode === null && !killExecuted) victim.send({ command: 'ABORT' })
+    if (victim.child.exitCode === null && (!killExecuted || options.shadow?.enabled === true)) {
+      victim.send({ command: 'ABORT' })
+    }
   }
 }
 

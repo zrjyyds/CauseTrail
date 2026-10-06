@@ -25,6 +25,7 @@ import {
   type FrozenCapabilityMatrix,
 } from './reliability/canonical.js'
 import { loadManifest } from './reliability/manifest.js'
+import { assertCanonicalManifestDigest, rawManifestFileSha256 } from './reliability/manifest-integrity.js'
 import { writeBenchmarkOutputs } from './reliability/metrics.js'
 import { assertValidBenchmarkRunRecord } from './reliability/schema.js'
 import { assertS6CanonicalExecutorReady } from './reliability/s6-hk05.js'
@@ -230,8 +231,13 @@ export async function assertControllerBaseline(requireClean: boolean): Promise<s
   return currentHead
 }
 
-async function assertFrozenManifestDigest(digest: string): Promise<void> {
-  if (digest !== FROZEN_MANIFEST_DIGEST) throw new Error('BENCHMARK_MANIFEST_MISMATCH')
+async function assertFrozenManifestDigest(digest: string, manifestPath: string): Promise<void> {
+  await assertCanonicalManifestDigest({
+    manifestPath,
+    observedCanonicalDigest: digest,
+    expectedCanonicalDigest: FROZEN_MANIFEST_DIGEST,
+    rawFileSha256: await rawManifestFileSha256(manifestPath),
+  })
 }
 
 async function capabilityMatrix(manifest: BenchmarkManifest, adapters: VersionEvaluationAdapter[]): Promise<unknown> {
@@ -354,7 +360,7 @@ async function runSmoke(options: CliOptions, manifest: BenchmarkManifest, manife
 async function runFullPreflight(options: CliOptions, manifest: BenchmarkManifest, digest: string): Promise<string> {
   validateFullModeOptions(options, true)
   const harnessCommit = await assertControllerBaseline(false)
-  await assertFrozenManifestDigest(digest)
+  await assertFrozenManifestDigest(digest, options.manifestPath)
   const { matrix, plan } = await loadPlan(manifest, options.capabilityMatrixPath)
   const identity = createCanonicalExecutionIdentity({
     harness_commit: harnessCommit,
@@ -468,9 +474,8 @@ async function normalizeScenarioExecution(args: {
       seed: args.slot.seed,
       evidenceDirectory: args.evidenceDirectory,
       purpose: 'CANONICAL_BENCHMARK',
+      canonicalExecutionId: args.identity.execution_id,
     })
-    record.canonical_execution_id = args.identity.execution_id
-    record.run_id = `${args.identity.execution_id}:${args.slot.key}`
     return record
   }
   throw new Error(`SCENARIO_EXECUTION_RECORD_MISSING:${args.slot.variant}/${args.slot.scenario_id}`)
@@ -479,7 +484,7 @@ async function normalizeScenarioExecution(args: {
 async function runCanonical(options: CliOptions, manifest: BenchmarkManifest, digest: string): Promise<string> {
   validateFullModeOptions(options, false)
   const harnessCommit = await assertControllerBaseline(true)
-  await assertFrozenManifestDigest(digest)
+  await assertFrozenManifestDigest(digest, options.manifestPath)
   const { matrix, plan } = await loadPlan(manifest, options.capabilityMatrixPath)
   if (plan.some(slot => slot.real_hard_kill && slot.capability === 'SUPPORTED')) {
     assertS6CanonicalExecutorReady()
