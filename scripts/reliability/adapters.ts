@@ -111,7 +111,14 @@ export interface VersionEvaluationAdapter {
     seed: string
   }): Promise<S0SmokeObservation>
   prepareWorkload(args: { runRoot: string }): Promise<AdapterWorkload>
-  executeScenario(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioExecution>
+  executeScenario(args: {
+    scenarioId: ScenarioId
+    runRoot: string
+    outputRoot: string
+    seed: string
+    canonical_benchmark_run?: boolean
+    allow_real_hard_kill?: boolean
+  }): Promise<ScenarioExecution>
   injectFault(args: { scenarioId: ScenarioId; execute: boolean }): Promise<{ executed: boolean; recovery_authority_used: false }>
   observeRuntime(): Promise<Record<string, unknown>>
   collectEvidence(): Promise<Record<string, unknown>>
@@ -436,11 +443,22 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
     }
   }
 
-  private async executeScenarioDriver(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioDriverObservation> {
+  private async executeScenarioDriver(args: {
+    scenarioId: ScenarioId
+    runRoot: string
+    outputRoot: string
+    seed: string
+    canonical_benchmark_run?: boolean
+    allow_real_hard_kill?: boolean
+  }): Promise<ScenarioDriverObservation> {
     const loaderPath = pathToFileURL(path.join(this.worktreePath, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href
     const command: CommandResult = await runCommand(
       process.execPath,
-      ['--import', loaderPath, this.scenarioDriverPath(), this.worktreePath, args.runRoot, args.outputRoot, args.scenarioId, args.seed],
+      [
+        '--import', loaderPath, this.scenarioDriverPath(), this.worktreePath, args.runRoot, args.outputRoot, args.scenarioId, args.seed,
+        args.canonical_benchmark_run === true ? 'canonical' : 'noncanonical',
+        args.allow_real_hard_kill === true ? 'allow-real-hard-kill' : 'disabled',
+      ],
       this.worktreePath,
       this.manifest.timeouts_ms.recovery,
     )
@@ -460,7 +478,14 @@ export class BaseEvaluationAdapter implements VersionEvaluationAdapter {
     }
   }
 
-  async executeScenario(args: { scenarioId: ScenarioId; runRoot: string; outputRoot: string; seed: string }): Promise<ScenarioExecution> {
+  async executeScenario(args: {
+    scenarioId: ScenarioId
+    runRoot: string
+    outputRoot: string
+    seed: string
+    canonical_benchmark_run?: boolean
+    allow_real_hard_kill?: boolean
+  }): Promise<ScenarioExecution> {
     const capability = this.classifyCapability(args.scenarioId)
     if (capability !== 'SUPPORTED') {
       return { scenario_id: args.scenarioId, capability, driver_dispatched: false, reason: 'CAPABILITY_NOT_SUPPORTED' }

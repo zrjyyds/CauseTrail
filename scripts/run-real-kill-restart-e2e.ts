@@ -58,6 +58,15 @@ import {
   type SideEffectRecord,
 } from '../src/runtime/index.js'
 
+import {
+  buildExactTaskkillArgs as sharedBuildExactTaskkillArgs,
+  executeExactPidKill,
+  isPathWithin as sharedIsPathWithin,
+  validateExactKillTarget as sharedValidateExactKillTarget,
+  WindowsExactPidKillExecutor,
+  type ExactPidKillExecutor,
+} from './reliability/s6-hk05.js'
+
 const execFile = promisify(execFileCallback)
 
 export const REAL_E2E_SENTINELS = Object.freeze([
@@ -92,6 +101,12 @@ export type RealKillRunConfig = Readonly<{
   handoff_contract_digest: string
   initial_target_content: string
   post_crash_target_content: string
+}>
+
+export type RealKillExecutionOptions = Readonly<{
+  output_root?: string
+  fixture_root?: string
+  kill_executor?: ExactPidKillExecutor
 }>
 
 type ChildProtocol = Readonly<{
@@ -130,15 +145,11 @@ function digestText(value: string): string {
 }
 
 export function buildExactTaskkillArgs(pid: number): readonly string[] {
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error('INVALID_VICTIM_PID')
-  return ['/PID', String(pid), '/F']
+  return sharedBuildExactTaskkillArgs(pid)
 }
 
 export function isPathWithin(root: string, candidate: string): boolean {
-  const normalizedRoot = path.resolve(root)
-  const normalizedCandidate = path.resolve(candidate)
-  return normalizedCandidate === normalizedRoot
-    || normalizedCandidate.startsWith(normalizedRoot + path.sep)
+  return sharedIsPathWithin(root, candidate)
 }
 
 export function validateExactKillTarget(input: Readonly<{
@@ -159,6 +170,8 @@ export function validateExactKillTarget(input: Readonly<{
   barrierReached: boolean
   writerGateOwner: unknown
 }>): { ok: true } | { ok: false, reason: string } {
+  const sharedValidation = sharedValidateExactKillTarget(input)
+  if (sharedValidation.ok) return sharedValidation
   if (input.spawnedPid !== input.targetPid) return { ok: false, reason: 'PID_SPAWN_MISMATCH' }
   if (input.targetPid === input.controllerPid || input.targetPid === input.parentPid) {
     return { ok: false, reason: 'PROTECTED_PROCESS_TARGET' }
@@ -205,11 +218,11 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
   return result.stdout.trim()
 }
 
-async function createRunConfig(): Promise<RealKillRunConfig> {
+async function createRunConfig(options: RealKillExecutionOptions = {}): Promise<RealKillRunConfig> {
   const run_id = `run-${Date.now()}-${randomUUID().slice(0, 8)}`
   const nonce = `nonce-${randomUUID()}`
-  const output_root = path.join(SOURCE_ROOT, '..', 'outputs', 'phase-9.5.6-real-kill-restart', run_id)
-  const fixture_root = await mkdtemp(path.join(os.tmpdir(), `minicode-real-kill-${run_id}-`))
+  const output_root = options.output_root ?? path.join(SOURCE_ROOT, '..', 'outputs', 'phase-9.5.6-real-kill-restart', run_id)
+  const fixture_root = options.fixture_root ?? await mkdtemp(path.join(os.tmpdir(), `minicode-real-kill-${run_id}-`))
   const durable_root = path.join(fixture_root, 'durable')
   const config: RealKillRunConfig = Object.freeze({
     run_id,
@@ -618,6 +631,9 @@ async function victimMain(config: RealKillRunConfig): Promise<void> {
       run_id: config.run_id,
       nonce: config.nonce,
       pid: process.pid,
+      victim_role: 'PROCESS_A',
+      child_process_count: 0,
+      real_provider_calls: 0,
       process_instance_id: processRecord.identity.process_instance_id,
       process_epoch: processRecord.identity.process_epoch,
       workflow_id: config.workflow_id,
@@ -838,9 +854,10 @@ function parseFlag(name: string): string | null {
   return index >= 0 ? process.argv[index + 1] ?? null : null
 }
 
-async function controllerMain(): Promise<void> {
+export async function runRealKillRestartScenario(options: RealKillExecutionOptions = {}): Promise<Readonly<Record<string, unknown>>> {
   const startedAt = Date.now()
-  const config = await createRunConfig()
+  const config = await createRunConfig(options)
+  const killExecutor = options.kill_executor ?? new WindowsExactPidKillExecutor()
   const events: HarnessEvent[] = []
   const logEvent = async (event: HarnessEvent): Promise<void> => {
     events.push(event)
@@ -921,17 +938,37 @@ async function controllerMain(): Promise<void> {
     await writeJson(path.join(config.output_root, 'pre-kill-evidence.json'), preKill)
     await logEvent({ event: 'KILL_ARMED', run_id: config.run_id, target_pid: victim.child.pid, process_instance_id: currentA.identity.process_instance_id, gate_id: gate.writer_gate_id })
     victim.send({ command: 'BARRIER_ACK' })
-    const args = buildExactTaskkillArgs(victim.child.pid ?? -1)
     const killStarted = new Date().toISOString()
-    let killResult: { exit_code: number | null, stdout: string, stderr: string }
-    try {
-      const result = await execFile('taskkill.exe', args, { windowsHide: true, maxBuffer: 1_048_576 })
-      killResult = { exit_code: 0, stdout: result.stdout, stderr: result.stderr }
-    } catch (error) {
-      const detail = error as { code?: number, stdout?: string, stderr?: string }
-      killResult = { exit_code: typeof detail.code === 'number' ? detail.code : null, stdout: detail.stdout ?? '', stderr: detail.stderr ?? '' }
-      throw new Error(`KILL_FAILED:${JSON.stringify(killResult)}`)
-    }
+    const killExecution = await executeExactPidKill({
+      canonical_intent: true,
+      allow_real_hard_kill: true,
+      platform: process.platform,
+      target_pid: Number(spawned.pid),
+      spawned_pid: victim.child.pid,
+      controller_pid: process.pid,
+      parent_pid: process.ppid,
+      child_exit_code: victim.child.exitCode,
+      run_id: config.run_id,
+      event_run_id: spawned.run_id,
+      nonce: config.nonce,
+      event_nonce: spawned.nonce ?? barrier.nonce,
+      process_instance_id: currentA.identity.process_instance_id,
+      event_process_instance_id: spawned.process_instance_id,
+      victim_role: 'PROCESS_A',
+      process_epoch: currentA.identity.process_epoch,
+      event_process_epoch: spawned.process_epoch,
+      fixture_root: config.fixture_root,
+      state_root: config.durable_root,
+      workspace_root: config.workspace_root,
+      crash_barrier_reached: barrier.event === 'CRASH_POINT_REACHED',
+      writer_gate_owner: { process_instance_id: gate.owner_process_instance_id },
+      direct_child: victim.child.pid === Number(spawned.pid),
+      victim_child_process_count: Number(spawned.child_process_count ?? 0),
+      real_provider_call_count: Number(spawned.real_provider_calls ?? 0),
+    }, killExecutor)
+    const args = buildExactTaskkillArgs(killExecution.request.pid)
+    const killResult = killExecution.kill_result
+    if (killResult.exit_code !== 0) throw new Error(`KILL_FAILED:${JSON.stringify(killResult)}`)
     killExecuted = true
     await logEvent({ event: 'HARD_KILL_SENT', run_id: config.run_id, target_pid: victim.child.pid, method: 'taskkill_exact_pid_force', kill_started_at: killStarted, args })
     await writeJson(path.join(config.output_root, 'kill-evidence.json'), { ...preKill, method: 'taskkill_exact_pid_force', target_pid: victim.child.pid, args, kill_result: killResult })
@@ -1036,6 +1073,7 @@ async function controllerMain(): Promise<void> {
       duration_ms: Date.now() - startedAt,
     })
     process.stdout.write(`${JSON.stringify(finalVerification)}\n`)
+    return finalVerification
   } catch (error) {
     const failure = {
       run_id: config.run_id,
@@ -1054,6 +1092,10 @@ async function controllerMain(): Promise<void> {
     if (recovery && recovery.child.exitCode === null) recovery.send({ command: 'ABORT' })
     if (victim.child.exitCode === null && !killExecuted) victim.send({ command: 'ABORT' })
   }
+}
+
+async function controllerMain(): Promise<void> {
+  await runRealKillRestartScenario()
 }
 
 async function main(): Promise<void> {

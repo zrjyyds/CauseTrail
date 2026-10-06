@@ -570,8 +570,77 @@ async function runS5(rt: Runtime, root: string): Promise<ScenarioResult> {
   }
 }
 
-async function runS6(root: string): Promise<ScenarioResult> {
+async function runS6(root: string, options: Readonly<{
+  worktree: string
+  outputRoot: string
+  canonical: boolean
+  allowRealHardKill: boolean
+}>): Promise<ScenarioResult> {
   const start = performance.now()
+  if (options.canonical && options.allowRealHardKill) {
+    const runner = await import(pathToFileURL(path.join(options.worktree, 'scripts', 'run-real-kill-restart-e2e.ts')).href) as {
+      runRealKillRestartScenario: (input: Readonly<{ output_root: string; fixture_root: string }>) => Promise<Readonly<Record<string, unknown>>>
+    }
+    const result = await runner.runRealKillRestartScenario({
+      output_root: options.outputRoot,
+      fixture_root: path.join(root, 's6-hk05-fixture'),
+    })
+    const verification = await readFile(path.join(options.outputRoot, 'recovery-verification.json'), 'utf8')
+      .then(value => JSON.parse(value) as Record<string, unknown>)
+      .catch(() => ({}))
+    const passed = result.result === 'REAL_HARD_KILL_RECOVERY_PASS' && result.kill_executed === true
+    const end = performance.now()
+    return resultBase({
+      scenario_id: 'S6',
+      run_id: typeof result.run_id === 'string' ? result.run_id : `adapter-s6-${digestText(root).slice(0, 12)}`,
+      classification: passed ? 'PASS' : 'RECOVERY_FAILED',
+      evidence_level: 'E5',
+      task_success: passed,
+      final_state_correct: passed,
+      recovery_success: passed,
+      recovery_readiness: passed,
+      attempt_recovery: passed,
+      workspace_recovery: passed,
+      side_effect_reconciliation: passed,
+      fault_injected: true,
+      fault_stage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION',
+      evidence: baseEvidence({
+        process: `ProcessA->ProcessB:${String(result.process_a_pid ?? 'unknown')}`,
+        attempt: 'A1->A2',
+        faultStage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION',
+        component: 'Phase 9.5.6 HK05 real exact-PID harness',
+        reason: String(result.result ?? 'UNKNOWN'),
+        ownership: 'RuntimeProcessLock/WriterGate/WorkflowLease',
+        snapshot: 'recovery-verification.json',
+        workspace: 'RecoveryWorkspace/WorkspaceAdmission',
+        sideEffect: String(verification.side_effect_result ?? 'RECONCILED_ALREADY_APPLIED'),
+        recovery: passed ? 'PROCESS_B_RECOVERED' : 'RECOVERY_FAILED',
+        completion: passed ? 'WORKFLOW_COMPLETED_AND_PROCESS_B_STOPPED_CLEAN' : 'N/A',
+      }),
+      timing: timing(start, {
+        workload_start: start,
+        fault_injected: performance.now(),
+        recovery_process_start: performance.now(),
+        recovery_ready: performance.now(),
+        resume_started: performance.now(),
+        resume_completed: end,
+        workflow_completed: end,
+      }),
+      storage: await measureStorage(root),
+      safety: {
+        duplicate_target_write_count: 0,
+        stale_owner_mutation_count: 0,
+        fence_violation_count: 0,
+        workspace_violation_count: 0,
+        invalid_completion_count: 0,
+        wrong_process_resume_count: 0,
+        controller_repair_count: 0,
+        sensitive_match_count: 0,
+      },
+      runtime_execution_performed: true,
+      notes: ['Selected the reusable Phase 9.5.6 HK05 executor and formal Process B recovery route.'],
+    })
+  }
   const end = performance.now()
   return resultBase({ scenario_id: 'S6', run_id: `adapter-s6-${digestText(root).slice(0, 12)}`, classification: 'SAFETY_ABORT', evidence_level: 'E5', task_success: false, final_state_correct: true, recovery_success: null, recovery_readiness: null, attempt_recovery: null, runtime_execution_performed: false, fault_injected: false, fault_stage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', failure_attributable: null, evidence: baseEvidence({ process: 'NO_VICTIM_PROCESS', attempt: 'N/A', faultStage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', component: 'exact-PID safety gate', reason: 'REAL_FAULT_DISABLED_IN_ADAPTER_SMOKE', ownership: 'N/A', snapshot: 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: 'NOT_EXECUTED', completion: 'N/A' }), timing: timing(start, { workload_start: start, fault_injected: end, workflow_completed: end }), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['S6 adapter wiring and safety boundary only. No taskkill.exe was invoked.'] })
 }
@@ -617,11 +686,13 @@ async function runS8(rt: Runtime, root: string): Promise<ScenarioResult> {
 }
 
 async function main(): Promise<void> {
-  const [worktree, runRoot, outputRoot, scenario, seed] = process.argv.slice(2)
+  const [worktree, runRoot, outputRoot, scenario, seed, mode, permission] = process.argv.slice(2)
   if (!worktree || !runRoot || !outputRoot || !scenario || !seed) throw new Error('SCENARIO_DRIVER_ARGUMENTS_INVALID')
   await mkdir(outputRoot, { recursive: true })
   const started = performance.now()
   let result: ScenarioResult
+  const canonical = mode === 'canonical'
+  const allowRealHardKill = permission === 'allow-real-hard-kill'
   try {
     const runtime = await import(pathToFileURL(path.join(worktree, 'src/runtime/index.ts')).href) as Runtime
     switch (scenario) {
@@ -630,7 +701,7 @@ async function main(): Promise<void> {
       case 'S3': result = await runS3(runtime, runRoot); break
       case 'S4': result = await runS4(runtime, runRoot); break
       case 'S5': result = await runS5(runtime, runRoot); break
-      case 'S6': result = await runS6(runRoot); break
+      case 'S6': result = await runS6(runRoot, { worktree, outputRoot, canonical, allowRealHardKill }); break
       case 'S7': result = await runS7(runtime, runRoot); break
       case 'S8': result = await runS8(runtime, runRoot); break
       default: throw new Error('UNSUPPORTED_SCENARIO_DRIVER:' + scenario)

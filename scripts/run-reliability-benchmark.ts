@@ -27,6 +27,7 @@ import {
 import { loadManifest } from './reliability/manifest.js'
 import { writeBenchmarkOutputs } from './reliability/metrics.js'
 import { assertValidBenchmarkRunRecord } from './reliability/schema.js'
+import { assertS6CanonicalExecutorReady } from './reliability/s6-hk05.js'
 import type { BenchmarkManifest, BenchmarkRunRecord, VariantId } from './reliability/benchmark-types.js'
 import {
   createBenchmarkTempRoot,
@@ -480,6 +481,9 @@ async function runCanonical(options: CliOptions, manifest: BenchmarkManifest, di
   const harnessCommit = await assertControllerBaseline(true)
   await assertFrozenManifestDigest(digest)
   const { matrix, plan } = await loadPlan(manifest, options.capabilityMatrixPath)
+  if (plan.some(slot => slot.real_hard_kill && slot.capability === 'SUPPORTED')) {
+    assertS6CanonicalExecutorReady()
+  }
   const identity = createCanonicalExecutionIdentity({
     harness_commit: harnessCommit,
     manifest_digest: digest,
@@ -552,6 +556,8 @@ async function runCanonical(options: CliOptions, manifest: BenchmarkManifest, di
           runRoot,
           outputRoot: evidenceDirectory,
           seed: slot.seed,
+          canonical_benchmark_run: true,
+          allow_real_hard_kill: options.allowRealHardKill,
         })
         record = await normalizeScenarioExecution({ execution, slot, identity, manifest, evidenceDirectory })
       }
