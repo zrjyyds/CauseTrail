@@ -651,7 +651,11 @@ export function makeS0Record(args: {
       resume_latency_ms: null,
       total_recovery_latency_ms: null,
       total_latency_ms: args.observation.timing.total_latency_ms,
-      milestones: args.observation.timing,
+      milestones: {
+        run_start: args.observation.timing.run_start,
+        workload_start: args.observation.timing.workload_start,
+        run_end: args.observation.timing.run_end,
+      },
     },
     storage: {
       manifest_journal_bytes: null,

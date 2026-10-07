@@ -8,6 +8,7 @@ import type {
   VariantId,
 } from './benchmark-types.js'
 import { assertValidBenchmarkRunRecord } from './schema.js'
+import { deriveTimingMetrics, assertTimingIntegrity } from './timing.js'
 
 const CLASSIFICATIONS: ResultClassification[] = [
   'PASS',
@@ -107,20 +108,7 @@ export function decomposeTiming(milestones: Record<string, number>, totalLatency
   total_latency_ms: number
   milestones: Record<string, number>
 } {
-  const delta = (from: string, to: string): number | null => {
-    const start = milestones[from]
-    const end = milestones[to]
-    return typeof start === 'number' && typeof end === 'number' ? end - start : null
-  }
-  return {
-    restart_latency_ms: delta('fault_injected', 'recovery_process_start'),
-    ownership_recovery_latency_ms: delta('recovery_process_start', 'ownership_recovered'),
-    component_recovery_latency_ms: delta('ownership_recovered', 'components_recovered'),
-    resume_latency_ms: delta('resume_started', 'resume_completed'),
-    total_recovery_latency_ms: delta('fault_injected', 'workflow_completed'),
-    total_latency_ms: totalLatencyMs,
-    milestones,
-  }
+  return deriveTimingMetrics(milestones, totalLatencyMs)
 }
 
 export function isRecoveryCorrect(args: {
@@ -387,7 +375,10 @@ export async function writeBenchmarkOutputs(args: {
   purpose: 'IMPLEMENTATION_SMOKE' | 'CANONICAL_BENCHMARK' | 'NONCANONICAL_BENCHMARK'
   canonicalExecutionId?: string
 }): Promise<void> {
-  for (const record of args.records) assertValidBenchmarkRunRecord(record, args.manifest)
+  for (const record of args.records) {
+    assertTimingIntegrity(record)
+    assertValidBenchmarkRunRecord(record, args.manifest)
+  }
   const aggregate = aggregateAll(args.records)
   const canonical = args.purpose === 'CANONICAL_BENCHMARK'
   if (canonical) {

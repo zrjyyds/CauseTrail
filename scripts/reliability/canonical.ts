@@ -11,6 +11,7 @@ import type {
 } from './benchmark-types.js'
 import { scenarioById, variantById } from './manifest.js'
 import { assertValidBenchmarkRunRecord } from './schema.js'
+import { assertTimingIntegrity } from './timing.js'
 
 export type FrozenCapabilityMatrix = {
   benchmark_version: 'BENCHMARK_V1'
@@ -304,6 +305,7 @@ export function assertCanonicalRecordSet(args: {
   const planByKey = new Map(args.plan.map(slot => [slot.key, slot]))
   const recordKeys = new Set<string>()
   for (const record of args.records) {
+    assertTimingIntegrity(record)
     assertValidBenchmarkRunRecord(record, args.manifest)
     if (record.canonical_execution_id !== args.identity.execution_id) throw new Error('CANONICAL_EXECUTION_ID_MISMATCH')
     const key = canonicalKey({

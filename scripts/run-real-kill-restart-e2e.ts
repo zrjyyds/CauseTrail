@@ -78,6 +78,14 @@ export const REAL_E2E_SENTINELS = Object.freeze([
 
 export type HarnessEvent = Readonly<{ event: string, [key: string]: unknown }>
 
+export type TimingMilestone =
+  | 'fault_injected'
+  | 'recovery_process_start'
+  | 'recovery_ready'
+  | 'resume_started'
+  | 'resume_completed'
+  | 'workflow_completed'
+
 export type RealKillRunConfig = Readonly<{
   run_id: string
   nonce: string
@@ -108,6 +116,7 @@ export type RealKillExecutionOptions = Readonly<{
   output_root?: string
   fixture_root?: string
   kill_executor?: ExactPidKillExecutor
+  timing_observer?: (milestone: TimingMilestone) => void
   shadow?: Readonly<{
     enabled: true
     successor: (input: Readonly<{
@@ -949,6 +958,7 @@ export async function runRealKillRestartScenario(options: RealKillExecutionOptio
     await logEvent({ event: 'KILL_ARMED', run_id: config.run_id, target_pid: victim.child.pid, process_instance_id: currentA.identity.process_instance_id, gate_id: gate.writer_gate_id })
     victim.send({ command: 'BARRIER_ACK' })
     const killStarted = new Date().toISOString()
+    options.timing_observer?.('fault_injected')
     const killExecution = await executeExactPidKill({
       canonical_intent: true,
       allow_real_hard_kill: true,
@@ -1000,12 +1010,17 @@ export async function runRealKillRestartScenario(options: RealKillExecutionOptio
     })
 
     if (options.shadow?.enabled === true) {
+      options.timing_observer?.('recovery_process_start')
       const successor = await options.shadow.successor({
         run_id: config.run_id,
         target_pid: Number(spawned.pid),
         kill_result: killResult,
         pre_kill_evidence: preKill,
       })
+      options.timing_observer?.('recovery_ready')
+      options.timing_observer?.('resume_started')
+      options.timing_observer?.('resume_completed')
+      options.timing_observer?.('workflow_completed')
       await writeJson(path.join(config.output_root, 'shadow-successor-evidence.json'), successor)
       victim.send({ command: 'ABORT' })
       await Promise.race([
@@ -1064,13 +1079,18 @@ export async function runRealKillRestartScenario(options: RealKillExecutionOptio
       death: aDeath,
     })
     await writeJson(path.join(config.output_root, 'post-kill-evidence.json'), postKill)
+    options.timing_observer?.('recovery_process_start')
     recovery = spawnFixture(config, 'recovery', event => { void logEvent(event) })
     await recovery.waitForEvent('PROCESS_B_SPAWNED', DEFAULT_TIMEOUTS.recovery)
     await recovery.waitForEvent('RECOVERY_READY', DEFAULT_TIMEOUTS.recovery)
+    options.timing_observer?.('recovery_ready')
     await recovery.waitForEvent('A2_CREATED', DEFAULT_TIMEOUTS.completion)
     await recovery.waitForEvent('A2_ADMITTED', DEFAULT_TIMEOUTS.completion)
+    options.timing_observer?.('resume_started')
     await recovery.waitForEvent('RESUME_OK', DEFAULT_TIMEOUTS.completion)
+    options.timing_observer?.('resume_completed')
     await recovery.waitForEvent('WORKFLOW_COMPLETED', DEFAULT_TIMEOUTS.completion)
+    options.timing_observer?.('workflow_completed')
     await recovery.waitForEvent('PROCESS_B_STOPPED_CLEAN', DEFAULT_TIMEOUTS.shutdown)
     const bExit = await Promise.race([recovery.close, new Promise<never>((_, reject) => setTimeout(() => reject(new Error('PROCESS_B_NOT_EXITED')), DEFAULT_TIMEOUTS.shutdown))])
     if (bExit.code !== 0) throw new Error(`PROCESS_B_EXIT_CODE:${bExit.code}`)

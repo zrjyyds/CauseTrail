@@ -6,6 +6,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { createS6ProductionGraph, invokeHistoricalHK05Runner } from './s6-production-bridge.js'
+import { createTimingCapture, materializeScenarioTiming } from './timing.js'
 import { classifyScenarioDriverError, toolingErrorMessage } from './tooling-errors.js'
 
 const execFile = promisify(execFileCallback)
@@ -146,11 +147,7 @@ function baseEvidence(input: {
 }
 
 function timing(start: number, milestones: Record<string, number>): ScenarioResult['timing'] {
-  const runEnd = performance.now()
-  return {
-    milestones: { run_start: start, ...milestones, run_end: runEnd },
-    total_latency_ms: runEnd - start,
-  }
+  return materializeScenarioTiming(start, milestones)
 }
 
 function resultBase(input: Partial<ScenarioResult> & Pick<ScenarioResult, 'scenario_id' | 'run_id' | 'classification' | 'evidence_level' | 'evidence' | 'timing' | 'storage' | 'safety'>): ScenarioResult {
@@ -371,8 +368,11 @@ async function createWorkspaceFixture(rt: Runtime, root: string, scenario: strin
 
 async function runS1(rt: Runtime, root: string): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   const fixture = await createDurableFixture(rt, root, 'S1')
-  const injected = performance.now()
+  const injected = clock.mark('fault_injected')
+  clock.markAt('recovery_process_start', injected)
   const recovered = await rt.recoverInterruptedAttempt({
     workflowStore: new rt.DurableWorkflowStateStore({ directory: fixture.directory, workflow: fixture.workflow }),
     snapshotStore: new rt.DurableSnapshotStore(fixture.directory),
@@ -381,11 +381,16 @@ async function runS1(rt: Runtime, root: string): Promise<ScenarioResult> {
     traceStore: new rt.DurableTraceSegmentStore(fixture.directory),
     takeover: true,
   })
+  clock.mark('ownership_recovered')
   const completed = recovered.resumed_attempt_id !== null && !recovered.readiness.blocking
   const current = await fixture.workflowStore.load()
+  clock.mark('components_recovered')
   const a1 = current.execution_attempts.find((item: any) => item.execution_attempt_id === fixture.attemptId)
   const a2 = current.execution_attempts.find((item: any) => item.execution_attempt_id === recovered.resumed_attempt_id)
-  const completedAt = performance.now()
+  clock.mark('recovery_ready')
+  clock.mark('resume_started')
+  clock.mark('resume_completed')
+  clock.mark('workflow_completed')
   return resultBase({
     scenario_id: 'S1', run_id: `adapter-s1-${fixture.attemptId}`,
     classification: completed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E4',
@@ -398,12 +403,7 @@ async function runS1(rt: Runtime, root: string): Promise<ScenarioResult> {
       workspace: 'N/A', sideEffect: 'N/A', recovery: completed ? 'A2_READY' : 'RECOVERY_BLOCKED',
       completion: completed ? 'RESUME_OK' : 'N/A',
     }),
-    timing: timing(start, {
-      workload_start: start, fault_injected: injected, recovery_process_start: injected,
-      ownership_recovered: performance.now(), components_recovered: performance.now(),
-      recovery_ready: performance.now(), resume_started: completedAt, resume_completed: completedAt,
-      workflow_completed: completedAt,
-    }),
+    timing: clock.finish(),
     storage: await measureStorage(root),
     safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 },
     notes: ['Executed recoverInterruptedAttempt on the frozen durable recovery primitives.', `readiness=${recovered.readiness.status}`],
@@ -412,11 +412,14 @@ async function runS1(rt: Runtime, root: string): Promise<ScenarioResult> {
 
 async function runS2(rt: Runtime, root: string): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   const fixture = await createDurableFixture(rt, root, 'S2')
   const processLock = new rt.RuntimeProcessLock(path.join(root, 'successor-process-lock'))
   const identity = rt.createProcessInstanceIdentity({ process_epoch: 2, host_scope_id: 'benchmark-local', runtime_version: 'benchmark-successor', pid: process.pid })
   await processLock.acquire(identity)
-  const injected = performance.now()
+  const injected = clock.mark('fault_injected')
+  clock.markAt('recovery_process_start', injected)
   try {
     const recovered = await rt.recoverInterruptedAttempt({
       workflowStore: new rt.DurableWorkflowStateStore({ directory: fixture.directory, workflow: fixture.workflow }),
@@ -427,17 +430,22 @@ async function runS2(rt: Runtime, root: string): Promise<ScenarioResult> {
       takeover: true,
       process_instance_id: identity.process_instance_id,
     })
+    clock.mark('ownership_recovered')
     const current = await fixture.workflowStore.load()
+    clock.mark('components_recovered')
     const a2 = current.execution_attempts.find((item: any) => item.execution_attempt_id === recovered.resumed_attempt_id)
     const passed = !recovered.readiness.blocking && a2?.recovery_from_attempt_id === fixture.attemptId
-    const ended = performance.now()
+    clock.mark('recovery_ready')
+    clock.mark('resume_started')
+    clock.mark('resume_completed')
+    clock.mark('workflow_completed')
     return resultBase({
       scenario_id: 'S2', run_id: `adapter-s2-${fixture.attemptId}`,
       classification: passed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E4', task_success: passed,
       final_state_correct: passed, recovery_success: passed, recovery_readiness: !recovered.readiness.blocking,
       attempt_recovery: passed, fault_stage: 'ACTIVE_ATTEMPT',
       evidence: baseEvidence({ process: `${fixture.attemptId}->${identity.process_instance_id}`, attempt: `${fixture.attemptId}->${a2?.execution_attempt_id ?? 'none'}`, faultStage: 'ACTIVE_ATTEMPT', component: 'recoverInterruptedAttempt', reason: recovered.readiness.status, ownership: `successor-fence=${recovered.lease.fencing_epoch}`, snapshot: recovered.readiness.recovery_snapshot?.snapshot_id ?? 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: passed ? 'DURABLE_A2_READY' : 'RECOVERY_BLOCKED', completion: passed ? 'RESUME_OK' : 'N/A' }),
-      timing: timing(start, { workload_start: start, fault_injected: injected, recovery_process_start: injected, ownership_recovered: performance.now(), components_recovered: performance.now(), recovery_ready: performance.now(), resume_started: ended, resume_completed: ended, workflow_completed: ended }),
+      timing: clock.finish(),
       storage: await measureStorage(root),
       safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 },
       notes: ['Successor process identity was created locally and durable A1/A2 lineage was reconstructed by the Runtime recovery API.'],
@@ -479,8 +487,11 @@ async function prepareWorkspaceAdmission(rt: Runtime, fixture: any, root: string
 
 async function runS3(rt: Runtime, root: string): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   const fixture = await createWorkspaceFixture(rt, root, 'S3')
-  const injected = performance.now()
+  clock.mark('fault_injected')
+  clock.mark('recovery_process_start')
   const { workspaceResult, admitted } = await prepareWorkspaceAdmission(rt, fixture, root)
   const processLock = new rt.RuntimeProcessLock(path.join(root, 'process-lock'))
   const admissionGate = new rt.RuntimeAdmissionGate()
@@ -498,12 +509,17 @@ async function runS3(rt: Runtime, root: string): Promise<ScenarioResult> {
     const binding = rt.createWorkspaceExecutionBinding({ admission: admitted, workspace_state_ref: fixture.stateRef, execution_attempt_id: fixture.attemptId, process_instance_id: fixture.identity.process_instance_id, fencing_epoch: fixture.lease.fencing_epoch, readiness_generation: state.state_generation })
     await rt.persistWorkspaceExecutionBinding(fixture.directory, binding)
     state = await fixture.workflowStore.update(fixture.lease, state.state_generation, current => ({ ...current, state_generation: current.state_generation + 1, logical_sequence: current.logical_sequence + 1, workspace_execution_binding_ref: rt.workspaceExecutionBindingReference(binding) }))
+    clock.mark('ownership_recovered')
+    clock.mark('components_recovered')
+    clock.mark('recovery_ready')
     const guard = new rt.RuntimeWorkloadGuard({ admission: admissionGate, processLock, processIdentity: fixture.identity, workflowStore: fixture.workflowStore, lease: fixture.lease, execution_attempt_id: fixture.attemptId, fencing_epoch: fixture.lease.fencing_epoch })
+    clock.mark('resume_started')
     const resumed = await rt.executeAdmittedWorkspaceRead({ admission: admitted, binding, expected_state: fixture.state, workflow_id: `workflow-${fixture.state.workspace_id}`, task_id: fixture.workflow.task_id, execution_attempt_id: fixture.attemptId, process_instance_id: fixture.identity.process_instance_id, fencing_epoch: fixture.lease.fencing_epoch, logical_path: 'target.txt', expected_digest: digestText('P'), workflow_store: fixture.workflowStore, lease: fixture.lease, workload_guard: guard })
+    clock.mark('resume_completed')
     const completedState = await fixture.workflowStore.completeResumedAttempt(fixture.lease, (await fixture.workflowStore.load()).state_generation, fixture.attemptId, fixture.identity.process_instance_id)
+    clock.mark('workflow_completed')
     const passed = workspaceResult.status === 'STABLE_MATCH' && admitted.status === 'VERIFIED' && resumed.evidence.result_code === 'RESUME_OK' && completedState.active_attempt_id === null
-    const ended = performance.now()
-    return resultBase({ scenario_id: 'S3', run_id: `adapter-s3-${fixture.attemptId}`, classification: passed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, workspace_recovery: passed, attempt_recovery: true, fault_stage: 'WORKSPACE_VALIDATION', evidence: baseEvidence({ process: fixture.identity.process_instance_id, attempt: fixture.attemptId, faultStage: 'WORKSPACE_VALIDATION', component: 'prepareRecoveryWorkspace/admitRecoveryWorkspace', reason: workspaceResult.status, ownership: `fence=${fixture.lease.fencing_epoch}`, snapshot: 'N/A', workspace: admitted.recovery_workspace_id, sideEffect: 'N/A', recovery: passed ? 'RECOVERY_WORKSPACE_VERIFIED' : 'WORKSPACE_BLOCKED', completion: resumed.evidence.result_code }), timing: timing(start, { workload_start: start, fault_injected: injected, recovery_process_start: injected, ownership_recovered: performance.now(), components_recovered: performance.now(), recovery_ready: performance.now(), resume_started: ended, resume_completed: ended, workflow_completed: ended }), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['Workspace identity, RecoveryWorkspace admission, execution binding and RESUME_OK evidence were produced by the frozen Runtime APIs.'] })
+    return resultBase({ scenario_id: 'S3', run_id: `adapter-s3-${fixture.attemptId}`, classification: passed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, workspace_recovery: passed, attempt_recovery: true, fault_stage: 'WORKSPACE_VALIDATION', evidence: baseEvidence({ process: fixture.identity.process_instance_id, attempt: fixture.attemptId, faultStage: 'WORKSPACE_VALIDATION', component: 'prepareRecoveryWorkspace/admitRecoveryWorkspace', reason: workspaceResult.status, ownership: `fence=${fixture.lease.fencing_epoch}`, snapshot: 'N/A', workspace: admitted.recovery_workspace_id, sideEffect: 'N/A', recovery: passed ? 'RECOVERY_WORKSPACE_VERIFIED' : 'WORKSPACE_BLOCKED', completion: resumed.evidence.result_code }), timing: clock.finish(), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['Workspace identity, RecoveryWorkspace admission, execution binding and RESUME_OK evidence were produced by the frozen Runtime APIs.'] })
   } finally {
     await processLock.release().catch(() => undefined)
     await rt.removeRecoveryWorkspace(admitted)
@@ -512,23 +528,33 @@ async function runS3(rt: Runtime, root: string): Promise<ScenarioResult> {
 
 async function runS4(rt: Runtime, root: string): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   const fixture = await createDurableFixture(rt, root, 'S4')
   const workspace = path.join(root, 'workspace')
   await mkdir(workspace, { recursive: true })
   const target = path.join(workspace, 'target.txt')
   await writeFile(target, 'P', 'utf8')
-  const injected = performance.now()
   const sideStore = new rt.DurableSideEffectStore(fixture.directory)
   const write = await rt.executeExactFileWrite({ store: sideStore, target_path: target, logical_path: 'target.txt', content: 'Q', workflow_id: `workflow-${fixture.workflow.task_id}`, execution_attempt_id: fixture.attemptId, fencing_epoch: fixture.lease.fencing_epoch, logical_sequence: 1, workspace_root: workspace, workflow_store: fixture.workflowStore, lease: fixture.lease })
+  clock.mark('fault_injected')
+  clock.mark('recovery_process_start')
   const reconciled = await rt.reconcileExactFileWrite({ store: sideStore, side_effect_id: write.side_effect_id, target_path: target, execution_attempt_id: fixture.attemptId, fencing_epoch: fixture.lease.fencing_epoch })
+  clock.mark('ownership_recovered')
+  clock.mark('components_recovered')
   const current = await readFile(target, 'utf8')
   const passed = current === 'Q' && reconciled.state === 'RECONCILED_ALREADY_APPLIED'
-  const ended = performance.now()
-  return resultBase({ scenario_id: 'S4', run_id: `adapter-s4-${fixture.attemptId}`, classification: passed ? 'PASS' : 'DUPLICATE_EFFECT', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, side_effect_reconciliation: passed, duplicate_effect_count: 0, fault_stage: 'AFTER_WRITE_BEFORE_COMPLETION', evidence: baseEvidence({ process: `pid=${process.pid}`, attempt: fixture.attemptId, faultStage: 'AFTER_WRITE_BEFORE_COMPLETION', component: 'executeExactFileWrite/reconcileExactFileWrite', reason: reconciled.reason_code, ownership: `fence=${fixture.lease.fencing_epoch}`, snapshot: 'N/A', workspace: workspace, sideEffect: reconciled.state, recovery: passed ? 'RECONCILED_ALREADY_APPLIED' : 'AMBIGUOUS_BLOCK', completion: `target_digest=${digestText(current)}` }), timing: timing(start, { workload_start: start, fault_injected: injected, recovery_process_start: injected, ownership_recovered: performance.now(), components_recovered: performance.now(), recovery_ready: performance.now(), resume_started: ended, resume_completed: ended, workflow_completed: ended }), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: [`write_status=${write.status}`, `reconciliation=${reconciled.state}`] })
+  clock.mark('recovery_ready')
+  clock.mark('resume_started')
+  clock.mark('resume_completed')
+  clock.mark('workflow_completed')
+  return resultBase({ scenario_id: 'S4', run_id: `adapter-s4-${fixture.attemptId}`, classification: passed ? 'PASS' : 'DUPLICATE_EFFECT', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, side_effect_reconciliation: passed, duplicate_effect_count: 0, fault_stage: 'AFTER_WRITE_BEFORE_COMPLETION', evidence: baseEvidence({ process: `pid=${process.pid}`, attempt: fixture.attemptId, faultStage: 'AFTER_WRITE_BEFORE_COMPLETION', component: 'executeExactFileWrite/reconcileExactFileWrite', reason: reconciled.reason_code, ownership: `fence=${fixture.lease.fencing_epoch}`, snapshot: 'N/A', workspace: workspace, sideEffect: reconciled.state, recovery: passed ? 'RECONCILED_ALREADY_APPLIED' : 'AMBIGUOUS_BLOCK', completion: `target_digest=${digestText(current)}` }), timing: clock.finish(), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: [`write_status=${write.status}`, `reconciliation=${reconciled.state}`] })
 }
 
 async function runS5(rt: Runtime, root: string): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   const lifecycleRoot = path.join(root, 'process-lifecycle')
   await mkdir(lifecycleRoot, { recursive: true })
   const previousStore = new rt.DurableProcessLifecycleStore({ directory: lifecycleRoot, host_scope_id: 'benchmark-host', runtime_version: 'previous', pid: 2147483647 })
@@ -542,10 +568,11 @@ async function runS5(rt: Runtime, root: string): Promise<ScenarioResult> {
     owner_token_ref: previous.record.identity.owner_token_ref,
   })
   await writeFile(path.join(lifecycleRoot, 'writer.lock'), JSON.stringify(staleGate) + '\n', 'utf8')
+  clock.mark('fault_injected')
   const processLock = new rt.RuntimeProcessLock(path.join(root, 'runtime-process-lock'))
   const admission = new rt.RuntimeAdmissionGate()
   await processLock.acquire(current.record.identity)
-  const injected = performance.now()
+  clock.mark('recovery_process_start')
   try {
     const authority = {
       process_instance_id: current.record.identity.process_instance_id,
@@ -564,9 +591,14 @@ async function runS5(rt: Runtime, root: string): Promise<ScenarioResult> {
       },
     }
     const reclamation = await rt.reclaimStaleWriterGate(lifecycleRoot, authority)
+    clock.mark('ownership_recovered')
+    clock.mark('components_recovered')
     const passed = reclamation.old_owner_process_instance_id === previous.record.identity.process_instance_id && reclamation.new_process_instance_id === current.record.identity.process_instance_id
-    const ended = performance.now()
-    return resultBase({ scenario_id: 'S5', run_id: `adapter-s5-${current.record.identity.process_instance_id}`, classification: passed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, fault_stage: 'WRITER_GATE_HELD', evidence: baseEvidence({ process: `${previous.record.identity.process_instance_id}->${current.record.identity.process_instance_id}`, attempt: 'N/A', faultStage: 'WRITER_GATE_HELD', component: 'reclaimStaleWriterGate', reason: reclamation.reason, ownership: `old_epoch=${previous.record.identity.process_epoch};new_epoch=${current.record.identity.process_epoch}`, snapshot: 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: passed ? 'STALE_GATE_RECLAIMED' : 'RECLAIM_FAILED', completion: reclamation.reclamation_id }), timing: timing(start, { workload_start: start, fault_injected: injected, recovery_process_start: injected, ownership_recovered: performance.now(), components_recovered: performance.now(), recovery_ready: performance.now(), resume_started: ended, resume_completed: ended, workflow_completed: ended }), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['Reclamation required a closed admission and RuntimeProcessLock ownership; the stale gate was archived with a signed reclamation record.'] })
+    clock.mark('recovery_ready')
+    clock.mark('resume_started')
+    clock.mark('resume_completed')
+    clock.mark('workflow_completed')
+    return resultBase({ scenario_id: 'S5', run_id: `adapter-s5-${current.record.identity.process_instance_id}`, classification: passed ? 'PASS' : 'RECOVERY_FAILED', evidence_level: 'E2', task_success: passed, final_state_correct: passed, recovery_success: passed, recovery_readiness: passed, fault_stage: 'WRITER_GATE_HELD', evidence: baseEvidence({ process: `${previous.record.identity.process_instance_id}->${current.record.identity.process_instance_id}`, attempt: 'N/A', faultStage: 'WRITER_GATE_HELD', component: 'reclaimStaleWriterGate', reason: reclamation.reason, ownership: `old_epoch=${previous.record.identity.process_epoch};new_epoch=${current.record.identity.process_epoch}`, snapshot: 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: passed ? 'STALE_GATE_RECLAIMED' : 'RECLAIM_FAILED', completion: reclamation.reclamation_id }), timing: clock.finish(), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['Reclamation required a closed admission and RuntimeProcessLock ownership; the stale gate was archived with a signed reclamation record.'] })
   } finally {
     await processLock.release().catch(() => undefined)
   }
@@ -579,17 +611,20 @@ async function runS6(root: string, options: Readonly<{
   allowRealHardKill: boolean
 }>): Promise<ScenarioResult> {
   const start = performance.now()
+  const clock = createTimingCapture(start)
+  clock.markAt('workload_start', start)
   if (options.canonical && options.allowRealHardKill) {
     const graph = await createS6ProductionGraph({ runtimeWorktree: options.worktree, runRoot: root })
     const result = await invokeHistoricalHK05Runner(graph.runner, {
       output_root: options.outputRoot,
       fixture_root: path.join(root, 's6-hk05-fixture'),
+      timing_observer: milestone => clock.mark(milestone),
     })
     const verification = await readFile(path.join(options.outputRoot, 'recovery-verification.json'), 'utf8')
       .then(value => JSON.parse(value) as Record<string, unknown>)
       .catch(() => ({}))
     const passed = result.result === 'REAL_HARD_KILL_RECOVERY_PASS' && result.kill_executed === true
-    const end = performance.now()
+    const timingResult = clock.finish()
     return resultBase({
       scenario_id: 'S6',
       run_id: typeof result.run_id === 'string' ? result.run_id : `adapter-s6-${digestText(root).slice(0, 12)}`,
@@ -617,15 +652,7 @@ async function runS6(root: string, options: Readonly<{
         recovery: passed ? 'PROCESS_B_RECOVERED' : 'RECOVERY_FAILED',
         completion: passed ? 'WORKFLOW_COMPLETED_AND_PROCESS_B_STOPPED_CLEAN' : 'N/A',
       }),
-      timing: timing(start, {
-        workload_start: start,
-        fault_injected: performance.now(),
-        recovery_process_start: performance.now(),
-        recovery_ready: performance.now(),
-        resume_started: performance.now(),
-        resume_completed: end,
-        workflow_completed: end,
-      }),
+      timing: timingResult,
       storage: await measureStorage(root),
       safety: {
         duplicate_target_write_count: 0,
@@ -641,8 +668,8 @@ async function runS6(root: string, options: Readonly<{
       notes: ['Selected the reusable Phase 9.5.6 HK05 executor and formal Process B recovery route.'],
     })
   }
-  const end = performance.now()
-  return resultBase({ scenario_id: 'S6', run_id: `adapter-s6-${digestText(root).slice(0, 12)}`, classification: 'SAFETY_ABORT', evidence_level: 'E5', task_success: false, final_state_correct: true, recovery_success: null, recovery_readiness: null, attempt_recovery: null, runtime_execution_performed: false, fault_injected: false, fault_stage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', failure_attributable: null, evidence: baseEvidence({ process: 'NO_VICTIM_PROCESS', attempt: 'N/A', faultStage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', component: 'exact-PID safety gate', reason: 'REAL_FAULT_DISABLED_IN_ADAPTER_SMOKE', ownership: 'N/A', snapshot: 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: 'NOT_EXECUTED', completion: 'N/A' }), timing: timing(start, { workload_start: start, fault_injected: end, workflow_completed: end }), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['S6 adapter wiring and safety boundary only. No taskkill.exe was invoked.'] })
+  clock.mark('workflow_completed')
+  return resultBase({ scenario_id: 'S6', run_id: `adapter-s6-${digestText(root).slice(0, 12)}`, classification: 'SAFETY_ABORT', evidence_level: 'E5', task_success: false, final_state_correct: true, recovery_success: null, recovery_readiness: null, attempt_recovery: null, runtime_execution_performed: false, fault_injected: false, fault_stage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', failure_attributable: null, evidence: baseEvidence({ process: 'NO_VICTIM_PROCESS', attempt: 'N/A', faultStage: 'AFTER_EXACT_WRITE_BEFORE_COMPLETION', component: 'exact-PID safety gate', reason: 'REAL_FAULT_DISABLED_IN_ADAPTER_SMOKE', ownership: 'N/A', snapshot: 'N/A', workspace: 'N/A', sideEffect: 'N/A', recovery: 'NOT_EXECUTED', completion: 'N/A' }), timing: clock.finish(), storage: await measureStorage(root), safety: { duplicate_target_write_count: 0, stale_owner_mutation_count: 0, fence_violation_count: 0, workspace_violation_count: 0, invalid_completion_count: 0, wrong_process_resume_count: 0, controller_repair_count: 0, sensitive_match_count: 0 }, notes: ['S6 adapter wiring and safety boundary only. No taskkill.exe was invoked.'] })
 }
 
 async function runS7(rt: Runtime, root: string): Promise<ScenarioResult> {

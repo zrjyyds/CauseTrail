@@ -13,6 +13,7 @@ export type HistoricalHK05ExecutionOptions = Readonly<{
   output_root: string
   fixture_root: string
   kill_executor?: ExactPidKillExecutor
+  timing_observer?: (milestone: 'fault_injected' | 'recovery_process_start' | 'recovery_ready' | 'resume_started' | 'resume_completed' | 'workflow_completed') => void
   shadow?: Readonly<{
     enabled: true
     successor: (input: Readonly<{
@@ -108,14 +109,17 @@ export async function executeS6ProductionGraphShadow(args: Readonly<{
   route: S6CanonicalRouteResult
   executor: RecordingKillExecutor
   historical_result: Readonly<Record<string, unknown>>
+  timing_milestones: Readonly<Record<string, number>>
   successor_invocation_count: 1
 }>> {
   const graph = await createS6ProductionGraph(args)
   const executor = new RecordingKillExecutor()
+  const timingMilestones: Record<string, number> = {}
   const historicalResult = await invokeHistoricalHK05Runner(graph.runner, {
     output_root: path.join(args.runRoot, 'historical-hk05-output'),
     fixture_root: path.join(args.runRoot, 'historical-hk05-fixture'),
     kill_executor: executor,
+    timing_observer: milestone => { timingMilestones[milestone] = performance.now() },
     shadow: {
       enabled: true,
       successor: async () => ({
@@ -165,5 +169,5 @@ export async function executeS6ProductionGraphShadow(args: Readonly<{
       post_kill_route: postKill.recovery_route,
     },
   })
-  return Object.freeze({ graph, route, executor, historical_result: historicalResult, successor_invocation_count: 1 })
+  return Object.freeze({ graph, route, executor, historical_result: historicalResult, timing_milestones: Object.freeze({ ...timingMilestones }), successor_invocation_count: 1 })
 }

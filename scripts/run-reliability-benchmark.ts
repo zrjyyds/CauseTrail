@@ -28,6 +28,8 @@ import { loadManifest } from './reliability/manifest.js'
 import { assertCanonicalManifestDigest, rawManifestFileSha256 } from './reliability/manifest-integrity.js'
 import { writeBenchmarkOutputs } from './reliability/metrics.js'
 import { assertValidBenchmarkRunRecord } from './reliability/schema.js'
+import { assertTimingIntegrity } from './reliability/timing.js'
+import { BenchmarkToolingError } from './reliability/tooling-errors.js'
 import { assertS6CanonicalExecutorReady } from './reliability/s6-hk05.js'
 import type { BenchmarkManifest, BenchmarkRunRecord, VariantId } from './reliability/benchmark-types.js'
 import {
@@ -418,7 +420,15 @@ async function persistCanonicalRecord(
   seenKeys: Set<string>,
   manifest: BenchmarkManifest,
 ): Promise<void> {
-  assertValidBenchmarkRunRecord(record, manifest)
+  try {
+    assertTimingIntegrity(record)
+    assertValidBenchmarkRunRecord(record, manifest)
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('TIMING_INTEGRITY_FAILURE:')) {
+      throw new BenchmarkToolingError(error.message)
+    }
+    throw error
+  }
   const key = canonicalKey({
     variant: record.runtime_variant,
     scenario_id: record.scenario_id,

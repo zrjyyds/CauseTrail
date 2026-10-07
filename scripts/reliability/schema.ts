@@ -5,6 +5,7 @@ import type {
   ScenarioId,
   VariantId,
 } from './benchmark-types.js'
+import { validateTimingIntegrity } from './timing.js'
 
 const classifications: ResultClassification[] = [
   'PASS',
@@ -59,6 +60,9 @@ export function validateBenchmarkRunRecord(
   else {
     const totalLatency = (record.timing as Record<string, unknown>).total_latency_ms
     if (totalLatency !== null && !isFiniteNonNegative(totalLatency)) errors.push('timing.total_latency_ms must be null or non-negative')
+    for (const error of validateTimingIntegrity(record as Pick<BenchmarkRunRecord, 'timing' | 'runtime_execution_performed' | 'result_classification'>)) {
+      if (!errors.includes(error)) errors.push(error)
+    }
   }
   if (typeof record.storage !== 'object' || record.storage === null) errors.push('storage is required')
   if (typeof record.safety !== 'object' || record.safety === null) errors.push('safety is required')

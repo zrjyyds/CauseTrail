@@ -32,6 +32,7 @@ import {
 } from '../scripts/reliability/metrics.js'
 import { parseArgs, validateFullModeOptions } from '../scripts/run-reliability-benchmark.js'
 import { validateBenchmarkRunRecord } from '../scripts/reliability/schema.js'
+import { validateTimingIntegrity } from '../scripts/reliability/timing.js'
 import { loadManifest, validateManifest } from '../scripts/reliability/manifest.js'
 import {
   assertSafeBenchmarkPath,
@@ -75,6 +76,21 @@ function frozenCapabilityMatrix(): FrozenCapabilityMatrix {
 
 function syntheticCanonicalRecord(manifest: BenchmarkManifest, slot: ReturnType<typeof buildCanonicalExecutionPlan>[number], executionId: string): BenchmarkRunRecord {
   const recovery = slot.scenario_id === 'S0' ? null : true
+  const milestones = recovery === null
+    ? { run_start: 0, workload_start: 0, run_end: 1 }
+    : {
+        run_start: 0,
+        workload_start: 0,
+        fault_injected: 1,
+        recovery_process_start: 2,
+        ownership_recovered: 3,
+        components_recovered: 4,
+        recovery_ready: 5,
+        resume_started: 6,
+        resume_completed: 7,
+        workflow_completed: 8,
+        run_end: 9,
+      }
   return {
     benchmark_version: 'BENCHMARK_V1',
     purpose: 'CANONICAL_BENCHMARK',
@@ -112,9 +128,9 @@ function syntheticCanonicalRecord(manifest: BenchmarkManifest, slot: ReturnType<
       ownership_recovery_latency_ms: recovery === null ? null : 1,
       component_recovery_latency_ms: recovery === null ? null : 1,
       resume_latency_ms: recovery === null ? null : 1,
-      total_recovery_latency_ms: recovery === null ? null : 1,
-      total_latency_ms: 1,
-      milestones: {},
+      total_recovery_latency_ms: recovery === null ? null : 7,
+      total_latency_ms: recovery === null ? 1 : 9,
+      milestones,
     },
     storage: {
       manifest_journal_bytes: null,
@@ -415,6 +431,9 @@ describe('canonical BENCHMARK_V1 orchestration plumbing', () => {
         assert.equal(execution.driver_dispatched, true)
         assert.ok(execution.record)
         assert.deepEqual(validateBenchmarkRunRecord(execution.record, loaded), [])
+        if (['S1', 'S2', 'S3', 'S4', 'S5'].includes(scenarioId)) {
+          assert.deepEqual(validateTimingIntegrity(execution.record), [])
+        }
         assert.equal(execution.record?.canonical_benchmark_run, false)
         if (scenarioId === 'S6') assert.equal(execution.record?.result_classification, 'SAFETY_ABORT')
         else assert.equal(execution.record?.result_classification, 'PASS')

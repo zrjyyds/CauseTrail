@@ -144,6 +144,10 @@ describe('S6 canonical adapter safety and executor bridge', () => {
       assert.equal(shadow.executor.invocations.length, 1)
       assert.equal(shadow.historical_result.shadow, true)
       assert.equal(shadow.successor_invocation_count, 1)
+      const timing = ['fault_injected', 'recovery_process_start', 'recovery_ready', 'resume_started', 'resume_completed', 'workflow_completed']
+        .map(name => shadow.timing_milestones[name])
+      assert.ok(timing.every(value => typeof value === 'number'))
+      assert.deepEqual(timing, [...timing].sort((left, right) => left - right))
       assert.deepEqual(shadow.executor.invocations[0]?.args, [
         '/PID',
         String(shadow.executor.invocations[0]?.request.pid),
