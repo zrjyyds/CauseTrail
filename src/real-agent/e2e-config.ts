@@ -1,4 +1,7 @@
 import { z } from 'zod'
+import { lstat, readdir, realpath } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const REAL_PROVIDER_E2E_VERSION = 'REAL_PROVIDER_E2E_V1' as const
 export const REAL_E2E_SCENARIOS = ['RP01', 'RP02', 'RP03', 'RP04', 'RP05', 'RP06', 'RP07'] as const
@@ -26,6 +29,11 @@ export const RealE2EResultSchema = z.object({
   duration_ms: z.number().finite().nonnegative(), secret_scan_status: z.enum(['PASS', 'FAIL']),
   checks: z.record(z.string(), z.boolean()),
   observation_of: z.array(z.string()).optional(),
+  evidence_ref: z.string().optional(),
+  acceptance_ref: z.string().optional(),
+  shared_evidence: z.object({ source_execution: z.string(), source_scenario: z.string(),
+    source_evidence_id: z.string(), reused_evidence_type: z.enum(['TOOL_CALL', 'MULTI_TURN', 'ACCOUNTING']),
+    coverage_justification: z.string().max(256) }).strict().optional(),
 }).strict()
 export type RealE2EResult = z.infer<typeof RealE2EResultSchema>
 
@@ -73,10 +81,8 @@ export function validateRealE2EConfig(config: RealE2EConfig): void {
 }
 
 export function resolveRealE2EConfig(args: readonly string[], env: NodeJS.ProcessEnv = process.env): RealE2EConfig {
-  const value = (name: string) => {
-    const i = args.indexOf(name)
-    return i < 0 ? undefined : args[i + 1]
-  }
+  const options = parseRealE2EOptions(args)
+  const value = (name: string) => options.values.get(name)
   const offline = args.includes('--offline')
   const provider = value('--provider') as RealE2EConfig['provider']
   const model = value('--model') ?? (offline ? 'injected-model' : env.MINICODE_SECOND_PROVIDER_MODEL ?? '')
@@ -87,9 +93,67 @@ export function resolveRealE2EConfig(args: readonly string[], env: NodeJS.Proces
     baseUrl: offline ? 'https://provider.invalid' : (env.MINICODE_SECOND_PROVIDER_BASE_URL ?? ''),
     credential: offline ? 'MINICODE_TEST_SECRET_SENTINEL' : (env.MINICODE_SECOND_PROVIDER_API_KEY ?? ''),
     allowNetwork: args.includes('--allow-network'), liveOptIn: env.MINICODE_REAL_E2E === '1',
-    maxPhysicalRequests: 10, maxModelTurns: 4, maxToolCalls: 3, maxTokens: 256,
+    maxPhysicalRequests: Number(value('--max-requests') ?? 10), maxModelTurns: 4, maxToolCalls: 3, maxTokens: 256,
     maxRetries: 0, timeoutMs: 10000, preserveWorkspace: args.includes('--preserve-workspace'),
   }
   validateRealE2EConfig(config)
   return Object.freeze(config)
+}
+
+export function parseRealE2EOptions(args: readonly string[]) {
+  const values = new Map<string, string>()
+  const flags = new Set<string>()
+  const valueNames = ['--provider', '--model', '--output-root', '--plan', '--max-requests']
+  const flagNames = ['--offline', '--allow-network', '--preserve-workspace', '--dry-run']
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i]
+    if (values.has(name) || flags.has(name)) throw new Error('INVALID_CLI_OPTION: duplicate option')
+    if (flagNames.includes(name)) flags.add(name)
+    else if (valueNames.includes(name)) {
+      const value = args[++i]
+      if (!value || value.startsWith('--')) throw new Error('INVALID_CLI_OPTION: missing value')
+      values.set(name, value)
+    } else throw new Error('UNSUPPORTED_CLI_OPTION')
+  }
+  const plan = values.get('--plan') ?? 'full'
+  if (plan !== 'full' && plan !== 'targeted') throw new Error('INVALID_CLI_OPTION: unsupported plan')
+  return { values, flags, plan, dryRun: flags.has('--dry-run') } as const
+}
+
+export const REAL_E2E_OUTPUT_AREA = fileURLToPath(new URL('../../../outputs/phase-9.7-real-provider-e2e/', import.meta.url))
+
+/** Validate every existing ancestor, including Windows junctions. Does not create anything. */
+export async function validateE2EOutputRoot(root: string, controlled = true): Promise<string> {
+  const fail = () => { throw new Error('E2E_OUTPUT_ROOT_INVALID') }
+  if (!path.isAbsolute(root) || root.startsWith('\\\\') || root.split(/[\\/]/).includes('..')) fail()
+  const absolute = path.resolve(root)
+  const source = fileURLToPath(new URL('../../', import.meta.url))
+  const below = (parent: string) => {
+    const relative = path.relative(parent, absolute)
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+  }
+  if (below(source) || /phase-9\.6/i.test(absolute)) fail()
+  if (controlled) {
+    const relative = path.relative(REAL_E2E_OUTPUT_AREA, absolute)
+    if (!below(REAL_E2E_OUTPUT_AREA) || !/^(runs|live-executions|targeted-repair-validation)([\\/]|$)/.test(relative)) fail()
+  }
+  let current = path.parse(absolute).root
+  for (const part of absolute.slice(current.length).split(path.sep).filter(Boolean)) {
+    // Reject NTFS alternate streams and execution directories even when their files are missing.
+    if (part.includes(':') || /^(rp-|live-ark-|e2e-)/.test(part)) fail()
+    current = path.join(current, part)
+    try {
+      const info = await lstat(current)
+      if (!info.isDirectory() || info.isSymbolicLink()) fail()
+      if (path.relative(current, await realpath(current)) !== '') fail()
+      if (controlled || current === absolute) {
+        const names = await readdir(current)
+        const container = ['runs', 'live-executions', 'targeted-repair-validation'].includes(path.relative(REAL_E2E_OUTPUT_AREA, current))
+        if (!container && names.some(n => /^(execution\.json|result\.json|suite(?:-[^.]+)?\.json|trace\.jsonl)$/.test(n))) fail()
+      }
+    } catch (error) {
+      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error
+    }
+  }
+  return absolute
 }

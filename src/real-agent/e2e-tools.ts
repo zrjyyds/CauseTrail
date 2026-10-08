@@ -6,12 +6,13 @@ import { readFileTool } from '../tools/read-file.js'
 import { writeFileTool } from '../tools/write-file.js'
 import { runCommandTool } from '../tools/run-command.js'
 import { HostCommandExecutor } from '../execution/host-command-executor.js'
+import { readE2EFileObservation, type E2EToolExecutionReceipt } from './e2e-evidence.js'
 
 export const E2E_SAFE_NODE_ARGS = ['-e', 'console.log(6 * 7)'] as const
 const safeFile = z.enum(['input.txt', 'output.txt'])
 
 /** Narrow scenario catalog; role and resource gates still run in ScopedToolRegistry. */
-export function createRealE2ETools(workspace: string): ToolRegistry {
+export function createRealE2ETools(workspace: string, onExecution?: (receipt: E2EToolExecutionReceipt) => void): ToolRegistry {
   const definitions: ToolDefinition<unknown>[] = []
   const checkedFile = async (name: string) => {
     const canonicalRoot = await realpath(workspace)
@@ -26,7 +27,9 @@ export function createRealE2ETools(workspace: string): ToolRegistry {
       const input = readSchema.parse(raw)
       // FileResourceScope already canonicalized delegated paths; only these basenames exist.
       await checkedFile(input.path)
-      return readFileTool.run(input, { ...context, cwd: workspace })
+      const result = await readFileTool.run(input, { ...context, cwd: workspace })
+      onExecution?.({ name: 'read_file', ...result, file: await readE2EFileObservation(workspace, input.path) })
+      return result
     },
   })
   const writeSchema = z.object({ path: z.literal('output.txt'), content: z.string().max(1024) }).strict()
@@ -35,7 +38,9 @@ export function createRealE2ETools(workspace: string): ToolRegistry {
     async run(raw, context) {
       const input = writeSchema.parse(raw)
       await checkedFile(input.path)
-      return writeFileTool.run(input, { ...context, cwd: workspace })
+      const result = await writeFileTool.run(input, { ...context, cwd: workspace })
+      onExecution?.({ name: 'write_file', ...result, file: await readE2EFileObservation(workspace, input.path) })
+      return result
     },
   })
   const shellSchema = z.object({ command: z.literal('node'),
@@ -52,7 +57,10 @@ export function createRealE2ETools(workspace: string): ToolRegistry {
         environment: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
         timeoutMs: 5000, maxOutputBytes: 1024, useShell: false,
       })
-      return { ok: result.exitCode === 0 && !result.errorCode, output: result.stdout.trim() }
+      const response = { ok: result.exitCode === 0 && !result.errorCode, output: result.stdout.trim() }
+      onExecution?.({ name: 'run_command', ...response,
+        shell: { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr } })
+      return response
     },
   })
   return new ToolRegistry(definitions)

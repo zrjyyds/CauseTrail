@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { resolveRealE2EConfig, validateRealE2EConfig, RealE2EResultSchema } from '../src/real-agent/e2e-config.js'
 import { runRealProviderScenario, runRealProviderSuite } from '../src/real-agent/e2e-runner.js'
 import { createInjectedE2ETransport, injectedChatResponse } from '../src/real-agent/e2e-fixtures.js'
+import { validateRealProviderSuite } from '../src/real-agent/e2e-acceptance.js'
 
 async function temporary<T>(callback: (dir: string) => Promise<T>) {
   const dir = await mkdtemp(path.join(tmpdir(), 'minicode-rp-test-'))
@@ -44,12 +45,18 @@ describe('REAL_PROVIDER_E2E_V1 governed offline wiring', () => {
         assert.equal(ledger.consumed.tool_calls, result.tool_call_count)
         assert.ok(ledger.reservations.every((r: { state: string }) => r.state === 'COMMITTED'))
       }
-      for (const name of await readdir(outputRoot)) {
-        const target = path.join(outputRoot, name)
-        if ((await stat(target)).isDirectory()) {
-          for (const file of await readdir(target)) assert.ok(!(await readFile(path.join(target, file), 'utf8')).includes('MINICODE_TEST_SECRET_SENTINEL'))
+      const suiteRoot = path.dirname(path.dirname(results[0].trace_refs[0]))
+      const acceptance = await validateRealProviderSuite(path.join(suiteRoot, 'suite.json'))
+      assert.equal(acceptance.formal_acceptance, 'PASS', JSON.stringify(acceptance))
+      assert.equal(acceptance.mode, 'INJECTED_OFFLINE')
+      const scan = async (dir: string) => {
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          const file = path.join(dir, entry.name)
+          if (entry.isDirectory()) await scan(file)
+          else assert.ok(!(await readFile(file, 'utf8')).includes('MINICODE_TEST_SECRET_SENTINEL'))
         }
       }
+      await scan(outputRoot)
     })
   })
 

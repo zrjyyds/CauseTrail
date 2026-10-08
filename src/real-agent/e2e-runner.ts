@@ -15,13 +15,16 @@ import type { ChatMessage } from '../types.js'
 import { INTEGRATION_SCHEMA_VERSION } from '../integration/supervisor-contract-v1/index.js'
 import { createRealE2ETools } from './e2e-tools.js'
 import { RealE2EResultSchema, validateRealE2EConfig, type RealE2EConfig,
-  type RealE2EResult, type RealE2EScenario } from './e2e-config.js'
+  validateE2EOutputRoot, type RealE2EResult, type RealE2EScenario } from './e2e-config.js'
+import { E2EEvidenceCollector, writeE2EEvidence } from './e2e-evidence.js'
+import { validateRealProviderEvidence, validateRealProviderSuite } from './e2e-acceptance.js'
 
 export type RealE2ETransport = Readonly<{
   fetchImpl: typeof fetch
   sleep?: (milliseconds: number) => Promise<void>
 }>
 export type PhysicalRequestCounter = { count: number }
+const activeSuiteRoots = new Set<string>()
 
 const prompts: Record<RealE2EScenario, string> = {
   RP01: 'Reply exactly MINICODE_OK. Do not call tools.',
@@ -96,6 +99,9 @@ export async function runRealProviderScenario(input: {
   validateRealE2EConfig(config)
   if (config.mode === 'INJECTED' && !input.transport) throw new Error('Injected transport required')
   if (config.mode === 'LIVE' && input.transport) throw new Error('LIVE evidence cannot use injected transport')
+  if (config.mode === 'LIVE' && !activeSuiteRoots.has(path.resolve(input.outputRoot))) {
+    await validateE2EOutputRoot(input.outputRoot)
+  }
   assertArtifactRoot(input.outputRoot)
   await assertCanonicalArtifactRoot(input.outputRoot)
   const tempRoot = await realpath(tmpdir())
@@ -103,7 +109,8 @@ export async function runRealProviderScenario(input: {
   const counter = input.counter ?? { count: 0 }
   const executionId = `rp-${randomUUID()}`
   const evidenceDir = path.join(path.resolve(input.outputRoot), executionId)
-  await mkdir(evidenceDir, { recursive: true })
+  await mkdir(path.resolve(input.outputRoot), { recursive: true })
+  await mkdir(evidenceDir)
   const workspace = await realpath(await mkdtemp(path.join(tempRoot, 'minicode-real-e2e-')))
   const started = performance.now()
   const registry = new ProviderRegistry()
@@ -130,8 +137,11 @@ export async function runRealProviderScenario(input: {
           cost_amount_micros: 0, provider_attempts: 0, agent_attempts: 0, revisions: 0 },
         root_limits: limits, limits,
       }) })
-    const tools = new ScopedToolRegistry({
-      base: createRealE2ETools(workspace), context, trace,
+    const evidence = new E2EEvidenceCollector({ config, scenario, executionId, workspace,
+      checkTool: (name, argumentsValue) => ({ schema: tools.find(name)?.schema.safeParse(argumentsValue).success ?? false,
+        permission: tools.checkPermission(name).allowed }) })
+    const tools: ScopedToolRegistry = new ScopedToolRegistry({
+      base: createRealE2ETools(workspace, evidence.onToolExecution), context, trace,
       permission: createPermissionContext({ agent_id: context.identity.agent_id, agent_role: 'executor',
         allowed_tools: toolNames[scenario], policy_version: 'REAL_PROVIDER_E2E_V1' }),
       file_resource_scope: await FileResourceScope.create({ context, policy_version: 'REAL_PROVIDER_E2E_V1',
@@ -169,6 +179,7 @@ export async function runRealProviderScenario(input: {
     try {
       messages = await new AgentRuntime(context, undefined, trace, budget, router).runRoutedTurn({
         tools, cwd: workspace, messages: [{ role: 'user', content: prompts[scenario] }],
+        observer: evidence,
         maxSteps: config.maxModelTurns,
         onToolStart: (name, argumentsValue) => {
           toolsStarted += 1
@@ -183,7 +194,9 @@ export async function runRealProviderScenario(input: {
           toolsCompleted += 1
           if (name === 'run_command') shellOutput = output
         },
-        ...(scenario === 'RP02' ? { onAssistantTextDelta: (delta: string) => { textDeltas += delta } } : {}),
+        ...(scenario === 'RP02' ? { onAssistantTextDelta: (delta: string) => {
+          textDeltas = (textDeltas + delta).slice(0, 1024); evidence.onTextDelta(delta)
+        } } : {}),
       }, { operation_id: `turn-${executionId}` })
     } catch (error) { caught = error }
     await trace.flush()
@@ -226,6 +239,7 @@ export async function runRealProviderScenario(input: {
         scope: 'REPORTED_RESPONSES_ONLY', cost: 'NOT_MEASURED' },
       budget_outcome: checks.budget_settled ? 'SETTLED' : 'UNSETTLED',
       trace_refs: [path.join(evidenceDir, 'trace.jsonl'), path.join(evidenceDir, 'budget.json')],
+      evidence_ref: path.join(evidenceDir, 'evidence.json'), acceptance_ref: path.join(evidenceDir, 'acceptance.json'),
       workspace, classification: caught ? classification(caught) : Object.values(checks).every(Boolean) ? 'PASS' : 'RUNTIME_FAILURE',
       error_class: caught ? classification(caught) : null,
       duration_ms: Math.max(0, performance.now() - started), secret_scan_status: 'PASS', checks,
@@ -240,14 +254,18 @@ export async function runRealProviderScenario(input: {
       // Never write a detected secret, including in failure artifacts.
       throw new Error('SECRET_HYGIENE_FAILURE')
     }
-    await writeFile(path.join(evidenceDir, 'trace.jsonl'), traceText)
-    await writeFile(path.join(evidenceDir, 'budget.json'), budgetText)
-    await writeFile(path.join(evidenceDir, 'result.json'), `${resultText}\n`)
+    const evidenceHash = await writeE2EEvidence(evidenceDir, evidence.snapshot(events), config.credential)
+    await writeFile(path.join(evidenceDir, 'trace.jsonl'), traceText, { flag: 'wx' })
+    await writeFile(path.join(evidenceDir, 'budget.json'), budgetText, { flag: 'wx' })
+    await writeFile(path.join(evidenceDir, 'result.json'), `${resultText}\n`, { flag: 'wx' })
     await writeFile(path.join(evidenceDir, 'artifact-hashes.json'), JSON.stringify({
       'trace.jsonl': createHash('sha256').update(traceText).digest('hex'),
       'budget.json': createHash('sha256').update(budgetText).digest('hex'),
       'result.json': createHash('sha256').update(`${resultText}\n`).digest('hex'),
-    }, null, 2))
+      'evidence.json': evidenceHash,
+    }, null, 2), { flag: 'wx' })
+    await writeFile(path.join(evidenceDir, 'acceptance.json'), JSON.stringify(
+      await validateRealProviderEvidence(evidenceDir), null, 2) + '\n', { flag: 'wx' })
     return RealE2EResultSchema.parse(result)
   } finally {
     await registry.dispose()
@@ -267,18 +285,60 @@ export async function runRealProviderScenario(input: {
 export async function runRealProviderSuite(input: {
   config: RealE2EConfig, outputRoot: string,
   transportForScenario?: (scenario: RealE2EScenario) => RealE2ETransport,
+  plan?: 'full' | 'targeted',
+  entrypoint?: 'FORMAL_CLI' | 'SUITE_API',
+  onExecutionRoot?: (root: string) => void,
 }): Promise<RealE2EResult[]> {
   validateRealE2EConfig(input.config)
+  const plan = input.plan ?? 'full'
+  if (plan !== 'full' && plan !== 'targeted') throw new Error('INVALID_CLI_OPTION: unsupported plan')
+  if (input.config.mode === 'LIVE' && input.transportForScenario) throw new Error('LIVE evidence cannot use injected transport')
+  if (input.config.mode === 'INJECTED' && !input.transportForScenario) throw new Error('Injected transport required')
+  const outputRoot = await validateE2EOutputRoot(input.outputRoot,
+    input.config.mode === 'LIVE' || input.entrypoint === 'FORMAL_CLI')
+  assertArtifactRoot(path.join(await realpath(tmpdir()), 'minicode-real-e2e-placeholder'))
+  await mkdir(outputRoot, { recursive: true })
+  await validateE2EOutputRoot(outputRoot, input.config.mode === 'LIVE' || input.entrypoint === 'FORMAL_CLI')
+  const executionId = `e2e-${randomUUID()}`
+  const suiteRoot = path.join(outputRoot, executionId)
+  await mkdir(suiteRoot)
+  const manifestPath = path.join(suiteRoot, 'suite.json')
+  await writeFile(path.join(suiteRoot, 'execution.json'), JSON.stringify({ execution_id: executionId,
+    mode: input.config.mode === 'LIVE' ? 'REAL_LIVE_E2E' : 'INJECTED_OFFLINE',
+    entrypoint: input.entrypoint ?? 'SUITE_API', plan, request_cap: input.config.maxPhysicalRequests,
+    created_at: new Date().toISOString() }, null, 2), { flag: 'wx' })
+  input.onExecutionRoot?.(suiteRoot)
+  activeSuiteRoots.add(suiteRoot)
   const counter = { count: 0 }
   const results: RealE2EResult[] = []
-  for (const scenario of ['RP01', 'RP02', 'RP04', 'RP05', 'RP06'] as const) {
-    results.push(await runRealProviderScenario({ ...input, scenario, counter,
-      transport: input.transportForScenario?.(scenario) }))
-  }
-  for (const [id, source] of [['RP03', results[4]], ['RP07', results[0]]] as const) {
+  const scenarios: RealE2EScenario[] = plan === 'targeted' ? ['RP01', 'RP02', 'RP04', 'RP05'] : ['RP01', 'RP02', 'RP04', 'RP05', 'RP06']
+  let stopReason: string | null = null
+  try {
+    for (const scenario of scenarios) {
+      if (counter.count >= input.config.maxPhysicalRequests) { stopReason = 'SUITE_REQUEST_CAP_EXHAUSTED'; break }
+      const result = await runRealProviderScenario({ ...input, outputRoot: suiteRoot, scenario, counter,
+        transport: input.transportForScenario?.(scenario) })
+      results.push(result)
+      const acceptance = await validateRealProviderEvidence(path.dirname(result.trace_refs[0]))
+      if (result.classification !== 'PASS' || acceptance.formal_acceptance !== 'PASS') {
+        stopReason = 'SCENARIO_EXECUTION_OR_EVIDENCE_BLOCKED'; break
+      }
+    }
+  } catch { stopReason = 'EVIDENCE_CAPTURE_OR_WRITE_FAILURE' }
+  finally { activeSuiteRoots.delete(suiteRoot) }
+  const toolSource = results.find(r => r.scenario_id === (plan === 'targeted' ? 'RP04' : 'RP06'))
+  const observations = [['RP03', toolSource], ['RP07', results[0]],
+    ...(plan === 'targeted' ? [['RP06', toolSource]] as const : [])] as const
+  for (const [id, source] of observations) {
+    if (!source) continue
     results.push(RealE2EResultSchema.parse({ ...source, scenario_id: id,
       observation_of: [source.execution_id], logical_request_count: 0, physical_attempt_count: 0,
       model_turn_count: 0, tool_call_count: 0,
+      shared_evidence: { source_execution: source.execution_id, source_scenario: source.scenario_id,
+        source_evidence_id: `evidence-${source.execution_id}`,
+        reused_evidence_type: id === 'RP03' ? 'TOOL_CALL' : id === 'RP06' ? 'MULTI_TURN' : 'ACCOUNTING',
+        coverage_justification: id === 'RP07' ? 'Revalidate persisted request, usage, trace and Budget accounting.'
+          : 'Revalidate actual governed tool execution, result association and model follow-up.' },
       usage: { input_tokens: null, output_tokens: null, total_tokens: null, source: 'NOT_REPORTED',
         scope: 'REPORTED_RESPONSES_ONLY', cost: 'NOT_MEASURED' },
       checks: id === 'RP03' ? { tool_call_lineage: source.checks.tool_call_lineage } : {
@@ -287,9 +347,13 @@ export async function runRealProviderSuite(input: {
     }))
   }
   results.sort((a, b) => a.scenario_id.localeCompare(b.scenario_id))
-  await writeFile(path.join(input.outputRoot, `suite-${randomUUID()}.json`), JSON.stringify({
+  await writeFile(manifestPath, JSON.stringify({
     schema_version: 'REAL_PROVIDER_E2E_V1', mode: input.config.mode,
-    physical_requests: counter.count, results,
-  }, null, 2))
+    execution_id: executionId, entrypoint: input.entrypoint ?? 'SUITE_API', plan,
+    request_cap: input.config.maxPhysicalRequests, physical_requests: counter.count, results, stop_reason: stopReason,
+    not_executed: scenarios.filter(s => !results.some(r => r.scenario_id === s)),
+  }, null, 2), { flag: 'wx' })
+  await writeFile(path.join(suiteRoot, 'acceptance.json'), JSON.stringify(
+    await validateRealProviderSuite(manifestPath), null, 2) + '\n', { flag: 'wx' })
   return results
 }
