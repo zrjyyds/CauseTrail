@@ -1,3 +1,10 @@
+export class SseStreamError extends Error {
+  constructor(message: string, readonly provider_code: string, readonly status?: number) {
+    super(message)
+    this.name = 'SseStreamError'
+  }
+}
+
 function redactError(message: string): string {
   return message
     .replace(/Bearer\s+[A-Za-z0-9._-]+/g, 'Bearer [REDACTED]')
@@ -49,7 +56,7 @@ function parseSseEvent(rawEvent: string): SseJsonEvent | 'done' | null {
   try {
     return { data: JSON.parse(data) as unknown }
   } catch (error) {
-    throw new Error(`Invalid SSE JSON event: ${redactError(error instanceof Error ? error.message : String(error))}`)
+    throw new SseStreamError(`Invalid SSE JSON event: ${redactError(error instanceof Error ? error.message : String(error))}`, 'MALFORMED_STREAM')
   }
 }
 
@@ -66,14 +73,14 @@ export async function readSseJsonEvents(
   options: SseReadOptions = {},
 ): Promise<SseJsonEvent[]> {
   if (!response.ok) {
-    throw new Error(`SSE request failed: ${await readJsonError(response)}`)
+    throw new SseStreamError(`SSE request failed: ${await readJsonError(response)}`, 'HTTP_ERROR', response.status)
   }
   const contentType = response.headers.get('content-type') ?? ''
   if (!contentType.toLowerCase().includes('text/event-stream')) {
-    throw new Error(`Expected text/event-stream response, received ${contentType || 'missing content-type'}`)
+    throw new SseStreamError(`Expected text/event-stream response, received ${contentType || 'missing content-type'}`, 'MALFORMED_STREAM')
   }
   if (!response.body) {
-    throw new Error('SSE response body is missing')
+    throw new SseStreamError('SSE response body is missing', 'STREAM_INTERRUPTED')
   }
 
   const reader = response.body.getReader()
@@ -107,13 +114,18 @@ export async function readSseJsonEvents(
       if (sawDone) break
     }
   } catch (error) {
-    throw new Error(`SSE stream read failed: ${redactError(error instanceof Error ? error.message : String(error))}`)
+    if (error instanceof SseStreamError) throw error
+    if (error instanceof Error && error.name === 'AbortError') throw error
+    throw new SseStreamError('SSE stream read failed', 'STREAM_INTERRUPTED')
   } finally {
+    // A cloned/teed Response can defer cancellation until the other branch ends.
+    // Request cancellation without blocking the consumer on that unrelated branch.
+    void reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 
   if (!sawDone) {
-    throw new Error('SSE stream ended before [DONE]')
+    throw new SseStreamError('SSE stream ended before [DONE]', 'STREAM_INTERRUPTED')
   }
   return events
 }

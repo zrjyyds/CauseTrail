@@ -1,3 +1,5 @@
+import type { ProviderRequestTelemetry } from '../../types.js'
+
 export class ProviderRegistryError extends Error {
   readonly code: string
 
@@ -81,16 +83,23 @@ export type ProviderErrorClassification =
   | 'AUTHENTICATION'
   | 'RATE_LIMIT'
   | 'INVALID_REQUEST'
+  | 'SERVER_ERROR'
   | 'NETWORK'
   | 'TIMEOUT'
+  | 'STREAM_INTERRUPTED'
+  | 'MALFORMED_STREAM'
+  | 'INVALID_TOOL_CALL'
+  | 'AMBIGUOUS_PROVIDER_FAILURE'
   | 'CONTEXT_LENGTH'
   | 'UNKNOWN'
+
 
 export type ProviderErrorOptions = Readonly<{
   cause?: unknown
   status?: number
   retryable?: boolean
   classification?: ProviderErrorClassification
+  telemetry?: ProviderRequestTelemetry
 }>
 
 export class ProviderError extends Error {
@@ -98,6 +107,7 @@ export class ProviderError extends Error {
   readonly classification: ProviderErrorClassification
   readonly retryable: boolean
   readonly status?: number
+  readonly telemetry?: ProviderRequestTelemetry
   override readonly cause?: unknown
 
   constructor(
@@ -111,6 +121,7 @@ export class ProviderError extends Error {
     this.classification = options.classification ?? 'UNKNOWN'
     this.retryable = options.retryable ?? false
     this.status = options.status
+    this.telemetry = options.telemetry
     this.cause = options.cause
   }
 }
@@ -136,6 +147,13 @@ export class InvalidRequestError extends ProviderError {
   }
 }
 
+export class ServerError extends ProviderError {
+  constructor(message = 'Provider server error', options: ProviderErrorOptions = {}) {
+    super(message, { ...options, classification: 'SERVER_ERROR', retryable: true }, 'SERVER_ERROR')
+    this.name = 'ServerError'
+  }
+}
+
 export class NetworkError extends ProviderError {
   constructor(message = 'Provider network request failed', options: ProviderErrorOptions = {}) {
     super(message, { ...options, classification: 'NETWORK', retryable: true }, 'NETWORK_ERROR')
@@ -147,6 +165,27 @@ export class TimeoutError extends ProviderError {
   constructor(message = 'Provider request timed out', options: ProviderErrorOptions = {}) {
     super(message, { ...options, classification: 'TIMEOUT', retryable: true }, 'TIMEOUT_ERROR')
     this.name = 'TimeoutError'
+  }
+}
+
+export class StreamInterruptedError extends ProviderError {
+  constructor(message = 'Provider stream was interrupted', options: ProviderErrorOptions = {}) {
+    super(message, { ...options, classification: 'STREAM_INTERRUPTED', retryable: false }, 'STREAM_INTERRUPTED')
+    this.name = 'StreamInterruptedError'
+  }
+}
+
+export class MalformedStreamError extends ProviderError {
+  constructor(message = 'Provider stream was malformed', options: ProviderErrorOptions = {}) {
+    super(message, { ...options, classification: 'MALFORMED_STREAM', retryable: false }, 'MALFORMED_STREAM')
+    this.name = 'MalformedStreamError'
+  }
+}
+
+export class InvalidToolCallError extends ProviderError {
+  constructor(message = 'Provider returned an invalid tool call', options: ProviderErrorOptions = {}) {
+    super(message, { ...options, classification: 'INVALID_TOOL_CALL', retryable: false }, 'INVALID_TOOL_CALL')
+    this.name = 'InvalidToolCallError'
   }
 }
 
@@ -207,6 +246,21 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function providerCodeOf(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('provider_code' in error)) {
+    return undefined
+  }
+  const code = (error as { provider_code?: unknown }).provider_code
+  return typeof code === 'string' ? code : undefined
+}
+
+function telemetryOf(error: unknown): ProviderRequestTelemetry | undefined {
+  if (typeof error !== 'object' || error === null || !('provider_telemetry' in error)) {
+    return undefined
+  }
+  return (error as { provider_telemetry?: ProviderRequestTelemetry }).provider_telemetry
+}
+
 export function mapProviderError(error: unknown): ProviderError {
   if (error instanceof ProviderError) {
     return error
@@ -215,23 +269,42 @@ export function mapProviderError(error: unknown): ProviderError {
   const message = messageOf(error)
   const lower = message.toLowerCase()
   const cause = error
+  const telemetry = telemetryOf(error)
+  const providerCode = providerCodeOf(error)
+  if (providerCode === 'TIMEOUT_ERROR') return new TimeoutError(message, { status, telemetry })
+  if (providerCode === 'NETWORK_ERROR') return new NetworkError(message, { status, telemetry })
+  if (providerCode === 'STREAM_INTERRUPTED') {
+    return new StreamInterruptedError(message, { cause, status, telemetry })
+  }
+  if (providerCode === 'MALFORMED_STREAM') {
+    return new MalformedStreamError(message, { cause, status, telemetry })
+  }
+  if (providerCode === 'INVALID_TOOL_CALL') {
+    return new InvalidToolCallError(message, { cause, status, telemetry })
+  }
+  if (providerCode === 'UNKNOWN_MODEL' || /unknown model|model.*(?:not found|does not exist)/.test(lower)) {
+    return new ProviderError('Provider model is unavailable', { status, telemetry, classification: 'INVALID_REQUEST' }, 'UNKNOWN_MODEL')
+  }
   if (status === 401 || status === 403 || /unauthori[sz]ed|forbidden|api key|credential/.test(lower)) {
-    return new AuthenticationError(message, { cause, status })
+    return new AuthenticationError(message, { cause, status, telemetry })
   }
   if (status === 429 || /rate.?limit|too many requests/.test(lower)) {
-    return new RateLimitError(message, { cause, status })
+    return new RateLimitError(message, { cause, status, telemetry })
   }
   if (status === 413 || /context length|maximum context|too many tokens/.test(lower)) {
-    return new ContextLengthError(message, { cause, status })
+    return new ContextLengthError(message, { cause, status, telemetry })
   }
   if (status === 408 || status === 504 || error instanceof DOMException && error.name === 'AbortError' || /timeout|timed out/.test(lower)) {
-    return new TimeoutError(message, { cause, status })
+    return new TimeoutError(message, { cause, status, telemetry })
+  }
+  if (status !== undefined && status >= 500 && status < 600) {
+    return new ServerError(message, { cause, status, telemetry })
   }
   if (status !== undefined && status >= 400 && status < 500) {
-    return new InvalidRequestError(message, { cause, status })
+    return new InvalidRequestError(message, { cause, status, telemetry })
   }
   if (error instanceof TypeError || /network|fetch|socket|connection|econn/.test(lower)) {
-    return new NetworkError(message, { cause, status })
+    return new NetworkError(message, { cause, status, telemetry })
   }
-  return new ProviderError(message, { cause, status })
+  return new ProviderError(message, { cause, status, telemetry })
 }

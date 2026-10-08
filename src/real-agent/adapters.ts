@@ -9,7 +9,7 @@ import type {
   ToolCall,
 } from '../types.js'
 import type { ResolvedRealAgentConfig, RealAgentProtocol } from './config.js'
-import { readSseJsonEvents } from './sse.js'
+import { readSseJsonEvents, SseStreamError } from './sse.js'
 
 type FetchLike = typeof fetch
 
@@ -81,6 +81,7 @@ function normalizeUsage(
     ?.map(name => record[name])
     .find((value): value is number => typeof value === 'number')
   const totalTokens = explicitTotal ?? inputTokens + outputTokens
+  if (![inputTokens, outputTokens, totalTokens].every(value => Number.isSafeInteger(value) && value >= 0)) return undefined
   if (totalTokens <= 0) return undefined
   return { inputTokens, outputTokens, totalTokens, source }
 }
@@ -148,10 +149,11 @@ async function postJsonWithRetries(args: {
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         last = { status: 0, ok: false, data: { error: { message: 'Model request timed out' } } }
+        // No definitive acceptance signal: do not replay an ambiguous timeout.
+        return last
       } else {
         throw error instanceof Error ? error : new Error(String(error))
       }
-      if (attempt >= args.maxRetries) return last
     } finally {
       clearTimeout(timeout)
     }
@@ -402,19 +404,23 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
     })
     if (!response.ok) throw providerHttpError(response.data, response.status)
     const data = response.data as { choices?: Array<{ finish_reason?: string; message?: JsonObject }>; usage?: unknown }
+    if (!data || typeof data !== 'object') throw new SseStreamError('Invalid chat completion response', 'MALFORMED_STREAM')
     const choice = data.choices?.[0]
-    const message = choice?.message ?? {}
+    if (!choice?.message) throw new SseStreamError('Missing chat completion message', 'MALFORMED_STREAM')
+    const message = choice.message
     const text = typeof message.content === 'string' ? message.content : ''
     const toolCalls = Array.isArray(message.tool_calls)
       ? message.tool_calls.flatMap(call => {
-          if (!call || typeof call !== 'object') return []
+          if (!call || typeof call !== 'object') throw new SseStreamError('Invalid tool call', 'INVALID_TOOL_CALL')
           const record = call as JsonObject
           const fn = record.function as JsonObject | undefined
-          if (typeof record.id !== 'string' || typeof fn?.name !== 'string') return []
+          if (typeof record.id !== 'string' || !record.id || typeof fn?.name !== 'string' || !fn.name) {
+            throw new SseStreamError('Invalid tool call identity', 'INVALID_TOOL_CALL')
+          }
           return [{
             id: record.id,
             toolName: fn.name,
-            input: parseArguments(fn.arguments),
+            input: parseStreamToolArguments(typeof fn.arguments === 'string' ? fn.arguments : '', fn.name),
           }]
         })
       : []
@@ -463,7 +469,10 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
       })
       return openAiChatStepFromStreamEvents(events, this.options.config.streamToolCallIdPrefix)
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw new Error('SSE stream request timed out')
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new SseStreamError(controller.signal.aborted ? 'SSE stream request timeout' : 'SSE stream cancelled',
+          controller.signal.aborted ? 'TIMEOUT_ERROR' : 'STREAM_INTERRUPTED')
+      }
       throw error instanceof Error ? error : new Error(String(error))
     } finally {
       clearTimeout(timeout)
@@ -479,11 +488,13 @@ type StreamToolCallAccumulator = {
 }
 
 function parseStreamToolArguments(value: string, toolName: string): unknown {
-  if (!value.trim()) throw new Error(`Invalid streamed tool arguments for ${toolName || 'unknown tool'}: empty JSON`)
+  if (!value.trim()) throw new SseStreamError(`Invalid streamed tool arguments for ${toolName || 'unknown tool'}: empty JSON`, 'INVALID_TOOL_CALL')
   try {
-    return JSON.parse(value) as unknown
+    const parsed: unknown = JSON.parse(value)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Tool arguments must be an object')
+    return parsed
   } catch {
-    throw new Error(`Invalid streamed tool arguments JSON for ${toolName || 'unknown tool'}`)
+    throw new SseStreamError(`Invalid streamed tool arguments JSON for ${toolName || 'unknown tool'}`, 'INVALID_TOOL_CALL')
   }
 }
 
@@ -566,6 +577,7 @@ function openAiChatStepFromStreamEvents(events: Array<{ data: unknown }>, toolCa
     }
   }
 
+  if (!stopReason) throw new SseStreamError('SSE stream missing terminal finish reason', 'STREAM_INTERRUPTED')
   const calls = [...toolCalls.entries()]
     .sort(([left], [right]) => left - right)
     .map(([, call], index) => {

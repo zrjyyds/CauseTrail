@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { ProviderRequestTelemetry } from '../../types.js'
 
 import {
   ArtifactRefSchema,
@@ -162,6 +163,7 @@ export type RuntimeEvent = Readonly<{
   model_identity?: ModelIdentity
   /** Actual Provider/model selected for this dispatch, when Router-managed. */
   provider_model_identity?: ProviderModelIdentity
+  provider_metadata?: ProviderRequestTelemetry
   tool_name?: string
   tool_call_id?: string
   artifact_refs: readonly Readonly<ArtifactRef>[]
@@ -199,6 +201,32 @@ const RuntimeErrorMetadataSchema = z.object({
   name: z.string().min(1).max(128),
   message: z.string().min(1).max(2048),
   code: z.string().min(1).max(128).optional(),
+}).strict()
+
+const ProviderTelemetrySchema = z.object({
+  logical_request_id: IdentifierSchema,
+  physical_attempts: z.array(z.object({
+    physical_attempt_id: IdentifierSchema,
+    attempt_number: z.number().int().positive(),
+    started_at: z.string().datetime(),
+    completed_at: z.string().datetime().optional(),
+    status: z.number().int().nonnegative().optional(),
+    request_id: IdentifierSchema.optional(),
+    outcome: z.enum(['SUCCEEDED', 'FAILED']),
+    error_code: IdentifierSchema.optional(),
+    retry_delay_ms: z.number().nonnegative().max(5000).optional(),
+  }).strict()).max(100),
+  request_id: IdentifierSchema.optional(),
+  latency_ms: z.number().finite().nonnegative().optional(),
+  stream: z.boolean(),
+  tool_call_count: z.number().int().nonnegative().optional(),
+  finish_reason: z.string().max(128).optional(),
+  usage: z.object({
+    inputTokens: z.number().int().nonnegative(),
+    outputTokens: z.number().int().nonnegative(),
+    totalTokens: z.number().int().nonnegative(),
+    source: z.string().min(1).max(128),
+  }).strict().optional(),
 }).strict()
 
 const BudgetUsageSchema = z.object({
@@ -412,6 +440,7 @@ export const RuntimeEventSchema = z.object({
   recovery_attempt_id: IdentifierSchema.optional(),
   model_identity: ModelIdentitySchema.optional(),
   provider_model_identity: ProviderModelIdentitySchema.optional(),
+  provider_metadata: ProviderTelemetrySchema.optional(),
   tool_name: z.string().min(1).max(128).optional(),
   tool_call_id: z.string().min(1).max(256).optional(),
   artifact_refs: z.array(ArtifactRefSchema),
@@ -677,6 +706,11 @@ export function parseRuntimeEvent(value: unknown): RuntimeEvent {
     ...(providerModelIdentity === undefined
       ? {}
       : { provider_model_identity: providerModelIdentity }),
+    ...(event.provider_metadata === undefined ? {} : { provider_metadata: Object.freeze({
+      ...event.provider_metadata,
+      physical_attempts: Object.freeze(event.provider_metadata.physical_attempts.map(attempt => Object.freeze({ ...attempt }))),
+      ...(event.provider_metadata.usage ? { usage: Object.freeze({ ...event.provider_metadata.usage }) } : {}),
+    }) }),
     ...(event.tool_name === undefined ? {} : { tool_name: event.tool_name }),
     ...(event.tool_call_id === undefined
       ? {}

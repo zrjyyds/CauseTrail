@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { ProviderRequestTelemetry } from '../../types.js'
 
 import type { ArtifactRef } from '../../integration/supervisor-contract-v1/index.js'
 import {
@@ -45,6 +46,7 @@ export type RuntimeEventInput = Readonly<{
   recovery_attempt_id?: string
   model_identity?: ModelIdentity
   provider_model_identity?: ProviderModelIdentity
+  provider_metadata?: ProviderRequestTelemetry
   tool_name?: string
   tool_call_id?: string
   artifact_refs?: readonly ArtifactRef[]
@@ -276,6 +278,7 @@ export class TraceCollector {
         ...(input.provider_model_identity === undefined
           ? {}
           : { provider_model_identity: input.provider_model_identity }),
+        ...(input.provider_metadata === undefined ? {} : { provider_metadata: input.provider_metadata }),
         ...(input.tool_name === undefined ? {} : { tool_name: input.tool_name }),
         ...(input.tool_call_id === undefined
           ? {}

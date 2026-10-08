@@ -1,8 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import type {
   AgentStep,
   ChatMessage,
   ModelAdapter,
   ModelRequestOptions,
+  ProviderRequestIdentity,
 } from '../../types.js'
 import type { ToolRegistry } from '../../tool.js'
 import {
@@ -47,6 +49,7 @@ export type RoutedModelRequest = Readonly<{
   messages: readonly ChatMessage[]
   tools?: readonly ProviderToolDescriptor[]
   invocation_identity: RuntimeInvocationIdentity
+  request_identity?: ProviderRequestIdentity
 }>
 
 export interface RuntimeInvocationBoundModelAdapter extends ModelAdapter {
@@ -112,6 +115,9 @@ class RoutedModelAdapter implements RuntimeInvocationBoundModelAdapter {
       messages: Object.freeze([...messages]),
       tools: this.tools,
       invocation_identity: this.invocation_identity,
+      request_identity: Object.freeze({
+        logical_request_id: `logical-${randomUUID()}`,
+      }),
     })
     if (options?.onTextDelta && this.capabilities.stream) {
       let completed: AgentStep | undefined
@@ -188,6 +194,7 @@ export class ExplicitModelRouter implements ModelRouter {
       request.messages,
       request.tools,
       request.invocation_identity,
+      request.request_identity,
     ))
   }
 
@@ -199,6 +206,7 @@ export class ExplicitModelRouter implements ModelRouter {
       request.messages,
       request.tools,
       request.invocation_identity,
+      request.request_identity,
     ))
   }
 
@@ -244,12 +252,14 @@ export class ExplicitModelRouter implements ModelRouter {
     messages: readonly ChatMessage[],
     tools: readonly ProviderToolDescriptor[] = [],
     invocationIdentity: RuntimeInvocationIdentity,
+    requestIdentity?: ProviderRequestIdentity,
   ): ProviderModelRequest {
     return createProviderModelRequest({
       model: selected.identity,
       messages,
       tools,
       invocation_identity: invocationIdentity,
+      ...(requestIdentity === undefined ? {} : { request_identity: requestIdentity }),
     })
   }
 

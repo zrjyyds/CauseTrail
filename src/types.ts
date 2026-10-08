@@ -5,6 +5,33 @@ export type ProviderUsage = {
   source: string
 }
 
+export type ProviderRequestIdentity = Readonly<{
+  logical_request_id: string
+}>
+
+export type ProviderPhysicalAttempt = Readonly<{
+  physical_attempt_id: string
+  attempt_number: number
+  started_at: string
+  completed_at?: string
+  status?: number
+  request_id?: string
+  outcome: 'SUCCEEDED' | 'FAILED'
+  error_code?: string
+  retry_delay_ms?: number
+}>
+
+export type ProviderRequestTelemetry = Readonly<{
+  logical_request_id: string
+  physical_attempts: readonly ProviderPhysicalAttempt[]
+  request_id?: string
+  latency_ms?: number
+  stream: boolean
+  usage?: ProviderUsage
+  tool_call_count?: number
+  finish_reason?: string
+}>
+
 export type ProviderUsageMetadata = {
   providerUsage?: ProviderUsage
   usageStale?: boolean
@@ -74,6 +101,7 @@ export type AgentStep =
       thinkingBlocks?: ProviderThinkingBlock[]
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
+      provider_telemetry?: ProviderRequestTelemetry
     }
   | {
       type: 'tool_calls'
@@ -83,6 +111,7 @@ export type AgentStep =
       thinkingBlocks?: ProviderThinkingBlock[]
       diagnostics?: StepDiagnostics
       usage?: ProviderUsage
+      provider_telemetry?: ProviderRequestTelemetry
     }
 
 export type ModelRequestOptions = {

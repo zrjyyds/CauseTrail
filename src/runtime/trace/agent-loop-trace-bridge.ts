@@ -2,6 +2,8 @@ import type {
   AgentLoopObserver,
   AgentLoopTraceEvent,
 } from '../../debug/harness-trace.js'
+import type { AgentStep } from '../../types.js'
+import { ProviderError } from '../provider/provider-errors.js'
 import type {
   ModelIdentity as ProviderModelIdentity,
 } from '../provider/model-types.js'
@@ -44,9 +46,11 @@ export class AgentLoopTraceBridge implements AgentLoopObserver {
 
       case 'model_response':
         try {
+          const telemetry = (event.response as AgentStep | undefined)?.provider_telemetry
           await this.emitter.append({
             event_type: 'MODEL_RESPONDED',
             status: 'SUCCEEDED',
+            ...(telemetry === undefined ? {} : { provider_metadata: telemetry }),
             model_identity: this.emitter.identity.model_identity,
             ...(this.providerModelIdentity === undefined
               ? {}
@@ -132,6 +136,8 @@ export class AgentLoopTraceBridge implements AgentLoopObserver {
             ? {}
             : { provider_model_identity: this.providerModelIdentity }),
           error_metadata: errorMetadata,
+          ...(error instanceof ProviderError && error.telemetry
+            ? { provider_metadata: error.telemetry } : {}),
         })
       } catch {
         // Operation closure is best-effort telemetry.

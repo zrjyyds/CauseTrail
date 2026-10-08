@@ -3,6 +3,7 @@ import {
   OpenAIChatCompletionsRealAdapter,
 } from '../../real-agent/adapters.js'
 import type { ResolvedRealAgentConfig } from '../../real-agent/config.js'
+import { observeProviderRequest } from './provider-request-telemetry.js'
 import {
   BaseModelProvider,
   createProviderMetadata,
@@ -50,6 +51,8 @@ export type OpenAICompatibleProviderOptions = Readonly<{
   fetchImpl?: FetchLike
   sleep?: (milliseconds: number) => Promise<void>
   sourcePath?: string
+  /** Trusted runner guard, called before every physical HTTP dispatch, including retries. */
+  beforePhysicalAttempt?: () => void
 }>
 
 function normalizedRegistrations(
@@ -161,26 +164,30 @@ export class OpenAICompatibleProvider extends BaseModelProvider {
           normalized.auth_reference,
           this.credentialResolver,
         )
-        return new OpenAIChatCompletionsRealAdapter({
-          config: adapterConfig(
-            normalized,
-            request ?? {
-              model,
-              messages: [],
-              tools: [],
-              invocation_identity: {
-                task_id: 'provider-factory',
-                run_id: 'provider-factory',
-                session_id: 'provider-factory',
-                agent_id: 'provider-factory',
-              },
+        const config = adapterConfig(
+          normalized,
+          request ?? {
+            model, messages: [], tools: [], invocation_identity: {
+              task_id: 'provider-factory', run_id: 'provider-factory',
+              session_id: 'provider-factory', agent_id: 'provider-factory',
             },
-            credential,
-            options.sourcePath ?? 'runtime-provider-binding',
-          ),
-          tools,
-          fetchImpl: options.fetchImpl,
+          },
+          credential,
+          options.sourcePath ?? 'runtime-provider-binding',
+        )
+        return observeProviderRequest({
+          logicalRequestId: request?.request_identity?.logical_request_id,
+          credential,
+          stream: config.stream,
+          fetchImpl: options.fetchImpl ?? fetch,
           sleep: options.sleep,
+          beforeAttempt: options.beforePhysicalAttempt,
+          createAdapter: (fetchImpl, sleep) => new OpenAIChatCompletionsRealAdapter({
+          config,
+          tools,
+          fetchImpl,
+          sleep,
+          }),
         })
       },
     })

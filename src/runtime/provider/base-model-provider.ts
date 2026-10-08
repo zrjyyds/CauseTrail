@@ -1,7 +1,9 @@
 import type {
   AgentStep,
   ChatMessage,
+  ProviderRequestIdentity,
 } from '../../types.js'
+import { assertRuntimeIdentifier } from '../identity.js'
 import {
   createRuntimeInvocationIdentity,
   type RuntimeInvocationIdentity,
@@ -53,6 +55,8 @@ export type ProviderModelRequest = Readonly<{
   tools: readonly ProviderToolDescriptor[]
   /** Runtime-owned correlation; Provider must preserve and never generate it. */
   invocation_identity: RuntimeInvocationIdentity
+  /** Runtime-generated logical request correlation. */
+  request_identity?: ProviderRequestIdentity
   /** Optional protocol options; omitted for legacy requests. */
   stream?: boolean
   options?: ProviderModelOptions
@@ -217,6 +221,12 @@ export function createProviderModelRequest(
   if (input.stream !== undefined && typeof input.stream !== 'boolean') {
     throw new TypeError('stream must be a boolean when provided')
   }
+  if (input.request_identity !== undefined) {
+    assertRuntimeIdentifier(
+      'request_identity.logical_request_id',
+      input.request_identity.logical_request_id,
+    )
+  }
   return Object.freeze({
     model: createModelIdentity(input.model),
     messages: deepFreeze(structuredClone(input.messages)),
@@ -224,6 +234,13 @@ export function createProviderModelRequest(
     invocation_identity: createRuntimeInvocationIdentity(
       input.invocation_identity,
     ),
+    ...(input.request_identity === undefined
+      ? {}
+      : {
+          request_identity: Object.freeze({
+            logical_request_id: input.request_identity.logical_request_id,
+          }),
+        }),
     ...(input.stream === undefined ? {} : { stream: input.stream }),
     ...(input.options === undefined
       ? {}

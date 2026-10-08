@@ -6,6 +6,7 @@ import type {
   ModelRequestOptions,
 } from '../../types.js'
 import { estimateMessagesTokens } from '../../utils/token-estimator.js'
+import { ProviderError } from '../provider/provider-errors.js'
 import type { AgentIdentity } from '../identity.js'
 import type { WorkloadAdmissionGuard } from '../durable-state/process-lifecycle.js'
 import {
@@ -51,7 +52,7 @@ export function createBudgetOperationSequence(input: {
 
 function estimateStepOutputTokens(step: AgentStep): number {
   try {
-    return Math.ceil(JSON.stringify(step).length / 3)
+    return Math.ceil(JSON.stringify({ ...step, provider_telemetry: undefined }).length / 3)
   } catch {
     return 0
   }
@@ -66,7 +67,7 @@ function actualModelUsage(
       usage: {
         input_tokens: step.usage.inputTokens,
         output_tokens: step.usage.outputTokens,
-        provider_attempts: 1,
+        provider_attempts: step.provider_telemetry?.physical_attempts.length ?? 1,
       },
       quality: 'ACTUAL',
     }
@@ -75,7 +76,7 @@ function actualModelUsage(
     usage: {
       input_tokens: estimatedInputTokens,
       output_tokens: estimateStepOutputTokens(step),
-      provider_attempts: 1,
+      provider_attempts: step.provider_telemetry?.physical_attempts.length ?? 1,
     },
     quality: 'ESTIMATED',
   }
@@ -83,7 +84,7 @@ function actualModelUsage(
 
 /**
  * Accounts only the logical `ModelAdapter.next` boundary visible to Runtime.
- * Provider-internal retries and monetary cost remain deliberately out of scope.
+ * Physical attempts are used when the Provider reports them; cost stays unmeasured.
  */
 export class BudgetedModelAdapter implements ModelAdapter {
   constructor(
@@ -158,7 +159,12 @@ export class BudgetedModelAdapter implements ModelAdapter {
       // billable, so preserve the previous conservative settlement rule.
       await this.budget.commit(
         reservation.reservation_id,
-        reservation.estimate,
+        {
+          ...reservation.estimate,
+          ...(error instanceof ProviderError && error.telemetry ? {
+            provider_attempts: error.telemetry.physical_attempts.length,
+          } : {}),
+        },
         'ESTIMATED',
       )
       lifecycle.markCommitted()
