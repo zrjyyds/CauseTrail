@@ -12,6 +12,7 @@
     "skipLibCheck": false
   },
   "include": [
+    "scripts/run-dual-model-readonly-e2e.ts",
     "test/runtime-*.test.ts",
     "test/openai-*-provider.test.ts",
     "test/legacy-model-adapter-provider*.test.ts",
