@@ -18,6 +18,7 @@ import {
   BudgetManager,
   createBudgetGrant,
   type BudgetGrant,
+  type BudgetLedgerStore,
 } from '../budget/index.js'
 import {
   FileResourceScope,
@@ -88,6 +89,8 @@ export type ExecutionDomainAdmissionOptions = Readonly<{
   resource_scope?: ExecutionDomainResourceScopeRequest
   parent_budget_grant: BudgetGrant
   child_budget_grant: BudgetGrant
+  /** Trusted composition may reuse a role ledger across Domain initialization. */
+  budget_store?: BudgetLedgerStore
   base_tools: ToolRegistry
   trace?: TraceCollector
   model_identity?: ModelIdentity
@@ -474,6 +477,7 @@ async function createExecutionDomain(
   const budget = await BudgetManager.create({
     context,
     budget_grant: childGrant,
+    store: options.budget_store,
     trace,
   })
   const runtime = new AgentRuntime(context, undefined, trace, budget, undefined, executionGuard)

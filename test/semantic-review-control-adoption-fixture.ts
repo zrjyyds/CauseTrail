@@ -17,6 +17,7 @@ import { AgentRuntime, BudgetManager, ExplicitModelRouter, InMemoryBudgetLedgerS
 import { MockModelProvider } from '../src/runtime/provider/mock-model-provider.js'
 import { ToolRegistry } from '../src/tool.js'
 import type { AgentStep } from '../src/types.js'
+import type { StaticTaskBudgetAllocation } from '../src/multi-agent/static-task-budget-allocation.js'
 
 export const NOW = '2026-10-14T00:00:00Z'
 const file = 'test/fixtures/supervisor-contract-v1/valid_identity.json'
@@ -24,21 +25,21 @@ const supervisorModel = { provider_id: 'supervisor-integration-responses', model
 const executorModel = { provider_id: 'executor-integration-mock', model_id: 'scripted-deepseek-fixture', model_version: 'offline' }
 type Options = { deterministic?: 'FAIL' | 'INCONCLUSIVE'; semantic?: SupervisorReviewOpinion['verdict'];
   policy?: CheckpointReviewPolicy['semanticReview'] | 'MISSING'; adoption?: CheckpointReviewPolicy['adoption'] | 'MISSING';
-  forgedModelApproval?: boolean; initialValidatorFailure?: boolean }
+  forgedModelApproval?: boolean; initialValidatorFailure?: boolean; taskBudget?: StaticTaskBudgetAllocation }
 
 /** Every scenario calls actual planning/admission/execution/review modules; only external boundaries are fixtures. */
 export async function fullChain(options: Options = {}) {
-  const context = new RuntimeContextFactory({ namespace: 'adoption-integration' }).create({ task_id: 'task-adoption',
+  const context = options.taskBudget?.supervisorContext ?? new RuntimeContextFactory({ namespace: 'adoption-integration' }).create({ task_id: 'task-adoption',
     run_id: 'run-adoption', session_id: 'session-adoption', agent_id: 'supervisor-adoption', agent_role: 'supervisor' })
   const limits = { max_turns: 4, max_tool_calls: 4, max_input_tokens: 20000, max_output_tokens: 2000,
     max_provider_attempts: 4, max_agent_attempts: 4, max_revisions: 4 }
   const rootLimits = { max_turns: 20, max_tool_calls: 20, max_input_tokens: 100000, max_output_tokens: 10000,
     max_provider_attempts: 20, max_agent_attempts: 20, max_revisions: 20 }
-  const parent = createBudgetGrant({ schema_version: INTEGRATION_SCHEMA_VERSION, grant_id: 'grant-adoption-parent',
+  const parent = options.taskBudget?.supervisorGrant ?? createBudgetGrant({ schema_version: INTEGRATION_SCHEMA_VERSION, grant_id: 'grant-adoption-parent',
     root_grant_id: 'grant-adoption-root', allocation_sequence: 0, task_id: context.run.task_id, run_id: context.run.run_id,
     scope: 'INITIAL_EXECUTION', revision_no: 0, issued_by: 'SUPERVISOR', accounting_owner: 'MINICODE_RUNTIME', issued_at: NOW,
     allocated_before: createBudgetUsage(), root_limits: rootLimits, limits })
-  const child = createBudgetGrant({ ...parent, grant_id: 'grant-adoption-executor', scope: 'REVISION_EXECUTION', revision_no: 1,
+  const child = options.taskBudget?.executorGrant ?? createBudgetGrant({ ...parent, grant_id: 'grant-adoption-executor', scope: 'REVISION_EXECUTION', revision_no: 1,
     parent_grant_id: parent.grant_id, parent_usage_ack_id: 'ack-adoption-parent', allocation_sequence: 1,
     allocated_before: budgetAllocationForLimits(parent) })
   const input: SupervisorPlanningInput = { objective: 'Inspect approved input with a governed memory tool',
@@ -57,8 +58,8 @@ export async function fullChain(options: Options = {}) {
     { name: 'list_files', description: 'Later step must not run', inputSchema: { type: 'object' }, schema: z.object({}),
       run: async () => { toolsCalled.later++; return { ok: true, output: 'MUST_NOT_RUN' } } },
   ])
-  const trace = new TraceCollector(context.run)
-  const budget = await BudgetManager.create({ context, trace, store: new InMemoryBudgetLedgerStore(), budget_grant: parent })
+  const trace = options.taskBudget?.trace ?? new TraceCollector(context.run)
+  const budget = await (options.taskBudget?.supervisorBudget() ?? BudgetManager.create({ context, trace, store: new InMemoryBudgetLedgerStore(), budget_grant: parent }))
   const providerRegistry = new ProviderRegistry()
   const supervisorCalls: { purpose: string; body: Record<string, any> }[] = []
   const provider = createOpenAIResponsesProvider(createProviderConfiguration({ provider_id: supervisorModel.provider_id,
@@ -113,19 +114,19 @@ export async function fullChain(options: Options = {}) {
       response({ type: 'assistant', content: 'Single step finished', kind: 'final' }, 2)] })
   providerRegistry.registerProvider(provider); providerRegistry.registerProvider(executorProvider)
   const router = new ExplicitModelRouter(providerRegistry, { supervisor: supervisorModel, executor: executorModel })
-  const runtime = new AgentRuntime(context, undefined, trace, budget, router)
+  const runtime = options.taskBudget ? await options.taskBudget.supervisorRuntime(router) : new AgentRuntime(context, undefined, trace, budget, router)
   const proposal = await new SupervisorPlanningService(runtime).createPlan(input)
   assert.ok(proposal.ok); assert.equal(proposal.executionAuthorized, false)
   const scope = await FileResourceScope.create({ context, policy_version: 'integration-resource-policy', resolution_base: process.cwd(),
     allowed_roots: [], allowed_files: [path.resolve(file)] })
   const approvals = new Map<string, { decision: ReviewDecision; expiresAt: string }>()
-  const registry = new ExecutionDomainRegistry()
+  const registry = options.taskBudget?.registry ?? new ExecutionDomainRegistry()
   const policy: CheckpointReviewPolicy[] = options.policy === 'MISSING' ? [] : [{ checkpointId: 'checkpoint-adoption',
     semanticReview: options.policy ?? 'REQUIRED', ...(options.adoption === 'MISSING' ? {} : { adoption: options.adoption ?? 'AUTOMATIC' }) }]
   const authorization = new SupervisorHandoffBridge({ baseline: input, supervisorContext: context,
     parentPermission: createPermissionContext({ agent_id: context.identity.agent_id, agent_role: 'supervisor',
       allowed_tools: ['read_file', 'list_files'], policy_version: 'integration-control' }), parentResourceScope: scope,
-    parentBudgetGrant: parent, executorBudgetGrant: child, executorId: 'executor-adoption', executorModelIdentity: { routing_profile: 'offline-executor' },
+    parentBudgetGrant: parent, executorBudgetGrant: child, executorId: options.taskBudget?.executorId ?? 'executor-adoption', executorModelIdentity: { routing_profile: 'offline-executor' },
     mandatoryCheckpoints: ['checkpoint-adoption'], checkpointReviewPolicy: policy, baseTools: tools, registry,
     lookupApproval: trustedLookup(approvals), clock: () => new Date(NOW) })
   const candidateResult = await authorization.createCandidate(proposal, { handoffId: 'handoff-adoption', assignmentId: 'assignment-adoption' })

@@ -13,6 +13,7 @@ import { RuntimeContextFactory, FileResourceScope, ExecutionDomainRegistry, crea
   MockModelProvider, createModelCapability } from '../src/runtime/index.js'
 import { ToolRegistry, type ToolResult } from '../src/tool.js'
 import type { AgentStep } from '../src/types.js'
+import type { StaticTaskBudgetAllocation } from '../src/multi-agent/static-task-budget-allocation.js'
 
 export const NOW = '2026-10-14T00:00:00Z'
 const file = 'test/fixtures/supervisor-contract-v1/valid_identity.json'
@@ -20,7 +21,8 @@ const model = { provider_id: 'executor-offline', model_id: 'scripted-executor', 
 type Options = { mode?: 'claim' | 'illegal' | 'outside' | 'tool-failure' | 'model-failure' | 'batch' | 'step-tool';
   zeroBudget?: boolean; noCheckpoint?: boolean; unknownCriterion?: boolean; secondFile?: boolean;
   laterAcceptance?: boolean; noUsage?: boolean; revokeDuringModel?: boolean; ambiguousModelFailure?: boolean;
-  toolOutput?: string; toolRun?: () => Promise<ToolResult>; reviewPolicy?: CheckpointReviewPolicy['semanticReview'] | 'OMITTED' }
+  toolOutput?: string; toolRun?: () => Promise<ToolResult>; reviewPolicy?: CheckpointReviewPolicy['semanticReview'] | 'OMITTED';
+  taskBudget?: StaticTaskBudgetAllocation; beforeModelResult?: () => Promise<void> }
 function response(step: AgentStep, n: number): AgentStep {
   return { ...step, usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7, source: 'offline-scripted' },
     provider_telemetry: { logical_request_id: `logical-offline-${n}`, stream: false,
@@ -29,17 +31,17 @@ function response(step: AgentStep, n: number): AgentStep {
       finish_reason: 'stop', usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7, source: 'offline-scripted' } } }
 }
 export async function setup(options: Options = {}) {
-  const context = new RuntimeContextFactory({ namespace: 'executor-step-offline' }).create({
+  const context = options.taskBudget?.supervisorContext ?? new RuntimeContextFactory({ namespace: 'executor-step-offline' }).create({
     task_id: 'task-step', run_id: 'run-step', session_id: 'session-step', agent_id: 'supervisor-step', agent_role: 'supervisor' })
   const limits = { max_turns: 4, max_tool_calls: 4, max_input_tokens: 20000, max_output_tokens: 2000,
     max_provider_attempts: 4, max_agent_attempts: 4, max_revisions: 4 }
   const rootLimits = { ...limits, max_turns: 20, max_tool_calls: 20, max_input_tokens: 100000, max_output_tokens: 10000,
     max_provider_attempts: 20, max_agent_attempts: 20, max_revisions: 20 }
-  const parent = createBudgetGrant({ schema_version: INTEGRATION_SCHEMA_VERSION, grant_id: 'grant-step-parent',
+  const parent = options.taskBudget?.supervisorGrant ?? createBudgetGrant({ schema_version: INTEGRATION_SCHEMA_VERSION, grant_id: 'grant-step-parent',
     root_grant_id: 'grant-step-root', allocation_sequence: 0, task_id: context.run.task_id, run_id: context.run.run_id,
     scope: 'INITIAL_EXECUTION', revision_no: 0, issued_by: 'SUPERVISOR', accounting_owner: 'MINICODE_RUNTIME',
     issued_at: NOW, allocated_before: createBudgetUsage(), root_limits: rootLimits, limits })
-  const child = createBudgetGrant({ ...parent, grant_id: 'grant-step-executor', scope: 'REVISION_EXECUTION', revision_no: 1,
+  const child = options.taskBudget?.executorGrant ?? createBudgetGrant({ ...parent, grant_id: 'grant-step-executor', scope: 'REVISION_EXECUTION', revision_no: 1,
     parent_grant_id: parent.grant_id, parent_usage_ack_id: 'ack-step-parent', allocation_sequence: 1,
     allocated_before: budgetAllocationForLimits(parent), limits: { ...limits, max_turns: options.zeroBudget ? 0 : 4 } })
   const targets = [file, ...(options.secondFile ? ['test/fixtures/supervisor-contract-v1/valid_budget_grant.json'] : [])]
@@ -79,13 +81,13 @@ export async function setup(options: Options = {}) {
   ])
   const scope = await FileResourceScope.create({ context, policy_version: 'fixture-resources', resolution_base: process.cwd(),
     allowed_roots: [], allowed_files: targets.map(target => path.resolve(target)) })
-  const registry = new ExecutionDomainRegistry()
+  const registry = options.taskBudget?.registry ?? new ExecutionDomainRegistry()
   const approvals = new Map<string, { decision: ReviewDecision; expiresAt: string }>()
   const approvalLookup = trustedLookup(approvals)
   const handoffBridge = new SupervisorHandoffBridge({ baseline, supervisorContext: context,
     parentPermission: createPermissionContext({ agent_id: context.identity.agent_id, agent_role: 'supervisor',
       allowed_tools: ['read_file', 'list_files'], policy_version: 'step-control' }), parentResourceScope: scope,
-    parentBudgetGrant: parent, executorBudgetGrant: child, executorId: 'executor-step',
+    parentBudgetGrant: parent, executorBudgetGrant: child, executorId: options.taskBudget?.executorId ?? 'executor-step',
     executorModelIdentity: { routing_profile: 'offline-executor' }, mandatoryCheckpoints: options.noCheckpoint ? [] : ['checkpoint-step-final'],
     checkpointReviewPolicy: options.reviewPolicy === 'OMITTED' || options.noCheckpoint ? [] : [{ checkpointId: 'checkpoint-step-final', semanticReview: options.reviewPolicy ?? 'NOT_REQUIRED' }],
     baseTools: tools, registry, lookupApproval: approvalLookup, clock: () => new Date(NOW) })
@@ -110,6 +112,7 @@ export async function setup(options: Options = {}) {
   class ExecutionFixtureProvider extends MockModelProvider {
     override async request(request: Parameters<MockModelProvider['request']>[0]): Promise<AgentStep> {
       const step = await super.request(request)
+      if (options.beforeModelResult) await options.beforeModelResult()
       if (options.revokeDuringModel) approvals.clear()
       if (options.ambiguousModelFailure) throw new Error('OFFLINE_UNKNOWN_PROVIDER_OUTCOME')
       if (options.noUsage) { delete step.usage; delete step.provider_telemetry }
