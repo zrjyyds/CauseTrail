@@ -26,7 +26,7 @@ import type { TrustedAuthorizationLookup } from './trusted-authorization-lookup.
 export type ReadonlyE2EStage = 'LIVE-A' | 'LIVE-B' | 'LIVE-C'
 type Role = 'supervisor' | 'executor'
 export type OfflineProtocolRequest = Readonly<{ stage: ReadonlyE2EStage; role: Role; ordinal: number;
-  url: string; body: Readonly<Record<string, unknown>> }>
+  url: string; body: Readonly<Record<string, unknown>>; signal?: AbortSignal }>
 export type OfflineProtocolTransport = Readonly<{ kind: 'OFFLINE_RESPONSE_FIXTURE' }>
 const sources = new WeakMap<OfflineProtocolTransport, (request: OfflineProtocolRequest) => Promise<Response>>()
 /** Trusted test code returns local responses; no default HTTP client or credential is exposed. */
@@ -47,6 +47,7 @@ export type ReadonlyE2EInput = Readonly<{
   stage: ReadonlyE2EStage; taskId: string; runId: string; filename: string; expectedDigest: string
   transport?: OfflineProtocolTransport; control?: OfflineReadonlyControl
   clock?: () => Date
+  signal?: AbortSignal
   allocation?: Pick<StaticTaskBudgetInput, 'taskCap' | 'supervisorAllocation' | 'executorAllocation'>
 }>
 type ProtocolObservation = Readonly<{ role: Role; ordinal: number; status: number; accepted: boolean;
@@ -65,12 +66,45 @@ class RunnerStop extends Error { constructor(readonly code: string) { super(code
 function requireCondition(value: unknown, code: string): asserts value { if (!value) throw new RunnerStop(code) }
 function abortable<T>(signal: AbortSignal | null | undefined, operation: () => Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    const aborted = () => reject(new DOMException('Offline response timed out', 'AbortError'))
+    const aborted = () => { signal?.removeEventListener('abort', aborted); reject(new DOMException('Offline operation aborted', 'AbortError')) }
     if (signal?.aborted) { aborted(); return }
     signal?.addEventListener('abort', aborted, { once: true })
-    Promise.resolve().then(operation).then(resolve, reject)
+    Promise.resolve().then(() => { signal?.throwIfAborted(); return operation() }).then(resolve, reject)
       .finally(() => signal?.removeEventListener('abort', aborted))
   })
+}
+const MAX_RAW_RESPONSE_BODY_BYTES = 65_536
+function cancelWithoutWaiting(cancel: () => Promise<unknown>): void {
+  try { void cancel().catch(() => undefined) } catch { /* Cancellation is best effort, never another unbounded wait. */ }
+}
+async function readLimitedBody(response: Response, signal: AbortSignal, checkDeadline: () => void): Promise<Uint8Array<ArrayBuffer>> {
+  requireCondition(response.body, 'RAW_RESPONSE_BODY_MISSING')
+  const reader = response.body.getReader()
+  const cancel = () => cancelWithoutWaiting(() => reader.cancel())
+  signal.addEventListener('abort', cancel, { once: true })
+  const bytes = new Uint8Array(MAX_RAW_RESPONSE_BODY_BYTES)
+  let length = 0
+  try {
+    signal.throwIfAborted()
+    for (;;) {
+      checkDeadline()
+      const chunk = await abortable(signal, () => reader.read())
+      signal.throwIfAborted()
+      checkDeadline()
+      if (chunk.done) return bytes.subarray(0, length)
+      requireCondition(chunk.value instanceof Uint8Array, 'RAW_RESPONSE_CHUNK_INVALID')
+      requireCondition(chunk.value.byteLength <= MAX_RAW_RESPONSE_BODY_BYTES - length, 'RAW_RESPONSE_TOO_LARGE')
+      bytes.set(chunk.value, length)
+      length += chunk.value.byteLength
+    }
+  } catch (error) {
+    if (!signal.aborted) cancel()
+    if (error instanceof RunnerStop || signal.aborted) throw error
+    throw new RunnerStop('RAW_RESPONSE_READ_FAILED')
+  } finally {
+    signal.removeEventListener('abort', cancel)
+    reader.releaseLock()
+  }
 }
 const supervisorModel = Object.freeze({ provider_id: 'readonly-supervisor-responses', model_id: 'gpt-6.1-sol', model_version: 'configured-unverified' })
 const executorModel = Object.freeze({ provider_id: 'volcengine-ark', model_id: 'deepseek-v4-1-flash-260910', model_version: 'configured-unverified' })
@@ -119,6 +153,7 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
   const raw = Object.freeze({ ...rawInput, control: rawInput.control && Object.freeze({ ...rawInput.control }),
     allocation: rawInput.allocation && structuredClone(rawInput.allocation) })
   const clock = raw.clock ?? (() => new Date()), stage = raw.stage
+  let detachCancellation = () => {}
   const counts = { supervisor: 0, executor: 0 }
   let configurationValidated = false, toolCalls = 0, fileDigestVerified = false, checkpointApproved = false
   let deterministicValidation: string | undefined, protocolFailure: string | undefined, toolCallId: string | undefined, toolFailure: string | undefined
@@ -149,23 +184,30 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     for (const role of ['supervisorAllocation', 'executorAllocation'] as const) {
       for (const dimension of BUDGET_USAGE_KEYS) requireCondition(owner[role][dimension] <= approved[role][dimension], 'STAGE_BUDGET_TOO_LARGE')
     }
-    let deadlineTerminated = false, cancellation: Promise<void> | undefined
+    let deadlineTerminated = false, explicitlyCancelled = false, cancellation: Promise<void> | undefined
+    const activeControllers = new Set<AbortController>()
     const authorityAvailable = () => !deadlineTerminated && Number.isFinite(clock().getTime())
       && clock().getTime() < Date.parse(deadline)
       && (!domain || !['BLOCKED', 'CANCELLED', 'FAILED', 'COMPLETED'].includes(domain.status))
     const terminateAtDeadline = () => {
       deadlineTerminated = true
+      for (const controller of activeControllers) controller.abort()
       // ExecutionDomain has no VALIDATING status; these are its legal cancellable states.
       if (domain && ['ADMITTED', 'RUNNING', 'WAITING_FOR_CHECKPOINT'].includes(domain.status)) {
         cancellation ??= domain.cancel().catch(() => undefined)
       }
     }
     const checkDeadline = () => {
+      if (explicitlyCancelled || raw.signal?.aborted) throw new RunnerStop('TASK_CANCELLED')
       if (deadlineTerminated || !Number.isFinite(clock().getTime()) || clock().getTime() >= Date.parse(deadline)) {
         terminateAtDeadline()
         throw new RunnerStop('TASK_DEADLINE_EXCEEDED')
       }
     }
+    const onCancel = () => { explicitlyCancelled = true; terminateAtDeadline() }
+    raw.signal?.addEventListener('abort', onCancel, { once: true })
+    detachCancellation = () => raw.signal?.removeEventListener('abort', onCancel)
+    if (raw.signal?.aborted) onCancel()
     // Restricts existing authority; never creates approval or changes the owner's generation.
     // readCurrent remains synchronous and pure, including the final Checkpoint commit check.
     const scopedLookup = <T>(lookup: TrustedAuthorizationLookup<T>): TrustedAuthorizationLookup<T> => Object.assign(
@@ -180,7 +222,11 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     const bounded = async <T>(operation: () => Promise<T>): Promise<T> => {
       checkDeadline()
       const controller = new AbortController()
-      const timer = setTimeout(() => { terminateAtDeadline(); controller.abort() }, Date.parse(deadline) - clock().getTime())
+      // Active transport waits already reject on abort. Let their existing Runtime
+      // settlement finish before taking the final budget snapshot.
+      const abort = () => { if (!activeControllers.size) controller.abort() }
+      raw.signal?.addEventListener('abort', abort, { once: true })
+      const timer = setTimeout(() => { terminateAtDeadline(); abort() }, Date.parse(deadline) - clock().getTime())
       try {
         const result = await abortable(controller.signal, operation)
         checkDeadline()
@@ -189,11 +235,12 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
         if (controller.signal.aborted || deadlineTerminated) {
           terminateAtDeadline()
           await cancellation
-          throw new RunnerStop('TASK_DEADLINE_EXCEEDED')
+          throw new RunnerStop(explicitlyCancelled ? 'TASK_CANCELLED' : 'TASK_DEADLINE_EXCEEDED')
         }
         throw error
-      } finally { clearTimeout(timer) }
+      } finally { clearTimeout(timer); raw.signal?.removeEventListener('abort', abort) }
     }
+    checkDeadline()
     inputFile = await PinnedReadonlyInput.create(raw.filename, raw.expectedDigest)
     const pinned = inputFile
     const observe = async (role: Role, request: ProviderModelRequest, send: () => Promise<AgentStep>) => {
@@ -212,7 +259,7 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     class ObservedChat extends OpenAICompatibleProvider {
       override request(request: ProviderModelRequest) { return observe('executor', request, () => super.request(request)) }
     }
-    const fetchFor = (role: Role): typeof fetch => async (url, init) => abortable(init?.signal, async () => {
+    const fetchFor = (role: Role): typeof fetch => async (url, init) => {
       checkDeadline()
       const expectedUrl = role === 'supervisor' ? 'https://yunbay.xyz/v1/responses' : 'https://ark.cn-beijing.volces.com/api/v3/chat/completions'
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
@@ -221,14 +268,27 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
       const max = stage === 'LIVE-A' ? 1 : role === 'supervisor' && stage === 'LIVE-B' ? 0 : 2
       requireCondition(counts[role] < max, 'STAGE_REQUEST_LIMIT')
       const ordinal = ++counts[role]
-      const response = await source(Object.freeze({ stage, role, ordinal, url: expectedUrl, body }))
+      const controller = new AbortController(), signal = controller.signal
+      const abort = () => controller.abort()
+      init?.signal?.addEventListener('abort', abort, { once: true })
+      activeControllers.add(controller)
+      let response: Response | undefined
       let usage: ReturnType<typeof strictUsage> | undefined, finishReason: string | undefined
-      const rawId = response.headers.get('x-request-id') ?? response.headers.get('x-tt-logid')
-      const requestId = rawId && /^[A-Za-z0-9._:-]{1,128}$/.test(rawId) && !rawId.includes('MINICODE_OFFLINE') ? rawId : undefined
+      let requestId: string | undefined
       try {
+        if (init?.signal?.aborted) abort()
+        response = await abortable(signal, async () => {
+          const received = await source(Object.freeze({ stage, role, ordinal, url: expectedUrl, body, signal }))
+          if (signal.aborted) { cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve()); signal.throwIfAborted() }
+          return received
+        })
+        const rawId = response.headers.get('x-request-id') ?? response.headers.get('x-tt-logid')
+        requestId = rawId && /^[A-Za-z0-9._:-]{1,128}$/.test(rawId) && !rawId.includes('MINICODE_OFFLINE') ? rawId : undefined
         requireCondition(response.ok, 'PROVIDER_HTTP_FAILURE')
-        const text = await response.clone().text()
-        requireCondition(Buffer.byteLength(text) <= 65536, 'RAW_RESPONSE_TOO_LARGE')
+        const bytes = await readLimitedBody(response, signal, checkDeadline)
+        let text: string
+        try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
+        catch { throw new RunnerStop('RAW_RESPONSE_UTF8_INVALID') }
         const data = JSON.parse(text) as Record<string, unknown>
         requireCondition(data.model === undefined || data.model === (role === 'supervisor' ? supervisorModel.model_id : executorModel.model_id), 'RAW_MODEL_MISMATCH')
         usage = strictUsage(data, role)
@@ -266,16 +326,23 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
           requireCondition(output.success && data.error == null && data.incomplete_details == null, 'SUPERVISOR_TEXT_ONLY_INVALID')
           requireCondition(output.data.flatMap(item => item.type === 'message' ? item.content.map(part => part.text) : []).join('').trim(), 'SUPERVISOR_TEXT_EMPTY')
         }
-        init?.signal?.throwIfAborted()
+        signal.throwIfAborted()
         checkDeadline()
         observations.push(Object.freeze({ role, ordinal, status: response.status, accepted: true, finishReason, requestId, usage }))
-        return response
+        return new Response(bytes, { status: response.status, statusText: response.statusText, headers: response.headers })
       } catch (error) {
-        protocolFailure = error instanceof RunnerStop ? error.code : 'RAW_PROTOCOL_INVALID'
-        observations.push(Object.freeze({ role, ordinal, status: response.status, accepted: false, finishReason, requestId, usage, code: protocolFailure }))
+        protocolFailure = error instanceof RunnerStop ? error.code : signal.aborted
+          ? explicitlyCancelled ? 'TASK_CANCELLED' : deadlineTerminated ? 'TASK_DEADLINE_EXCEEDED' : 'RESPONSE_BODY_TIMEOUT'
+          : 'RAW_PROTOCOL_INVALID'
+        controller.abort()
+        if (response?.body && !response.body.locked) cancelWithoutWaiting(() => response!.body!.cancel())
+        observations.push(Object.freeze({ role, ordinal, status: response?.status ?? 0, accepted: false, finishReason, requestId, usage, code: protocolFailure }))
         throw new RunnerStop(protocolFailure)
+      } finally {
+        init?.signal?.removeEventListener('abort', abort)
+        activeControllers.delete(controller)
       }
-    })
+    }
     const registry = new ProviderRegistry()
     const beforeAttempt = (role: Role) => {
       checkDeadline()
@@ -375,5 +442,5 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     const code = error instanceof RunnerStop || error instanceof ReadonlyInputError || error instanceof StaticTaskBudgetError ? error.code : 'RUNNER_STOPPED'
     return finish(code === 'PENDING_HUMAN_CONFIRMATION' || code === 'HANDOFF_APPROVAL_REQUIRED'
       || !counts.supervisor && !counts.executor ? 'BLOCKED' : 'FAILED', code)
-  } finally { await inputFile?.close() }
+  } finally { detachCancellation(); await inputFile?.close() }
 }

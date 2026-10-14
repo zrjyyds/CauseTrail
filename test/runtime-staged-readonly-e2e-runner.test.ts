@@ -18,6 +18,95 @@ import type { ExecutionDomain } from '../src/runtime/execution-domain/index.js'
 import type { TestContext } from 'node:test'
 
 const digest = (content: string | Uint8Array) => createHash('sha256').update(content).digest('hex')
+
+function measuredBody(chunks: Uint8Array[], suspend = false, cancelHangs = false) {
+  const entered = deferred<void>()
+  const state = { bytes: 0, pulls: 0, cancels: 0, stopped: false, clones: 0 }
+  const response = new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      entered.resolve()
+      const chunk = chunks.shift()
+      if (chunk) { state.pulls++; state.bytes += chunk.byteLength; controller.enqueue(chunk) }
+      else if (!suspend) controller.close()
+    },
+    cancel() { state.cancels++; state.stopped = !cancelHangs; if (cancelHangs) return new Promise<void>(() => {}) },
+  }, { highWaterMark: 0 }))
+  const clone = response.clone.bind(response)
+  response.clone = () => { state.clones++; return clone() }
+  return { response, state, entered }
+}
+
+test('stream boundary: multi-chunk overflow cancels before draining the source', async () => {
+  await harness('LIVE-A', async input => {
+    const body = measuredBody(Array.from({ length: 32 }, () => new Uint8Array(8192).fill(32)))
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async () => body.response) })
+    assert.equal(result.code, 'RAW_RESPONSE_TOO_LARGE')
+    assert.equal(body.state.bytes, 73728)
+    assert.equal(body.state.cancels, 1)
+    assert.equal(body.state.stopped, true)
+    assert.equal(result.toolCalls, 0)
+  })
+})
+
+test('stream boundary: body timeout notifies the reader source', async context => {
+  await harness('LIVE-A', async input => {
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const body = measuredBody([], true)
+      const pending = runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async () => body.response) })
+      await body.entered.promise
+      context.mock.timers.tick(20001)
+      const result = await pending
+      assert.equal(result.status, 'FAILED')
+      assert.equal(body.state.cancels, 1)
+      assert.equal(body.state.stopped, true)
+      assert.equal(result.toolCalls, 0)
+    } finally { context.mock.timers.reset() }
+  })
+})
+
+test('stream boundary: raw guard consumes one body without creating a tee branch', async () => {
+  await harness('LIVE-A', async input => {
+    let clones = -1
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      const body = measuredBody([new TextEncoder().encode(JSON.stringify(reply(request)))])
+      const clone = body.response.clone
+      body.response.clone = () => { const result = clone(); clones = body.state.clones; return result }
+      clones = 0
+      return body.response
+    }) })
+    assert.equal(result.status, 'COMPLETED')
+    assert.equal(clones, 0)
+  })
+})
+
+test('stream boundary: Fetch clone diagnostic proves an unread branch retains bytes after its peer drains', async () => {
+  const body = measuredBody(Array.from({ length: 8 }, () => new Uint8Array(8192).fill(32)))
+  const cloned = body.response.clone()
+  assert.equal((await cloned.text()).length, 65536)
+  assert.equal(body.response.bodyUsed, false)
+  assert.equal(body.state.bytes, 65536)
+  const before = body.state.pulls
+  assert.equal((await body.response.text()).length, 65536)
+  assert.equal(body.state.pulls, before, 'The unread branch supplies all bytes without asking the source again')
+})
+
+test('stream boundary: Adapter parses reconstructed bytes without re-reading the original Response', async () => {
+  await harness('LIVE-C', async input => {
+    let count = 0
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      count++
+      const response = measuredBody([new TextEncoder().encode(JSON.stringify(reply(request)))]).response
+      response.text = async () => { throw new Error('Original text must not be read') }
+      response.json = async () => { throw new Error('Original JSON must not be read') }
+      response.clone = () => { throw new Error('Original must not be cloned') }
+      return response
+    }) })
+    assert.equal(result.status, 'COMPLETED', result.code); assert.equal(result.checkpointApproved, true)
+    assert.equal(count, 4); assert.equal(result.toolCalls, 1)
+    assert.equal(result.budget!.hasEstimatedUsage, false)
+  })
+})
 type Json = Record<string, any>
 function json(data: unknown, status = 200) { return new Response(JSON.stringify(data), { status, headers: { 'x-request-id': 'offline-request' } }) }
 function reply(request: OfflineProtocolRequest): Json {
@@ -46,6 +135,298 @@ function fixtureFilename(request: OfflineProtocolRequest): string {
   const messages = request.body.messages as { role: string; content: string }[]
   return (JSON.parse(messages.find(message => message.role === 'user')!.content) as Json).resources[0]
 }
+
+function paddedReply(request: OfflineProtocolRequest, size: number, multibyte = false): Uint8Array {
+  const data = reply(request)
+  if (multibyte) data.padding = '\u754c'.repeat(10000)
+  const encoded = new TextEncoder().encode(JSON.stringify(data))
+  assert.ok(encoded.byteLength <= size)
+  const bytes = new Uint8Array(size).fill(32)
+  bytes.set(encoded)
+  return bytes
+}
+
+for (const stage of ['LIVE-A', 'LIVE-B'] as const) {
+  for (const [label, size, chunkSize, multibyte, contentLength] of [
+    ['exact limit', 65536, 8192, false, undefined],
+    ['one byte overflow', 65537, 8192, false, undefined],
+    ['single huge chunk', 262144, 262144, false, undefined],
+    ['UTF-8 exact limit', 65536, 997, true, '1'],
+    ['UTF-8 overflow false length', 65537, 997, true, '1'],
+    ['overflow invalid length', 65537, 8192, false, 'invalid'],
+  ] as const) test(`stream boundary: ${stage} ${label}`, async () => {
+    await harness(stage, async (input, calls) => {
+      let measured: ReturnType<typeof measuredBody> | undefined, firstSignal: AbortSignal | undefined
+      const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+        calls.push(request)
+        if (request.ordinal > 1) return json(reply(request))
+        firstSignal = request.signal
+        const bytes = paddedReply(request, size, multibyte), chunks: Uint8Array[] = []
+        for (let offset = 0; offset < bytes.byteLength; offset += chunkSize) chunks.push(bytes.slice(offset, offset + chunkSize))
+        measured = measuredBody(chunks)
+        if (contentLength) measured.response.headers.set('content-length', contentLength)
+        return measured.response
+      }) })
+      assert.ok(measured)
+      assert.equal(measured.state.clones, 0)
+      assert.equal(measured.response.bodyUsed, true)
+      if (size <= 65536) {
+        assert.equal(result.status, 'COMPLETED', result.code)
+        assert.equal(measured.state.bytes, size)
+        assert.equal(firstSignal!.aborted, false)
+        assert.equal(result.toolCalls, stage === 'LIVE-B' ? 1 : 0)
+        assert.equal(result.protocol.every(record => record.accepted), true)
+      } else {
+        assert.equal(result.code, 'RAW_RESPONSE_TOO_LARGE')
+        assert.equal(firstSignal!.aborted, true)
+        assert.equal(measured.state.cancels, 1)
+        assert.equal(result.toolCalls, 0)
+        assert.equal(calls.length, 1)
+        assert.equal(result.budget!.consumed.provider_attempts, 1)
+        assert.equal(result.budget!.hasEstimatedUsage, true)
+        assert.ok(result.budget!.consumed.output_tokens > 0)
+        assert.equal(result.requestTrace[0].physicalAttemptIds.length, 1)
+        assert.equal(result.requestTrace[0].reservationIds.length, 1)
+        assert.ok(result.traceEventIds.length > 0)
+        assert.equal(result.protocol[0].usage, undefined)
+      }
+      const serialized = JSON.stringify(result)
+      assert.ok(!serialized.includes('MINICODE_OFFLINE_PROTOCOL_SENTINEL'))
+      assert.ok(!serialized.includes('NON_SENSITIVE_OFFLINE_INPUT_42'))
+      assert.ok(!serialized.includes('Authorization'))
+    })
+  })
+}
+
+for (const [label, bytes, code] of [
+  ['invalid UTF-8', new Uint8Array([0xc3, 0x28]), 'RAW_RESPONSE_UTF8_INVALID'],
+  ['invalid JSON', new TextEncoder().encode('{PRIVATE_RESPONSE_BODY'), 'RAW_PROTOCOL_INVALID'],
+] as const) test(`stream boundary: ${label} aborts before tools and does not leak text`, async () => {
+  await harness('LIVE-B', async input => {
+    let signal: AbortSignal | undefined
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      signal = request.signal
+      return measuredBody([bytes]).response
+    }) })
+    assert.equal(result.code, code); assert.equal(signal!.aborted, true)
+    assert.equal(result.toolCalls, 0); assert.equal(result.modelRequests.executor, 1)
+    assert.equal(result.budget!.hasEstimatedUsage, true)
+    assert.ok(!JSON.stringify(result).includes('PRIVATE_RESPONSE_BODY'))
+  })
+})
+
+test('stream boundary: read failure cancels transport and preserves estimated attempt', async () => {
+  await harness('LIVE-B', async input => {
+    let signal: AbortSignal | undefined
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      signal = request.signal
+      return new Response(new ReadableStream({ pull(controller) { controller.error(new Error('PRIVATE_RESPONSE_BODY')) } }))
+    }) })
+    assert.equal(result.code, 'RAW_RESPONSE_READ_FAILED'); assert.equal(signal!.aborted, true)
+    assert.equal(result.toolCalls, 0); assert.equal(result.budget!.consumed.provider_attempts, 1)
+    assert.equal(result.budget!.hasEstimatedUsage, true)
+    assert.ok(!JSON.stringify(result).includes('PRIVATE_RESPONSE_BODY'))
+  })
+})
+
+test('stream boundary: Ark second-response overflow preserves the first tool fact', async () => {
+  await harness('LIVE-B', async (input, calls) => {
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      calls.push(request)
+      return request.ordinal === 1 ? json(reply(request)) : measuredBody([new Uint8Array(65537)]).response
+    }) })
+    assert.equal(result.code, 'RAW_RESPONSE_TOO_LARGE'); assert.equal(result.toolCalls, 1)
+    assert.equal(result.fileDigestVerified, true); assert.equal(calls.length, 2)
+    assert.equal(result.budget!.consumed.provider_attempts, 2); assert.equal(result.budget!.consumed.tool_calls, 1)
+    assert.equal(result.budget!.hasEstimatedUsage, true); assert.equal(result.requestTrace.length, 2)
+  })
+})
+
+for (const cancelHangs of [false, true]) test(`stream boundary: timeout aborts transport, cancel hangs=${cancelHangs}`, async context => {
+  await harness('LIVE-B', async (input, calls) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const body = measuredBody([], true, cancelHangs)
+    let signal: AbortSignal | undefined
+    try {
+      const pending = runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+        calls.push(request); signal = request.signal; return body.response
+      }) })
+      await body.entered.promise
+      context.mock.timers.tick(20000)
+      const result = await pending
+      assert.equal(result.code, 'RESPONSE_BODY_TIMEOUT')
+      assert.equal(body.state.cancels, 1); assert.equal(body.state.stopped, !cancelHangs)
+      assert.equal(body.response.body!.locked, false)
+      assert.equal(signal!.aborted, true); assert.equal(result.toolCalls, 0); assert.equal(calls.length, 1)
+      assert.equal(result.protocol[0].accepted, false)
+      assert.equal(result.budget!.hasEstimatedUsage, true); assert.equal(result.budget!.consumed.provider_attempts, 1)
+      assert.equal(result.requestTrace.length, 1)
+      context.mock.timers.tick(20000); await drainContinuations()
+      assert.equal(calls.length, 1)
+    } finally { context.mock.timers.reset() }
+  })
+})
+
+test('stream boundary: explicit task cancellation stops a pending body without affecting another task', async () => {
+  await harness('LIVE-B', async (input, calls) => {
+    const controller = new AbortController(), body = measuredBody([], true)
+    let signal: AbortSignal | undefined
+    const pending = runStagedReadonlyE2E({ ...input, signal: controller.signal, transport: createOfflineProtocolTransport(async request => {
+      calls.push(request); signal = request.signal; return body.response
+    }) })
+    await body.entered.promise; controller.abort()
+    const result = await pending
+    assert.equal(result.code, 'TASK_CANCELLED'); assert.equal(signal!.aborted, true)
+    assert.equal(body.state.cancels, 1); assert.equal(body.response.body!.locked, false)
+    assert.equal(result.toolCalls, 0); assert.equal(calls.length, 1)
+    assert.equal(result.budget!.consumed.provider_attempts, 1)
+    assert.equal(result.budget!.hasEstimatedUsage, true)
+    await drainContinuations(); assert.equal(calls.length, 1)
+    await harness('LIVE-C', async other => {
+      const unaffected = await runStagedReadonlyE2E(other)
+      assert.equal(unaffected.status, 'COMPLETED'); assert.equal(unaffected.checkpointApproved, true)
+    })
+  })
+})
+
+test('stream boundary: late headers after timeout are cancelled without entering the guard or tools', async context => {
+  await harness('LIVE-B', async (input, calls) => {
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const entered = deferred<void>(), headers = deferred<Response>(), body = measuredBody([], true)
+    let signal: AbortSignal | undefined
+    try {
+      const pending = runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+        calls.push(request); signal = request.signal; entered.resolve(); return headers.promise
+      }) })
+      await entered.promise; context.mock.timers.tick(20000)
+      const result = await pending
+      assert.equal(result.code, 'RESPONSE_BODY_TIMEOUT'); assert.equal(signal!.aborted, true)
+      headers.resolve(body.response); await drainContinuations()
+      assert.equal(body.state.cancels, 1); assert.equal(body.state.pulls, 0)
+      assert.equal(result.toolCalls, 0); assert.equal(calls.length, 1)
+      assert.equal(result.protocol[0].accepted, false)
+    } finally { context.mock.timers.reset() }
+  })
+})
+
+test('stream boundary: a rejected source cancellation cannot stall overflow cleanup or escape as an unhandled rejection', async () => {
+  await harness('LIVE-B', async input => {
+    let cancels = 0, controller: ReadableStreamDefaultController<Uint8Array> | undefined
+    const response = new Response(new ReadableStream<Uint8Array>({
+      start(value) { controller = value },
+      pull(value) { value.enqueue(new Uint8Array(65537)) },
+      cancel() { cancels++; return Promise.reject(new Error('PRIVATE_CANCEL_ERROR')) },
+    }, { highWaterMark: 0 }))
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async () => response) })
+    await drainContinuations()
+    assert.equal(result.code, 'RAW_RESPONSE_TOO_LARGE'); assert.equal(cancels, 1)
+    assert.equal(response.body!.locked, false)
+    assert.throws(() => controller!.enqueue(new Uint8Array(1)), TypeError, 'The cancelled stream rejects late chunks')
+    assert.equal(result.toolCalls, 0)
+    assert.ok(!JSON.stringify(result).includes('PRIVATE_CANCEL_ERROR'))
+  })
+})
+
+test('stream boundary: HTTP failure aborts and cancels the unread body', async () => {
+  await harness('LIVE-B', async input => {
+    let cancels = 0, pulls = 0, signal: AbortSignal | undefined
+    const result = await runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+      signal = request.signal
+      return new Response(new ReadableStream({ pull() { pulls++ }, cancel() { cancels++ } }, { highWaterMark: 0 }), { status: 503 })
+    }) })
+    assert.equal(result.code, 'PROVIDER_HTTP_FAILURE'); assert.equal(signal!.aborted, true)
+    assert.equal(cancels, 1); assert.equal(pulls, 0)
+    assert.equal(result.toolCalls, 0); assert.equal(result.modelRequests.executor, 1)
+    assert.equal(result.budget!.consumed.provider_attempts, 1)
+  })
+})
+
+test('stream boundary: pre-cancelled task starts no physical attempt', async () => {
+  await harness('LIVE-A', async (input, calls) => {
+    const controller = new AbortController(); controller.abort()
+    const result = await runStagedReadonlyE2E({ ...input, signal: controller.signal })
+    assert.equal(result.code, 'TASK_CANCELLED'); assert.equal(calls.length, 0)
+    assert.equal(result.budget!.consumed.provider_attempts, 0)
+  })
+})
+
+test('stream boundary: task deadline cancels an active body even before the HTTP timer fires', async context => {
+  await harness('LIVE-B', async (input, calls) => {
+    const base = Date.now() + 1000, body = measuredBody([], true), entered = deferred<void>()
+    let elapsed = 0, signal: AbortSignal | undefined
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const approvalSource = input.control!.approvals
+      const extend = <T extends { expiresAt: string }>(value: T | undefined) => value && { ...value, expiresAt: new Date(base + 600000).toISOString() }
+      const control = { ...input.control!,
+        approvals: Object.assign(async (ref: string) => extend(await approvalSource(ref)),
+          { readCurrent: (ref: string) => {
+            const current = approvalSource.readCurrent!(ref)
+            return current && { generation: current.generation, value: extend(current.value)! }
+          } }),
+        onDomain: async () => { elapsed = 170000 } }
+      const pending = runStagedReadonlyE2E({ ...input, control, clock: () => new Date(base + elapsed), transport: createOfflineProtocolTransport(async request => {
+        calls.push(request); signal = request.signal; entered.resolve(); return body.response
+      }) })
+      await Promise.race([entered.promise, pending.then(result => { throw new Error(`Request did not start: ${result.code}`) })])
+      await body.entered.promise
+      elapsed = 180000; context.mock.timers.tick(10000)
+      const result = await pending
+      assert.equal(result.code, 'TASK_DEADLINE_EXCEEDED')
+      assert.equal(signal!.aborted, true); assert.equal(body.state.cancels, 1)
+      assert.equal(result.toolCalls, 0); assert.equal(calls.length, 1)
+      assert.equal(body.response.body!.locked, false)
+    } finally { context.mock.timers.reset() }
+  })
+})
+
+test('stream boundary: late transport rejection after timeout is observed and cannot restart work', async context => {
+  await harness('LIVE-A', async (input, calls) => {
+    const entered = deferred<void>(), response = deferred<Response>()
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      const pending = runStagedReadonlyE2E({ ...input, transport: createOfflineProtocolTransport(async request => {
+        calls.push(request); entered.resolve(); return response.promise
+      }) })
+      await entered.promise; context.mock.timers.tick(20000)
+      const result = await pending
+      response.reject(new Error('PRIVATE_LATE_REJECTION')); await drainContinuations()
+      assert.equal(result.code, 'RESPONSE_BODY_TIMEOUT'); assert.equal(calls.length, 1)
+      assert.equal(result.toolCalls, 0); assert.ok(!JSON.stringify(result).includes('PRIVATE_LATE_REJECTION'))
+    } finally { context.mock.timers.reset() }
+  })
+})
+
+test('stream boundary: one request timeout leaves a concurrently active task signal and ledger intact', async context => {
+  await harness('LIVE-A', async first => {
+    await harness('LIVE-A', async second => {
+      const body = measuredBody([], true), secondEntered = deferred<void>(), secondResponse = deferred<Response>()
+      let secondRequest: OfflineProtocolRequest | undefined, firstSignal: AbortSignal | undefined
+      context.mock.timers.enable({ apis: ['setTimeout'] })
+      try {
+        const failed = runStagedReadonlyE2E({ ...first, transport: createOfflineProtocolTransport(async request => {
+          firstSignal = request.signal; return body.response
+        }) })
+        await body.entered.promise; context.mock.timers.tick(19000)
+        const successful = runStagedReadonlyE2E({ ...second, transport: createOfflineProtocolTransport(async request => {
+          secondRequest = request; secondEntered.resolve(); return secondResponse.promise
+        }) })
+        await secondEntered.promise; context.mock.timers.tick(1000)
+        const failedResult = await failed
+        assert.equal(failedResult.code, 'RESPONSE_BODY_TIMEOUT'); assert.equal(firstSignal!.aborted, true)
+        assert.equal(secondRequest!.signal!.aborted, false)
+        secondResponse.resolve(json(reply(secondRequest!)))
+        const successfulResult = await successful
+        assert.equal(successfulResult.status, 'COMPLETED', successfulResult.code)
+        assert.notEqual(failedResult.taskId, successfulResult.taskId)
+        assert.equal(failedResult.budget!.consumed.provider_attempts, 1)
+        assert.equal(successfulResult.budget!.consumed.provider_attempts, 1)
+        assert.equal(failedResult.budget!.hasEstimatedUsage, true)
+        assert.equal(successfulResult.budget!.hasEstimatedUsage, false)
+      } finally { context.mock.timers.reset() }
+    })
+  })
+})
 async function harness(stage: ReadonlyE2EStage, run: (input: ReadonlyE2EInput, calls: OfflineProtocolRequest[]) => Promise<void>,
   modify: (data: Json, request: OfflineProtocolRequest) => Promise<void> | void = () => {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'minicode-readonly-'))
@@ -426,8 +807,9 @@ for (const stage of ['LIVE-B', 'LIVE-C'] as const) test(`${stage}: an unresolved
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
-  const promise = new Promise<T>(done => { resolve = done })
-  return { promise, resolve }
+  let reject!: (error: Error) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 const drainContinuations = () => new Promise<void>(resolve => setImmediate(resolve))
 type FinalLookupPoint = 'final-verification' | 'adoption-authorization' | 'adoption-human'
