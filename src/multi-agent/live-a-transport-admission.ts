@@ -26,6 +26,20 @@ const CREDENTIAL_REF = 'env:MINICODE_SUPERVISOR_API_KEY'
 const MODEL = Object.freeze({ provider_id: 'live-a-supervisor-responses', model_id: 'gpt-6.1-sol', model_version: 'configured-unverified' })
 const TASK_MS = 180_000, HTTP_MS = 20_000, SETTLEMENT_MS = 100, OUTPUT_TOKENS = 2048, INPUT_TOKENS = 16_000
 type LicenseState = 'UNUSED' | 'CONSUMED' | 'REVOKED' | 'EXPIRED'
+type TransportObservation = {
+  localWait: 'NOT_STARTED' | 'PENDING' | 'LOCAL_WAIT_FINISHED'
+  underlyingFetch: 'NOT_CALLED' | 'PENDING' | 'FULFILLED' | 'REJECTED' | 'THREW_SYNCHRONOUSLY'
+  responseBody: 'NOT_STARTED' | 'PENDING' | 'SUCCEEDED' | 'FAILED'
+  bodyFailure?: 'SIZE_LIMIT_EXCEEDED' | 'HTTP_TIMEOUT' | 'TASK_CANCELLED' | 'TASK_DEADLINE_EXCEEDED'
+    | 'AUTHORIZATION_REVOKED' | 'PROCESSING_FAILED'
+}
+// One observer per physical call. It retains no capability, credential, ledger or error text.
+function observeFetchSettlement(pending: Promise<Response>, transport: TransportObservation, signal: AbortSignal): void {
+  void pending.then(response => {
+    transport.underlyingFetch = 'FULFILLED'
+    if (signal.aborted) cancelWithoutWaiting(() => response.body?.cancel() ?? Promise.resolve())
+  }, () => { transport.underlyingFetch = 'REJECTED' })
+}
 export type LiveACapability = Readonly<{
   kind: 'TRUSTED_LIVE_A_ONE_SHOT'; userAuthorizationId: string; taskId: string; runId: string
   stage: 'LIVE-A'; role: 'supervisor'; providerType: 'openai-responses'; providerId: string; model: string
@@ -40,7 +54,7 @@ type AdmissionRecord = {
   capability: LiveACapability; dependencies: HostDependencies; owner: StaticTaskBudgetAllocation
   input: SupervisorPlanningInput; bodyDigest: string; state: LicenseState; generation: number; started: boolean
   controller: AbortController; timer: ReturnType<typeof setTimeout>; code?: string
-  transportCompleted: boolean; modelCompleted: boolean; physicalSends: number; logicalRequestId?: string
+  transport: TransportObservation; modelCompleted: boolean; physicalSends: number; logicalRequestId?: string
   reservationId?: string; expectedReservationId?: string; telemetry?: ProviderRequestTelemetry; inputEstimate: number
 }
 const records = new WeakMap<LiveACapability, AdmissionRecord>()
@@ -110,7 +124,8 @@ export function createTrustedLiveAHost(dependencies: HostDependencies) {
       const record: AdmissionRecord = { capability, dependencies: hostDependencies, owner, input: baseline, bodyDigest,
         state: 'UNUSED', generation: 1, started: false, controller: new AbortController(),
         timer: setTimeout(() => terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED'), TASK_MS),
-        transportCompleted: false, modelCompleted: false, physicalSends: 0, inputEstimate }
+        transport: { localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED' },
+        modelCompleted: false, physicalSends: 0, inputEstimate }
       record.timer.unref()
       records.set(capability, record); owned.add(capability); taskClaims.add(claim); authorizationClaims.add(input.userAuthorizationId)
       return capability
@@ -148,7 +163,8 @@ async function observation(record: AdmissionRecord) {
     physicalAttemptIds: Object.freeze(record.telemetry?.physical_attempts.map(item => item.physical_attempt_id) ?? []),
     physicalAttemptReservationId: record.reservationId,
     physicalSends: record.physicalSends, inputEstimate: record.inputEstimate,
-    transport: record.transportCompleted ? 'TRANSPORT_COMPLETED' as const : 'TRANSPORT_PENDING' as const,
+    // Copy scalar observations: late Fetch settlement cannot mutate a returned snapshot.
+    transport: Object.freeze({ ...record.transport, remote: 'REMOTE_COMPLETION_UNKNOWN' as const }),
     model: record.modelCompleted ? 'MODEL_PROCESSING_COMPLETED' as const : 'MODEL_PROCESSING_PENDING' as const,
     accounting: settled ? 'BUDGET_SETTLEMENT_COMPLETED' as const : 'ACCOUNTING_UNCERTAIN' as const,
     snapshotKind: 'OBSERVATION_AT_QUERY_TIME' as const, ledger,
@@ -187,6 +203,8 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
     throw new RuntimeInvocationPreDispatchError(record.input.identity, code)
   }
   const fetchBounded: typeof fetch = async (url, init) => {
+    const transport = record.transport
+    transport.localWait = 'PENDING'
     const controller = new AbortController()
     const abort = () => controller.abort()
     const taskSignal = record.controller.signal
@@ -212,18 +230,21 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
       } catch (error) { preDispatchFailure(error instanceof ResponseGuardError ? error.code : 'LIVE_A_REQUEST_REJECTED') }
       record.state = 'CONSUMED'
       record.physicalSends++
-      const pending = record.dependencies.dispatchFetch(URL_FIXED, { method: 'POST', body: init!.body,
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${credential!}` }, redirect: 'error', signal: controller.signal })
-      // Observe late headers/rejections even if cancellation wins before the await is installed.
-      void pending.then(received => {
-        if (controller.signal.aborted) cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve())
-      }, () => undefined)
+      transport.underlyingFetch = 'PENDING'
+      let pending: Promise<Response>
+      try {
+        pending = record.dependencies.dispatchFetch(URL_FIXED, { method: 'POST', body: init!.body,
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${credential!}` }, redirect: 'error', signal: controller.signal })
+      } catch (error) { transport.underlyingFetch = 'THREW_SYNCHRONOUSLY'; throw error }
+      // Fulfillment means headers are available, not body completion or remote termination.
+      observeFetchSettlement(pending, transport, controller.signal)
       response = await abortable(controller.signal, async () => {
         const received = await pending
         if (controller.signal.aborted) { cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve()); controller.signal.throwIfAborted() }
         return received
       })
       requireCondition(response.ok && !response.redirected, 'PROVIDER_HTTP_FAILURE')
+      transport.responseBody = 'PENDING'
       const bytes = await readLimitedBody(response, controller.signal, () => check(record))
       let data: Record<string, unknown>
       try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown> }
@@ -233,15 +254,25 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
       controller.signal.throwIfAborted(); check(record)
       const headers = new Headers(response.headers)
       headers.delete('content-length'); headers.delete('content-encoding')
-      return new Response(bytes, { status: response.status, statusText: response.statusText, headers })
+      const boundedResponse = new Response(bytes, { status: response.status, statusText: response.statusText, headers })
+      // Includes bounded reading, UTF-8/JSON and raw protocol validation, before Adapter parsing.
+      transport.responseBody = 'SUCCEEDED'
+      return boundedResponse
     } catch (error) {
+      if (transport.responseBody === 'PENDING') {
+        transport.responseBody = 'FAILED'
+        transport.bodyFailure = record.code === 'TASK_CANCELLED' || record.code === 'TASK_DEADLINE_EXCEEDED'
+          || record.code === 'AUTHORIZATION_REVOKED' ? record.code
+          : init?.signal?.aborted ? 'HTTP_TIMEOUT'
+            : error instanceof ResponseGuardError && error.code === 'RAW_RESPONSE_TOO_LARGE' ? 'SIZE_LIMIT_EXCEEDED' : 'PROCESSING_FAILED'
+      }
       controller.abort()
       if (response?.body && !response.body.locked) cancelWithoutWaiting(() => response!.body!.cancel())
       if (error instanceof RuntimeInvocationPreDispatchError && record.physicalSends === 0) throw error
       failure = record.code ?? (error instanceof ResponseGuardError ? error.code : init?.signal?.aborted ? 'HTTP_TIMEOUT' : 'LIVE_A_TRANSPORT_FAILED')
       throw new ResponseGuardError(failure)
     } finally {
-      record.transportCompleted = true
+      transport.localWait = 'LOCAL_WAIT_FINISHED'
       init?.signal?.removeEventListener('abort', abort)
       taskSignal.removeEventListener('abort', abort)
     }

@@ -180,7 +180,9 @@ test('payload: explicit nonstreaming, fixed model/output, no tools, same Runtime
   assert.deepEqual(body.tools, []); assert.equal(new Headers(init!.headers).get('authorization'), `Bearer ${SENTINEL}`)
   assert.ok(Object.isFrozen(f.capability)); assert.ok(!JSON.stringify(f.capability).includes(SENTINEL))
   const o = result.observation!, reservation = modelReservation(o)
-  assert.equal(o.accounting, 'BUDGET_SETTLEMENT_COMPLETED'); assert.equal(o.transport, 'TRANSPORT_COMPLETED')
+  assert.deepEqual(o.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+    responseBody: 'SUCCEEDED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(o.accounting, 'BUDGET_SETTLEMENT_COMPLETED'); assert.equal(o.transport.localWait, 'LOCAL_WAIT_FINISHED')
   assert.equal(o.model, 'MODEL_PROCESSING_COMPLETED'); assert.equal(o.ledger.consumed.turns, 1)
   assert.equal(o.ledger.consumed.provider_attempts, 1); assert.equal(reservation.accounting_quality, 'ACTUAL')
   assert.equal(o.reservationIds[0], reservation.reservation_id); assert.equal(o.physicalAttemptIds.length, 1)
@@ -381,17 +383,22 @@ test('accounting: transport completion is not a settlement barrier; bounded unce
   const running = runLiveAOneShot({ ...f.input, signal: cancel.signal })
   await entered.promise
   const pending = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
-  assert.equal(pending.transport, 'TRANSPORT_COMPLETED'); assert.equal(pending.model, 'MODEL_PROCESSING_PENDING')
+  assert.equal(pending.transport.localWait, 'LOCAL_WAIT_FINISHED'); assert.equal(pending.model, 'MODEL_PROCESSING_PENDING')
+  assert.equal(pending.transport.underlyingFetch, 'FULFILLED'); assert.equal(pending.transport.responseBody, 'SUCCEEDED')
+  assert.equal(pending.transport.remote, 'REMOTE_COMPLETION_UNKNOWN')
   assert.equal(pending.accounting, 'ACCOUNTING_UNCERTAIN'); assert.equal(modelReservation(pending).state, 'RESERVED')
   cancel.abort()
   for (let i = 0; i < 15; i++) await Promise.resolve()
   context.mock.timers.tick(100)
   const result = await running
   assert.equal(result.status, 'FAILED'); assert.equal(result.observation!.accounting, 'ACCOUNTING_UNCERTAIN')
+  assert.deepEqual(result.observation!.transport, pending.transport)
   release.resolve()
   for (let i = 0; i < 80; i++) await Promise.resolve()
   const settled = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
   assert.equal(settled.accounting, 'BUDGET_SETTLEMENT_COMPLETED'); assert.equal(settled.ledger.consumed.provider_attempts, 1)
+  assert.deepEqual(settled.transport, pending.transport)
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
   assert.equal(modelReservation(settled).accounting_quality, 'ACTUAL')
   assert.deepEqual((await f.host.query(f.identity.taskId, f.identity.runId, f.capability)).ledger, settled.ledger)
   assert.equal(result.observation!.accounting, 'ACCOUNTING_UNCERTAIN'); assert.equal(f.calls.length, 1)
@@ -412,4 +419,230 @@ test('composition: production creates only Supervisor, with no Ark, input, Hando
   function visit(node: ts.Node) { if (ts.isNewExpression(node)) constructors.push(node.expression.getText(tree)); ts.forEachChild(node, visit) }
   visit(tree)
   assert.ok(!constructors.some(name => /Executor|Compatible|Pinned|File|Handoff|Checkpoint|ToolRegistry/.test(name)))
+})
+
+test('observation: local cancellation finishes waiting while the original Fetch never settles', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const entered = deferred<void>(), cancel = new AbortController()
+  let underlyingSettled = false
+  const originalFetch = new Promise<Response>(() => {})
+  void originalFetch.then(() => { underlyingSettled = true }, () => { underlyingSettled = true })
+  const f = setup(() => { entered.resolve(); return originalFetch })
+  const running = runLiveAOneShot({ ...f.input, signal: cancel.signal })
+  await entered.promise
+  cancel.abort()
+  const result = await running
+  assert.equal(result.status, 'FAILED')
+  assert.equal(underlyingSettled, false)
+  assert.deepEqual(result.observation!.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'PENDING',
+    responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(result.observation!.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(result.observation!).accounting_quality, 'ESTIMATED')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
+})
+
+for (const outcome of ['resolve', 'reject'] as const) test(`observation: late Fetch ${outcome} changes only a later host observation`, async context => {
+  const entered = deferred<void>(), late = deferred<Response>(), cancel = new AbortController()
+  let parsed = 0, plans = 0, cancelled = 0
+  const originalText = Response.prototype.text, originalPlan = SupervisorPlanningService.prototype.createPlan
+  context.mock.method(Response.prototype, 'text', function (this: Response) { parsed++; return originalText.call(this) })
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', function (this: SupervisorPlanningService, input: Parameters<SupervisorPlanningService['createPlan']>[0]) {
+    plans++; return originalPlan.call(this, input)
+  })
+  const f = setup(() => { entered.resolve(); return late.promise })
+  const running = runLiveAOneShot({ ...f.input, signal: cancel.signal })
+  await entered.promise
+  cancel.abort()
+  const result = await running, snapshot = result.observation!
+  assert.equal(snapshot.transport.underlyingFetch, 'PENDING')
+  assert.equal(snapshot.transport.localWait, 'LOCAL_WAIT_FINISHED')
+  assert.equal(snapshot.transport.responseBody, 'NOT_STARTED')
+  assert.equal(snapshot.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(snapshot).accounting_quality, 'ESTIMATED')
+  if (outcome === 'resolve') late.resolve(new Response(new ReadableStream({ cancel() { cancelled++ } })))
+  else late.reject(new Error(`authorization: ${SENTINEL}; private response body`))
+  // An event-loop turn also exposes any unhandled late rejection to node:test.
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const later = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
+  assert.equal(later.transport.underlyingFetch, outcome === 'resolve' ? 'FULFILLED' : 'REJECTED')
+  assert.equal(later.transport.responseBody, 'NOT_STARTED')
+  assert.equal(later.transport.localWait, 'LOCAL_WAIT_FINISHED')
+  assert.equal(later.transport.remote, 'REMOTE_COMPLETION_UNKNOWN')
+  assert.equal(snapshot.transport.underlyingFetch, 'PENDING')
+  assert.ok(Object.isFrozen(snapshot.transport))
+  assert.deepEqual(later.ledger, snapshot.ledger)
+  assert.deepEqual(later.traceEventIds, snapshot.traceEventIds)
+  assert.equal(result.status, 'FAILED'); assert.equal(result.planningValidated, false)
+  assert.equal(parsed, 0); assert.equal(plans, 1)
+  if (outcome === 'resolve') assert.ok(cancelled >= 1)
+  assert.ok(!JSON.stringify(later).includes(SENTINEL))
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
+  assert.equal((await runLiveAOneShot(f.input)).code, 'NETWORK_DISABLED')
+  assert.equal(f.calls.length, 1)
+})
+
+test('observation: fulfilled headers and pending body remain distinct until raw validation succeeds', async () => {
+  const reading = deferred<void>(), release = deferred<void>()
+  const f = setup(async (_url, init) => new Response(new ReadableStream<Uint8Array>({ async pull(controller) {
+    reading.resolve(); await release.promise
+    controller.enqueue(new TextEncoder().encode(JSON.stringify(responseBody(init)))); controller.close()
+  } }, { highWaterMark: 0 })))
+  const running = runLiveAOneShot(f.input)
+  await reading.promise
+  const before = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
+  assert.deepEqual(before.transport, { localWait: 'PENDING', underlyingFetch: 'FULFILLED',
+    responseBody: 'PENDING', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(before.accounting, 'ACCOUNTING_UNCERTAIN')
+  assert.equal(modelReservation(before).state, 'RESERVED')
+  release.resolve()
+  const result = await running, after = result.observation!
+  assert.equal(result.status, 'COMPLETED')
+  assert.deepEqual(after.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+    responseBody: 'SUCCEEDED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(after.model, 'MODEL_PROCESSING_COMPLETED')
+  assert.equal(after.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(after).accounting_quality, 'ACTUAL')
+  assert.equal(before.transport.responseBody, 'PENDING'); assert.equal(before.transport.localWait, 'PENDING')
+  assert.equal(f.calls.length, 1); assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
+})
+
+for (const stop of ['cancel', 'http', 'deadline', 'revoke'] as const) test(`observation: ${stop} stops a pending body without conflating headers and body`, async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const reading = deferred<void>(), cancel = new AbortController()
+  let cancelled = 0
+  const f = setup(async () => new Response(new ReadableStream<Uint8Array>({
+    pull() { reading.resolve() }, cancel() { cancelled++; return new Promise<void>(() => {}) },
+  }, { highWaterMark: 0 })))
+  if (stop === 'deadline') context.mock.timers.tick(161000)
+  const running = runLiveAOneShot({ ...f.input, signal: cancel.signal })
+  await reading.promise
+  const pending = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
+  assert.equal(pending.transport.localWait, 'PENDING'); assert.equal(pending.transport.underlyingFetch, 'FULFILLED')
+  assert.equal(pending.transport.responseBody, 'PENDING'); assert.equal(pending.accounting, 'ACCOUNTING_UNCERTAIN')
+  if (stop === 'cancel') cancel.abort()
+  else if (stop === 'revoke') f.host.revoke(f.capability)
+  else context.mock.timers.tick(stop === 'deadline' ? 19000 : 20000)
+  const result = await running, observed = result.observation!
+  assert.equal(result.status, 'FAILED')
+  assert.equal(observed.transport.localWait, 'LOCAL_WAIT_FINISHED')
+  assert.equal(observed.transport.underlyingFetch, 'FULFILLED')
+  assert.equal(observed.transport.responseBody, 'FAILED')
+  assert.equal(observed.transport.bodyFailure, stop === 'cancel' ? 'TASK_CANCELLED' : stop === 'http' ? 'HTTP_TIMEOUT'
+    : stop === 'deadline' ? 'TASK_DEADLINE_EXCEEDED' : 'AUTHORIZATION_REVOKED')
+  assert.equal(observed.transport.remote, 'REMOTE_COMPLETION_UNKNOWN')
+  assert.equal(observed.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(observed).accounting_quality, 'ESTIMATED')
+  assert.equal(observed.ledger.consumed.provider_attempts, 1)
+  assert.equal(cancelled, 1); assert.equal(f.calls[0].init!.signal!.aborted, true)
+  assert.equal(pending.transport.responseBody, 'PENDING')
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
+  assert.equal((await runLiveAOneShot(f.input)).code, 'NETWORK_DISABLED'); assert.equal(f.calls.length, 1)
+})
+
+for (const outcome of ['reject', 'throw'] as const) test(`observation: Fetch ${outcome} preserves one-shot accounting without inventing a response body`, async () => {
+  let calls = 0
+  const host = createTrustedLiveAHost({ credentialResolver: () => SENTINEL, dispatchFetch: () => {
+    calls++
+    if (outcome === 'throw') throw new Error(SENTINEL)
+    return Promise.reject(new Error(SENTINEL))
+  } })
+  const id = { taskId: `task-${randomUUID()}`, runId: `run-${randomUUID()}`, userAuthorizationId: `auth-${randomUUID()}` }
+  const capability = host.issue(id), input = { taskId: id.taskId, runId: id.runId, capability }
+  const result = await runLiveAOneShot(input), observed = result.observation!
+  assert.equal(result.status, 'FAILED')
+  assert.deepEqual(observed.transport, { localWait: 'LOCAL_WAIT_FINISHED',
+    underlyingFetch: outcome === 'throw' ? 'THREW_SYNCHRONOUSLY' : 'REJECTED', responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(observed.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(observed).accounting_quality, 'ESTIMATED')
+  assert.equal(observed.ledger.consumed.provider_attempts, 1)
+  assert.ok(!JSON.stringify(result).includes(SENTINEL))
+  assert.equal(host.inspect(capability).state, 'CONSUMED')
+  assert.equal((await runLiveAOneShot(input)).code, 'NETWORK_DISABLED'); assert.equal(calls, 1)
+})
+
+for (const fault of ['size', 'utf8', 'json', 'usage'] as const) test(`observation: ${fault} fails raw body processing after Fetch fulfillment`, async () => {
+  const f = setup(async (_url, init) => {
+    if (fault === 'size') return new Response(new Uint8Array(65537))
+    if (fault === 'utf8') return new Response(new Uint8Array([0xff]))
+    if (fault === 'json') return new Response('{')
+    const body = responseBody(init); delete body.usage; return json(body)
+  })
+  const result = await runLiveAOneShot(f.input), observed = result.observation!
+  assert.equal(result.status, 'FAILED')
+  assert.deepEqual(observed.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+    responseBody: 'FAILED', bodyFailure: fault === 'size' ? 'SIZE_LIMIT_EXCEEDED' : 'PROCESSING_FAILED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(observed.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(observed).accounting_quality, 'ESTIMATED')
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED')
+  assert.equal((await runLiveAOneShot(f.input)).code, 'NETWORK_DISABLED'); assert.equal(f.calls.length, 1)
+})
+
+test('observation: an issued but unstarted task does not claim a Fetch or local wait', async () => {
+  const f = setup(), observed = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
+  assert.deepEqual(observed.transport, { localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED',
+    responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(observed.accounting, 'ACCOUNTING_UNCERTAIN'); assert.equal(observed.physicalSends, 0)
+  assert.equal(f.host.inspect(f.capability).state, 'UNUSED'); assert.equal(f.refs.length, 0)
+  f.host.revoke(f.capability)
+})
+
+for (const fault of ['credential', 'destination'] as const) test(`observation: unsent ${fault} failure cannot claim underlying settlement`, async context => {
+  if (fault === 'destination') tamperTransport(context, (_url, init) => ['https://other.invalid/v1/responses', init])
+  const f = setup(undefined, () => fault === 'credential' ? undefined : SENTINEL)
+  const result = await runLiveAOneShot(f.input), observed = result.observation!
+  assert.equal(result.status, 'BLOCKED'); assert.equal(f.calls.length, 0)
+  assert.deepEqual(observed.transport, { localWait: fault === 'credential' ? 'NOT_STARTED' : 'LOCAL_WAIT_FINISHED',
+    underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
+  assert.equal(modelReservation(observed).state, 'RELEASED')
+  assert.equal(observed.ledger.consumed.provider_attempts, 0)
+  assert.equal(f.host.inspect(f.capability).state, 'REVOKED')
+})
+
+test('observation: a late historical Fetch update cannot contaminate a different Task or Run', async () => {
+  const entered = deferred<void>(), late = deferred<Response>(), cancel = new AbortController()
+  const first = setup(() => { entered.resolve(); return late.promise }), other = setup()
+  const running = runLiveAOneShot({ ...first.input, signal: cancel.signal })
+  await entered.promise; cancel.abort()
+  const stopped = await running, completed = await runLiveAOneShot(other.input)
+  late.reject(new Error(SENTINEL))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const firstNow = await first.host.query(first.identity.taskId, first.identity.runId, first.capability)
+  const otherNow = await other.host.query(other.identity.taskId, other.identity.runId, other.capability)
+  assert.equal(firstNow.transport.underlyingFetch, 'REJECTED')
+  assert.equal(stopped.observation!.transport.underlyingFetch, 'PENDING')
+  assert.deepEqual(otherNow.transport, completed.observation!.transport)
+  assert.equal(otherNow.transport.responseBody, 'SUCCEEDED')
+  assert.notEqual(firstNow.ledgerId, otherNow.ledgerId)
+  assert.equal(first.host.inspect(first.capability).state, 'CONSUMED'); assert.equal(other.host.inspect(other.capability).state, 'CONSUMED')
+  assert.equal(first.calls.length, 1); assert.equal(other.calls.length, 1)
+})
+
+test('observation: pending Fetch and paused estimated Commit remain independently queryable after bounded return', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const entered = deferred<void>(), committing = deferred<void>(), release = deferred<void>(), cancel = new AbortController()
+  const original = BudgetManager.prototype.commit
+  context.mock.method(BudgetManager.prototype, 'commit', async function (this: BudgetManager, ...args: Parameters<BudgetManager['commit']>) {
+    committing.resolve(); await release.promise; return original.apply(this, args)
+  })
+  const f = setup(() => { entered.resolve(); return new Promise<Response>(() => {}) })
+  const running = runLiveAOneShot({ ...f.input, signal: cancel.signal })
+  await entered.promise; cancel.abort(); await committing.promise
+  for (let i = 0; i < 15; i++) await Promise.resolve()
+  context.mock.timers.tick(100)
+  const result = await running, snapshot = result.observation!
+  assert.equal(snapshot.transport.localWait, 'LOCAL_WAIT_FINISHED'); assert.equal(snapshot.transport.underlyingFetch, 'PENDING')
+  assert.equal(snapshot.transport.responseBody, 'NOT_STARTED'); assert.equal(snapshot.accounting, 'ACCOUNTING_UNCERTAIN')
+  assert.equal(modelReservation(snapshot).state, 'RESERVED')
+  release.resolve()
+  for (let i = 0; i < 80; i++) await Promise.resolve()
+  const settled = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
+  assert.equal(settled.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.equal(modelReservation(settled).accounting_quality, 'ESTIMATED')
+  assert.equal(settled.ledger.consumed.provider_attempts, 1)
+  assert.deepEqual(settled.transport, snapshot.transport)
+  assert.equal(settled.transport.remote, 'REMOTE_COMPLETION_UNKNOWN')
+  assert.equal(snapshot.accounting, 'ACCOUNTING_UNCERTAIN')
+  assert.deepEqual((await f.host.query(f.identity.taskId, f.identity.runId, f.capability)).ledger, settled.ledger)
+  assert.equal(f.host.inspect(f.capability).state, 'CONSUMED'); assert.equal(f.calls.length, 1)
 })
