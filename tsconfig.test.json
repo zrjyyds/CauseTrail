@@ -1,0 +1,29 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "lib": [
+      "ES2022",
+      "ES2023.Array",
+      "DOM"
+    ],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": false
+  },
+  "include": [
+    "test/runtime-*.test.ts",
+    "test/openai-*-provider.test.ts",
+    "test/legacy-model-adapter-provider*.test.ts",
+    "test/provider-failure-injection*.test.ts",
+    "test/provider-observability*.test.ts",
+    "test/supervisor-*-service*.test.ts",
+    "test/supervisor-handoff-bridge*.test.ts",
+    "test/executor-single-step-bridge*.test.ts",
+    "test/checkpoint-*.test.ts",
+    "test/semantic-review-control-adoption*.test.ts",
+    "test/execution-*.test.ts",
+    "test/authorization-revocation-race*.test.ts",
+    "test/physical-http-retry-budget*.test.ts"
+  ]
+}

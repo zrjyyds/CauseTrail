@@ -1,3 +1,5 @@
+import { withPhysicalAttemptBudget, PhysicalAttemptAdmissionError, type PhysicalAttemptPermit } from './physical-attempt-budget.js'
+import { BudgetExceeded } from './budget-types.js'
 import type { ToolContext, ToolRegistry, ToolResult } from '../../tool.js'
 import type {
   AgentStep,
@@ -11,7 +13,9 @@ import type { AgentIdentity } from '../identity.js'
 import type { WorkloadAdmissionGuard } from '../durable-state/process-lifecycle.js'
 import {
   RuntimeInvocationDispatchError,
+  RuntimeInvocationAmbiguousError,
   RuntimeInvocationLifecycle,
+  assertRuntimeExecutionDispatch,
   assertRuntimeInvocationIdentityMatchesAgentContext,
   createRuntimeInvocationIdentity,
   type RuntimeInvocationIdentity,
@@ -83,8 +87,8 @@ function actualModelUsage(
 }
 
 /**
- * Accounts only the logical `ModelAdapter.next` boundary visible to Runtime.
- * Physical attempts are used when the Provider reports them; cost stays unmeasured.
+ * Reserves the logical request's first physical Attempt; additional HTTP dispatches
+ * acquire separate Attempt reservations through the invocation-local budget scope.
  */
 export class BudgetedModelAdapter implements ModelAdapter {
   constructor(
@@ -130,12 +134,46 @@ export class BudgetedModelAdapter implements ModelAdapter {
     lifecycle.markReserved(operationId, reservation.reservation_id)
     lifecycle.markDispatching()
 
+    let observedPhysicalBudget = false
+    let physicalSent = 0
+    let prepaidClaimed = false
+    const admitPhysical = async (): Promise<PhysicalAttemptPermit> => {
+      observedPhysicalBudget = true
+      let retryReservation: string | undefined
+      if (prepaidClaimed) {
+        try {
+          const extra = await this.budget.reserve({ operation_id: this.sequence.next('PROVIDER_RETRY'), kind: 'PROVIDER_RETRY' }, { provider_attempts: 1 })
+          if (!extra.acquired) throw new PhysicalAttemptAdmissionError('PHYSICAL_ATTEMPT_RECONCILIATION_REQUIRED')
+          retryReservation = extra.reservation.reservation_id
+        } catch (error) {
+          if (error instanceof BudgetExceeded) throw new PhysicalAttemptAdmissionError('REQUEST_BUDGET_EXCEEDED')
+          throw error
+        }
+      }
+      prepaidClaimed = true
+      let started = false
+      return Object.freeze({
+        reservationId: retryReservation ?? reservation.reservation_id,
+        start: () => { started = true; physicalSent++ },
+        finish: async (unsent: boolean) => {
+          if (started && unsent) physicalSent--
+          if (retryReservation) {
+            if (unsent) await this.budget.release(retryReservation, 'physical retry was not dispatched')
+            else await this.budget.commit(retryReservation, { provider_attempts: 1 }, 'ACTUAL')
+          }
+        },
+      })
+    }
+    const logicalAttempts = () => observedPhysicalBudget ? Math.min(physicalSent, 1) : undefined
     let step: AgentStep
     try {
-      step = await this.base.next(messages, options)
-    } catch (error) {
-      if (error instanceof RuntimeInvocationDispatchError) {
-        assertRuntimeInvocationIdentityMatchesAgentContext(
+      assertRuntimeExecutionDispatch()
+      step = await withPhysicalAttemptBudget(admitPhysical, () => this.base.next(messages, options))
+    } catch (caught) {
+      const error = caught instanceof RuntimeInvocationDispatchError && physicalSent > 0 ? new RuntimeInvocationAmbiguousError(
+        this.invocationIdentity, 'A physical retry was refused after earlier dispatched work', { cause: caught }) : caught
+      if (error instanceof RuntimeInvocationDispatchError || (observedPhysicalBudget && physicalSent === 0)) {
+        if (error instanceof RuntimeInvocationDispatchError) assertRuntimeInvocationIdentityMatchesAgentContext(
           error.invocation_identity,
           this.budget.contextIdentity,
         )
@@ -161,9 +199,10 @@ export class BudgetedModelAdapter implements ModelAdapter {
         reservation.reservation_id,
         {
           ...reservation.estimate,
-          ...(error instanceof ProviderError && error.telemetry ? {
-            provider_attempts: error.telemetry.physical_attempts.length,
-          } : {}),
+          input_tokens: inputTokens * Math.max(physicalSent, 1),
+          output_tokens: (estimate.output_tokens ?? 0) * Math.max(physicalSent, 1),
+          ...(logicalAttempts() !== undefined ? { provider_attempts: logicalAttempts() }
+            : error instanceof ProviderError && error.telemetry ? { provider_attempts: error.telemetry.physical_attempts.length } : {}),
         },
         'ESTIMATED',
       )
@@ -172,6 +211,15 @@ export class BudgetedModelAdapter implements ModelAdapter {
     }
 
     const actual = actualModelUsage(step, inputTokens)
+    // Final successful usage does not measure earlier failed HTTP attempts.
+    const reportedAttempts = observedPhysicalBudget ? physicalSent : step.provider_telemetry?.physical_attempts.length ?? 1
+    if (reportedAttempts > 1) {
+      actual.usage = { ...actual.usage,
+        input_tokens: (actual.usage.input_tokens ?? 0) + inputTokens * (reportedAttempts - 1),
+        output_tokens: (actual.usage.output_tokens ?? 0) + (estimate.output_tokens ?? 0) * (reportedAttempts - 1) }
+      actual.quality = 'ESTIMATED'
+    }
+    if (logicalAttempts() !== undefined) actual.usage = { ...actual.usage, provider_attempts: logicalAttempts() }
     await this.budget.commit(
       reservation.reservation_id,
       actual.usage,
@@ -188,6 +236,7 @@ export function createBudgetedToolRegistry(input: {
   budget: BudgetManager
   sequence: BudgetOperationSequence
   workloadGuard?: WorkloadAdmissionGuard
+  executionGuard?: (operation: string) => void
 }): ToolRegistry {
   return new Proxy(input.base, {
     get(target, property, receiver) {
@@ -210,6 +259,7 @@ export function createBudgetedToolRegistry(input: {
         const reservation = receipt.reservation
         let dispatched = false
         try {
+          input.executionGuard?.('tool dispatch')
           dispatched = true
           const result = await target.execute(toolName, toolInput, context)
           await input.budget.commit(

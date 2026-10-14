@@ -9,6 +9,7 @@ import type {
 import type { ToolRegistry } from '../../tool.js'
 import {
   createRuntimeInvocationIdentity,
+  assertRuntimeExecutionDispatch,
   type RuntimeInvocationIdentity,
 } from '../context/index.js'
 import {
@@ -189,6 +190,7 @@ export class ExplicitModelRouter implements ModelRouter {
   async execute(request: RoutedModelRequest): Promise<AgentStep> {
     const selected = this.select(request.route)
     this.assertRequestCapabilities(selected, request.tools ?? [], false)
+    assertRuntimeExecutionDispatch()
     return selected.provider.request(this.providerRequest(
       selected,
       request.messages,
@@ -201,6 +203,7 @@ export class ExplicitModelRouter implements ModelRouter {
   stream(request: RoutedModelRequest): AsyncIterable<ModelStreamEvent> {
     const selected = this.select(request.route)
     this.assertRequestCapabilities(selected, request.tools ?? [], true)
+    assertRuntimeExecutionDispatch()
     return selected.provider.stream(this.providerRequest(
       selected,
       request.messages,

@@ -1,10 +1,12 @@
 import { runAgentTurn } from '../agent-loop.js'
-import type { ChatMessage, ModelAdapter } from '../types.js'
+import type { AgentStep, ChatMessage, ModelAdapter } from '../types.js'
 import type { AgentContext } from './agent-context.js'
 import type { WorkloadAdmissionGuard } from './durable-state/process-lifecycle.js'
 import {
   assertRuntimeInvocationIdentityMatchesAgentContext,
   runtimeInvocationIdentityFromAgentContext,
+  RuntimeInvocationPreDispatchError,
+  withRuntimeExecutionDispatchGuard,
   type RuntimeInvocationIdentity,
 } from './context/index.js'
 import {
@@ -43,6 +45,12 @@ export type AgentTurnArguments = Parameters<typeof runAgentTurn>[0]
 export type AgentRuntimeTurnOptions = Readonly<{
   /** Stable caller-owned ID is required when replay must be idempotent. */
   operation_id?: string
+  /** Trusted control gates, unlike fail-open telemetry observers. */
+  before_model_request?: () => void | Promise<void>
+  /** Synchronous trusted source check propagated through budget waits to actual dispatch. */
+  execution_authorization?: () => void
+  /** Runs after existing Budget settlement and before any model-directed tool execution. */
+  validate_model_step?: (step: AgentStep) => void | Promise<void>
 }>
 
 export type RoutedAgentTurnArguments = Omit<AgentTurnArguments, 'model'>
@@ -183,9 +191,10 @@ export class AgentRuntime {
       const kernelArgs = await this.withBudget(args, options)
       const messages = await this.kernel(this.context, {
         ...kernelArgs,
-        model: this.guardModel(kernelArgs.model),
+        model: this.guardModel(kernelArgs.model, options),
         observer,
       })
+      this.executionGuard?.('agent turn completion')
       await this.safeRootTrace({
         event_type: 'RUN_COMPLETED',
         status: 'SUCCEEDED',
@@ -226,10 +235,12 @@ export class AgentRuntime {
     }
   }
 
-  private guardModel(model: ModelAdapter): ModelAdapter {
+  private guardModel(model: ModelAdapter, options: AgentRuntimeTurnOptions): ModelAdapter {
     const guard = this.executionGuard
+    const invocationIdentity = this.invocationIdentity
     const workloadGuard = this.workloadGuard
-    if (guard === undefined && workloadGuard === undefined) return model
+    if (guard === undefined && workloadGuard === undefined
+      && !options.before_model_request && !options.execution_authorization && !options.validate_model_step) return model
     // Preserve model identity symbols and provider bindings on the adapter.
     return new Proxy(model, {
       get(target, property) {
@@ -237,7 +248,20 @@ export class AgentRuntime {
           return async (...args: Parameters<ModelAdapter['next']>) => {
             guard?.('model request')
             await workloadGuard?.assertProviderDispatch()
-            return target.next(...args)
+            await options.before_model_request?.()
+            guard?.('model request')
+            const assertDispatch = () => {
+              try { guard?.('model dispatch'); options.execution_authorization?.() } catch (error) {
+                throw new RuntimeInvocationPreDispatchError(invocationIdentity,
+                  error instanceof Error ? error.message : 'Execution lifecycle no longer permits dispatch')
+              }
+            }
+            assertDispatch()
+            const step = await withRuntimeExecutionDispatchGuard(assertDispatch, () => target.next(...args))
+            await options.validate_model_step?.(step)
+            guard?.('model response')
+            options.execution_authorization?.()
+            return step
           }
         }
         return Reflect.get(target, property, target)
@@ -275,12 +299,14 @@ export class AgentRuntime {
           budget: this.budget as BudgetManager,
           sequence,
           workloadGuard: this.workloadGuard,
+          executionGuard: this.executionGuard,
         }))
       : createBudgetedToolRegistry({
           base: args.tools,
           budget: this.budget,
           sequence,
           workloadGuard: this.workloadGuard,
+          executionGuard: this.executionGuard,
         })
 
     return {

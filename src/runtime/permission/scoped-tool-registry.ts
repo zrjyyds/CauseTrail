@@ -1,3 +1,4 @@
+import { assertRuntimeExecutionDispatch } from '../context/runtime-invocation-lifecycle.js'
 import type { McpServerSummary } from '../../mcp.js'
 import type { SkillSummary } from '../../skills.js'
 import {
@@ -85,6 +86,7 @@ function snapshotDefinition(
     inputSchema: cloneAndFreezeJson(definition.inputSchema) as Record<string, unknown>,
     ...(guard === undefined ? {} : {
       run: async (input: unknown, context: ToolContext) => {
+        assertRuntimeExecutionDispatch()
         guard('tool body')
         return definition.run(input, context)
       },

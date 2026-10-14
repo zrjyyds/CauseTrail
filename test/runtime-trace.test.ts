@@ -374,9 +374,11 @@ describe('Phase 9.2.2 Runtime trace dual write', () => {
     })
     await trace.flush()
 
-    assert.equal(messages.at(-1)?.role, 'assistant')
+    const lastMessage = messages.at(-1)
+    assert.equal(lastMessage?.role, 'assistant')
+    assert.ok(lastMessage && lastMessage.role === 'assistant')
     assert.equal(
-      messages.at(-1)?.role === 'assistant' ? messages.at(-1)?.content : '',
+      lastMessage.content,
       'survived trace failure',
     )
     assert.ok(legacyEvents.some(event => event.event_type === 'model_response'))

@@ -73,6 +73,8 @@ export {
   createEnvironmentCredentialResolver,
   requireProviderCredential,
   OpenAICompatibleProvider,
+  OpenAIResponsesProvider,
+  createOpenAIResponsesProvider,
   createOpenAICompatibleProvider,
   createOpenAICompatibleProviderFromRegistry,
   ProviderRegistry,
@@ -117,4 +119,5 @@ export type {
   ProviderErrorOptions,
   ProviderCredentialResolver,
   OpenAICompatibleProviderOptions,
+  OpenAIResponsesProviderOptions,
 } from './provider/index.js'

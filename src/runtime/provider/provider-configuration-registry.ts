@@ -15,6 +15,7 @@ import {
 
 export const ProviderConfigurationTypeSchema = z.enum([
   'openai-compatible',
+  'openai-responses',
   'anthropic',
   'custom',
 ])

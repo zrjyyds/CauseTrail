@@ -22,11 +22,10 @@ import {
   createProviderModelIdentity,
   runtimeInvocationIdentityFromAgentContext,
   type ProviderModelRequest,
-  type ModelAdapter,
-  type ModelIdentity,
+  type ProviderModelIdentity,
 } from '../src/runtime/index.js'
 import { ToolRegistry, type ToolDefinition } from '../src/tool.js'
-import type { AgentStep, ChatMessage, ModelRequestOptions } from '../src/types.js'
+import type { AgentStep, ChatMessage, ModelRequestOptions, ModelAdapter } from '../src/types.js'
 
 const model = createProviderModelIdentity({
   provider_id: 'legacy-test-provider',
@@ -79,10 +78,10 @@ function request(
 class RecordingAdapter implements ModelAdapter {
   readonly messages: ChatMessage[] = []
   readonly toolNames: string[] = []
-  readonly models: ModelIdentity[] = []
+  readonly models: ProviderModelIdentity[] = []
 
   constructor(
-    private readonly input: { model: ModelIdentity; tools: ToolRegistry },
+    private readonly input: { model: ProviderModelIdentity; tools: ToolRegistry },
     private readonly response: AgentStep = {
       type: 'assistant',
       content: 'compatibility response',
@@ -102,7 +101,7 @@ class RecordingAdapter implements ModelAdapter {
 }
 
 function provider(
-  createAdapter: (input: { model: ModelIdentity; tools: ToolRegistry }) => ModelAdapter,
+  createAdapter: (input: { model: ProviderModelIdentity; tools: ToolRegistry }) => ModelAdapter,
 ): LegacyModelAdapterProvider {
   return new LegacyModelAdapterProvider({ metadata: metadata(), createAdapter })
 }
@@ -323,6 +322,8 @@ describe('Phase 9.3.1 Legacy ModelAdapter compatibility provider', () => {
     assert.deepEqual(visibleTools, ['read_file'])
     assert.equal(adapterCalls, 2)
     assert.equal(messages.at(-1)?.role, 'assistant')
-    assert.equal(messages.at(-1)?.content, 'done')
+    const lastMessage = messages.at(-1)
+    assert.ok(lastMessage && lastMessage.role === 'assistant')
+    assert.equal(lastMessage.content, 'done')
   })
 })

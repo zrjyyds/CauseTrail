@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "check": "tsc --noEmit",
+    "check:tests": "tsc --project tsconfig.test.json",
     "lint": "eslint src scripts test",
     "test": "node test/run-tests.mjs",
     "install-local": "tsx src/install.ts",

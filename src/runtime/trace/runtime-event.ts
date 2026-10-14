@@ -207,6 +207,7 @@ const ProviderTelemetrySchema = z.object({
   logical_request_id: IdentifierSchema,
   physical_attempts: z.array(z.object({
     physical_attempt_id: IdentifierSchema,
+    budget_reservation_id: IdentifierSchema.optional(),
     attempt_number: z.number().int().positive(),
     started_at: z.string().datetime(),
     completed_at: z.string().datetime().optional(),

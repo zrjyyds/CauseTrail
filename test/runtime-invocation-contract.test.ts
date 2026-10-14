@@ -137,7 +137,7 @@ function scopedTools(
 }
 
 class AmbiguousFailureProvider extends MockModelProvider {
-  override async request(request: Parameters<MockModelProvider['request']>[0]) {
+  override async request(request: Parameters<MockModelProvider['request']>[0]): Promise<AgentStep> {
     await super.request(request)
     throw new Error('provider outcome is unknown')
   }

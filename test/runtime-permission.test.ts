@@ -54,7 +54,7 @@ const READ_ONLY = Object.freeze(['grep_files', 'list_files', 'read_file'])
 
 function context(
   role: RuntimeAgentRole = 'assistant',
-  suffix = role,
+  suffix: string = role,
 ): AgentContext {
   return new RuntimeContextFactory({ namespace: `phase9.2.4-${suffix}` }).create({
     task_id: `task-permission-${suffix}`,

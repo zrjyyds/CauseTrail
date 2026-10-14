@@ -1,8 +1,17 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   createRuntimeInvocationIdentity,
   type RuntimeInvocationIdentity,
 } from './runtime-invocation-identity.js'
 import { assertRuntimeIdentifier } from '../identity.js'
+
+// Carry the existing synchronous lifecycle gate through budget awaits to transport entry.
+// This stores no lifecycle state and is isolated per asynchronous invocation.
+const dispatchGuard = new AsyncLocalStorage<() => void>()
+export function withRuntimeExecutionDispatchGuard<T>(guard: (() => void) | undefined, invoke: () => T): T {
+  return guard ? dispatchGuard.run(guard, invoke) : invoke()
+}
+export function assertRuntimeExecutionDispatch(): void { dispatchGuard.getStore()?.() }
 
 export const RUNTIME_INVOCATION_LIFECYCLE_STATES = [
   'CREATED',

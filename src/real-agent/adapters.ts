@@ -1,3 +1,4 @@
+import { dispatchPhysicalFetch, hasPhysicalAttemptBudget, PhysicalAttemptAdmissionError } from '../runtime/budget/physical-attempt-budget.js'
 import type { ToolRegistry } from '../tool.js'
 import type {
   AgentStep,
@@ -10,6 +11,7 @@ import type {
 } from '../types.js'
 import type { ResolvedRealAgentConfig, RealAgentProtocol } from './config.js'
 import { readSseJsonEvents, SseStreamError } from './sse.js'
+import { InvalidToolCallError, ProviderError } from '../runtime/provider/provider-errors.js'
 
 type FetchLike = typeof fetch
 
@@ -18,6 +20,9 @@ type AdapterOptions = {
   tools: ToolRegistry
   fetchImpl?: FetchLike
   sleep?: (ms: number) => Promise<void>
+  /** Opt-in Runtime Supervisor contract; legacy tool-capable adapters retain their behavior. */
+  responsesTextOnly?: boolean
+  responsesOutputValidator?: (value: unknown) => boolean
 }
 
 type JsonObject = Record<string, unknown>
@@ -132,10 +137,12 @@ async function postJsonWithRetries(args: {
 }): Promise<{ status: number; ok: boolean; data: unknown }> {
   let last: { status: number; ok: boolean; data: unknown } | null = null
   for (let attempt = 0; attempt <= args.maxRetries; attempt += 1) {
+    if (attempt > 0 && !hasPhysicalAttemptBudget()) throw new PhysicalAttemptAdmissionError(
+      'PHYSICAL_ATTEMPT_BUDGET_UNAVAILABLE')
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), args.timeoutMs)
     try {
-      const response = await args.fetchImpl(args.url, {
+      const response = await dispatchPhysicalFetch(args.fetchImpl, args.url, {
         method: 'POST',
         headers: args.headers,
         body: JSON.stringify(args.body),
@@ -624,6 +631,69 @@ function toOpenAiResponsesInput(messages: ChatMessage[]): JsonObject[] {
   return input
 }
 
+function responsesEndpoint(baseUrl: string): string {
+  const url = new URL(baseUrl)
+  const basePath = url.pathname.replace(/\/+$/, '')
+  // Preserve legacy prefixed roots while accepting an already versioned base.
+  url.pathname = `${basePath}${basePath.endsWith('/v1') ? '' : '/v1'}/responses`
+  return url.toString()
+}
+
+function responsesContractError(code: string): never {
+  throw new ProviderError('Responses output did not satisfy the text-only contract', {
+    classification: 'INVALID_REQUEST', retryable: false,
+  }, code)
+}
+
+function validateResponsesText(data: unknown): string {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+  }
+  const record = data as JsonObject
+  if (record.status === 'incomplete') return responsesContractError('RESPONSES_INCOMPLETE')
+  if (record.status === 'failed') return responsesContractError('RESPONSES_FAILED')
+  if (record.status !== 'completed' || record.error != null || record.incomplete_details != null) {
+    return responsesContractError('RESPONSES_NOT_COMPLETED')
+  }
+  if (!Array.isArray(record.output)) return responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+  const text: string[] = []
+  for (const item of record.output) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+    }
+    const value = item as JsonObject
+    if (value.type === 'function_call') throw new InvalidToolCallError('Supervisor Responses tools are disabled')
+    if (value.type === 'reasoning') continue
+    if (value.type !== 'message' || !Array.isArray(value.content)
+      || (value.role !== undefined && value.role !== 'assistant')
+      || (value.status !== undefined && value.status !== 'completed')) {
+      return responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+    }
+    for (const part of value.content) {
+      if (!part || typeof part !== 'object' || Array.isArray(part)
+        || (part as JsonObject).type !== 'output_text' || typeof (part as JsonObject).text !== 'string') {
+        return responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+      }
+      text.push((part as { text: string }).text)
+    }
+  }
+  const content = text.join('')
+  if (!content.trim()) return responsesContractError('RESPONSES_EMPTY_RESPONSE')
+  return content
+}
+
+function completeResponsesUsage(usage: unknown): ProviderUsage | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined
+  const value = usage as JsonObject
+  const input = value.input_tokens
+  const output = value.output_tokens
+  if (typeof input !== 'number' || typeof output !== 'number'
+    || ![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) return undefined
+  const total = value.total_tokens === undefined ? input + output : value.total_tokens
+  if (typeof total !== 'number' || !Number.isSafeInteger(total) || total !== input + output) return undefined
+  return { inputTokens: input, outputTokens: output, totalTokens: total, source: 'openai-responses' }
+}
+
 export class OpenAIResponsesRealAdapter implements ModelAdapter {
   private readonly fetchImpl: FetchLike
   private readonly sleepImpl: (ms: number) => Promise<void>
@@ -635,7 +705,7 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
 
   async next(messages: ChatMessage[]): Promise<AgentStep> {
     const response = await postJsonWithRetries({
-      url: `${this.options.config.baseUrl.replace(/\/$/, '')}/v1/responses`,
+      url: responsesEndpoint(this.options.config.baseUrl),
       headers: {
         'content-type': 'application/json',
         Authorization: `Bearer ${this.options.config.apiKey}`,
@@ -652,6 +722,21 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
       sleepImpl: this.sleepImpl,
     })
     if (!response.ok) throw providerHttpError(response.data, response.status)
+    if (this.options.responsesTextOnly) {
+      const text = validateResponsesText(response.data)
+      if (this.options.responsesOutputValidator) {
+        let valid = false
+        try { valid = this.options.responsesOutputValidator(JSON.parse(text)) } catch { /* Fail closed without retaining response text. */ }
+        if (!valid) return responsesContractError('RESPONSES_SCHEMA_INVALID')
+      }
+      // Completed Supervisor text is data, never an Agent Loop progress directive.
+      // Preserve exactly the text that was locally validated, including split JSON strings.
+      return {
+        type: 'assistant', content: text, kind: 'final',
+        diagnostics: { stopReason: 'completed' },
+        usage: completeResponsesUsage((response.data as JsonObject).usage),
+      }
+    }
     const data = response.data as { output?: JsonObject[]; status?: string; usage?: unknown }
     const textParts: string[] = []
     const toolCalls: ToolCall[] = []

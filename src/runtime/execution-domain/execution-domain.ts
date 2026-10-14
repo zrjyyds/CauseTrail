@@ -459,9 +459,7 @@ async function createExecutionDomain(
   trace.assertRun(context.run)
   const checkpointGuards = new Map<string, ExecutionDomainCheckpointGuard>()
   const executionGuard = (operation: string): void => {
-    for (const guard of checkpointGuards.values()) {
-      if (guard.active()) guard.assert(operation)
-    }
+    domain.assertExecutionAllowed(operation)
   }
   const scopedTools = new ScopedToolRegistry({
     base: options.base_tools,
@@ -498,7 +496,7 @@ async function createExecutionDomain(
     status: 'ADMITTED',
   })
 
-  return new ExecutionDomain({
+  const domain = new ExecutionDomain({
     record,
     handoff,
     context,
@@ -510,6 +508,7 @@ async function createExecutionDomain(
     trace,
     checkpoint_guards: checkpointGuards,
   })
+  return domain
 }
 
 type ExecutionDomainOptions = Readonly<{
@@ -594,9 +593,12 @@ export class ExecutionDomain {
     this.checkpointGuards.delete(checkpointId)
   }
 
-  assertExecutionAllowed(operation = 'protected execution'): void {
+  assertExecutionAllowed(operation = 'protected execution', allowAdmission = false): void {
     for (const guard of this.checkpointGuards.values()) {
       if (guard.active()) guard.assert(operation)
+    }
+    if (this.statusValue !== 'RUNNING' && !(allowAdmission && this.statusValue === 'ADMITTED')) {
+      throw new ExecutionDomainStateError(`Cannot start ${operation} while ExecutionDomain is ${this.statusValue}`)
     }
   }
 

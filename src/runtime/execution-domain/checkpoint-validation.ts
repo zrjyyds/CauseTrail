@@ -1424,6 +1424,9 @@ export class CheckpointRuntime {
 
   get evidence(): readonly EvidenceRef[] { return Object.freeze([...this.evidenceById.values()]) }
   get validationResults(): readonly ValidationResult[] { return Object.freeze([...this.validationResultsById.values()]) }
+  get currentValidationResult(): ValidationResult | undefined {
+    return this.activeValidationId === undefined ? undefined : this.validationResultsById.get(this.activeValidationId)
+  }
   get decision(): CheckpointDecision | undefined { return this.decisionValue }
   get currentArtifactRefs(): readonly Readonly<ArtifactRef>[] { return this.currentArtifactRefsValue }
 

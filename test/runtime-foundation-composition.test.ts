@@ -182,9 +182,11 @@ describe('Phase 9.2.6 Runtime Foundation Composition Gate Retry V2', () => {
     const ledger = await harness.ledger()
     const events = harness.events()
 
-    assert.equal(messages.at(-1)?.role, 'assistant')
+    const lastMessage = messages.at(-1)
+    assert.equal(lastMessage?.role, 'assistant')
+    assert.ok(lastMessage && lastMessage.role === 'assistant')
     assert.equal(
-      messages.at(-1)?.role === 'assistant' ? messages.at(-1)?.content : '',
+      lastMessage.content,
       'composition complete',
     )
     assert.deepEqual(harness.toolCalls().map(call => call.tool_name), ['read_file'])

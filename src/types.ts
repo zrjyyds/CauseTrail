@@ -11,6 +11,7 @@ export type ProviderRequestIdentity = Readonly<{
 
 export type ProviderPhysicalAttempt = Readonly<{
   physical_attempt_id: string
+  budget_reservation_id?: string
   attempt_number: number
   started_at: string
   completed_at?: string

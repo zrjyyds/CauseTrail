@@ -359,6 +359,8 @@ describe('Phase 9.4.1 Execution Domain and structured Handoff', () => {
         /does not match AgentContext/,
       )
 
+      await firstDomain.start()
+      await secondDomain.start()
       const firstResult = await firstDomain.tools.execute(
         'read_file',
         { path: 'first.txt' },
@@ -401,7 +403,6 @@ describe('Phase 9.4.1 Execution Domain and structured Handoff', () => {
         /actor must match BudgetManager identity/,
       )
 
-      await firstDomain.start()
       await firstDomain.complete()
       assert.equal(firstDomain.status, 'COMPLETED')
       const correlated = trace.read().filter(event =>

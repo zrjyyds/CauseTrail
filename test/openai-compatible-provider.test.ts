@@ -392,7 +392,9 @@ describe('Generic OpenAI-compatible Provider binding', () => {
       messages: [{ role: 'user', content: 'managed' }],
       cwd: 'workspace',
     }, { operation_id: 'turn-provider-composition' })
-    assert.equal(messages.at(-1)?.content, 'managed')
+    const lastMessage = messages.at(-1)
+    assert.ok(lastMessage && lastMessage.role === 'assistant')
+    assert.equal(lastMessage.content, 'managed')
     const events = trace.read()
     const modelEvents = events.filter(event => event.event_type === 'MODEL_REQUESTED' || event.event_type === 'MODEL_RESPONDED')
     assert.equal(modelEvents.length, 2)
@@ -474,9 +476,11 @@ describe('Generic OpenAI-compatible Provider binding', () => {
   })
 })
 
-function identityFromEvents(events: readonly { task_id: string; run_id: string; session_id: string; agent_id: string }[]) {
+function identityFromEvents(events: readonly { task_id: string; run_id: string; session_id: string; agent_id: string | null }[]) {
   const first = events[0]
   if (!first) throw new Error('No Runtime events')
+  assert.equal(typeof first.agent_id, 'string')
+  assert.ok(first.agent_id !== null)
   return createRuntimeInvocationIdentity({
     task_id: first.task_id,
     run_id: first.run_id,

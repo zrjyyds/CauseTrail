@@ -1,7 +1,8 @@
+import { dispatchPhysicalFetch, hasPhysicalAttemptBudget, markBudgetedPhysicalFetch, PhysicalAttemptAdmissionError } from '../budget/physical-attempt-budget.js'
 import { randomUUID } from 'node:crypto'
 import type { AgentStep, ModelAdapter, ProviderPhysicalAttempt, ProviderRequestTelemetry } from '../../types.js'
 import { mapProviderError, ProviderError } from './provider-errors.js'
-import { RuntimeInvocationDispatchError } from '../context/index.js'
+import { RuntimeInvocationDispatchError, assertRuntimeExecutionDispatch } from '../context/index.js'
 
 /** Bounded, allowlisted transport facts. Response bodies and headers are never retained. */
 export function observeProviderRequest(input: {
@@ -27,17 +28,24 @@ export function observeProviderRequest(input: {
         stream: input.stream,
       })
       const trackedFetch: typeof fetch = async (url, init) => {
-        input.beforeAttempt?.()
+        // Async-only optional runner hooks are not a physical budget authority.
+        if (attempts.length && !hasPhysicalAttemptBudget()) throw new PhysicalAttemptAdmissionError('PHYSICAL_ATTEMPT_BUDGET_UNAVAILABLE')
+        assertRuntimeExecutionDispatch()
         const index = attempts.length
-        const attempt: ProviderPhysicalAttempt = {
+        let attempt: ProviderPhysicalAttempt = {
           physical_attempt_id: `physical-${randomUUID()}`,
           attempt_number: index + 1,
           started_at: new Date().toISOString(),
           outcome: 'FAILED',
         }
-        attempts.push(attempt)
+        let began = false
         try {
-          const response = await input.fetchImpl(url, { ...init, redirect: 'error' })
+          const response = await dispatchPhysicalFetch(input.fetchImpl, url, { ...init, redirect: 'error' }, reservationId => {
+            input.beforeAttempt?.()
+            assertRuntimeExecutionDispatch()
+            attempt = { ...attempt, started_at: new Date().toISOString(), ...(reservationId ? { budget_reservation_id: reservationId } : {}) }
+            attempts.push(attempt); began = true
+          })
           const rawId = ['x-request-id', 'request-id', 'x-tt-logid', 'openai-request-id']
             .map(name => response.headers.get(name)).find(Boolean)
           const requestId = rawId && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(rawId)
@@ -56,9 +64,10 @@ export function observeProviderRequest(input: {
           return response
         } catch (error) {
           if (error instanceof RuntimeInvocationDispatchError) {
-            attempts.pop()
+            if (began) attempts.pop()
             throw error
           }
+          if (!began || error instanceof PhysicalAttemptAdmissionError) throw error
           const code = error instanceof Error && error.name === 'AbortError' ? 'TIMEOUT_ERROR' : 'NETWORK_ERROR'
           attempts[index] = { ...attempt, completed_at: new Date().toISOString(), error_code: code }
           // Transport exception text may contain URLs, headers, or secrets.
@@ -73,22 +82,28 @@ export function observeProviderRequest(input: {
         await (input.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms))))(delay)
       }
       try {
-        const step: AgentStep = await input.createAdapter(trackedFetch, trackedSleep).next(messages, options)
+        const step: AgentStep = await input.createAdapter(markBudgetedPhysicalFetch(trackedFetch), trackedSleep).next(messages, options)
         const last = attempts.at(-1)
         if (last) attempts[attempts.length - 1] = { ...last, completed_at: new Date().toISOString() }
         const finish = step.diagnostics?.stopReason
         return { ...step, provider_telemetry: { ...telemetry(), ...(step.usage ? { usage: step.usage } : {}),
           tool_call_count: step.type === 'tool_calls' ? step.calls.length : 0,
-          ...(finish && ['stop', 'tool_calls', 'length', 'content_filter', 'function_call'].includes(finish)
+          ...(finish && ['stop', 'tool_calls', 'length', 'content_filter', 'function_call', 'completed'].includes(finish)
             ? { finish_reason: finish } : {}),
         } }
       } catch (error) {
+        if (error instanceof PhysicalAttemptAdmissionError) throw new ProviderError(error.code, {
+          classification: attempts.length ? 'AMBIGUOUS_PROVIDER_FAILURE' : 'INVALID_REQUEST', status: attempts.at(-1)?.status, telemetry: telemetry(),
+        }, error.code)
         if (error instanceof RuntimeInvocationDispatchError) {
           if (attempts.length === 0) throw error
           // Failure to dispatch a retry cannot release earlier attempted work.
+          const code = /^APPROVAL_|^AUTHORIZATION_/.test(error.message) ? 'PHYSICAL_ATTEMPT_AUTHORIZATION_REVOKED'
+            : error.message.includes('ExecutionDomain is CANCELLED') ? 'PHYSICAL_ATTEMPT_DOMAIN_CANCELLED'
+              : error.message.includes('ExecutionDomain is BLOCKED') ? 'PHYSICAL_ATTEMPT_DOMAIN_BLOCKED' : 'PHYSICAL_ATTEMPT_DISPATCH_REJECTED'
           throw new ProviderError('Provider retry was not dispatched after an earlier attempt', {
-            classification: 'AMBIGUOUS_PROVIDER_FAILURE', telemetry: telemetry(),
-          }, 'AMBIGUOUS_PROVIDER_FAILURE')
+            classification: 'AMBIGUOUS_PROVIDER_FAILURE', status: attempts.at(-1)?.status, telemetry: telemetry(),
+          }, code)
         }
         const mapped = mapProviderError(error)
         const last = attempts.at(-1)
