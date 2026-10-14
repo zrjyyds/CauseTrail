@@ -714,6 +714,7 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
         model: this.options.config.model,
         input: toOpenAiResponsesInput(messages),
         tools: openAiResponsesToolDefinitions(this.options.tools),
+        stream: false,
         max_output_tokens: this.options.config.maxOutputTokens,
       },
       timeoutMs: this.options.config.requestTimeoutMs,

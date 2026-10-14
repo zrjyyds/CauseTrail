@@ -1,0 +1,324 @@
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics.js'
+import { RuntimeContextFactory } from '../runtime/agent-context.js'
+import { createBudgetUsage, budgetGrantDigest } from '../runtime/budget/index.js'
+import { currentPhysicalAttemptReservation } from '../runtime/budget/physical-attempt-budget.js'
+import { RuntimeInvocationPreDispatchError } from '../runtime/context/runtime-invocation-lifecycle.js'
+import { ProviderRegistry } from '../runtime/provider/provider-registry.js'
+import { ExplicitModelRouter } from '../runtime/provider/model-router.js'
+import { createModelCapability } from '../runtime/provider/model-types.js'
+import { createProviderConfiguration } from '../runtime/provider/provider-configuration-registry.js'
+import { OpenAIResponsesProvider } from '../runtime/provider/openai-responses-provider.js'
+import { ProviderError } from '../runtime/provider/provider-errors.js'
+import type { ProviderCredentialResolver } from '../runtime/provider/provider-credentials.js'
+import type { ProviderModelRequest } from '../runtime/provider/base-model-provider.js'
+import type { ProviderRequestTelemetry } from '../types.js'
+import { estimateMessagesTokens } from '../utils/token-estimator.js'
+import { StaticTaskBudgetAllocation } from './static-task-budget-allocation.js'
+import { SupervisorPlanningService, supervisorPlanningMessages, type SupervisorPlanningInput,
+  type SupervisorPlanBinding, type SupervisorPlanningResult } from './supervisor-planning-service.js'
+import { abortable, cancelWithoutWaiting, readLimitedBody, strictUsage, validateSupervisorRaw,
+  requireResponse as requireCondition, ResponseGuardError } from './response-body-guard.js'
+
+const URL_FIXED = 'https://yunbay.xyz/v1/responses'
+const CREDENTIAL_REF = 'env:MINICODE_SUPERVISOR_API_KEY'
+const MODEL = Object.freeze({ provider_id: 'live-a-supervisor-responses', model_id: 'gpt-6.1-sol', model_version: 'configured-unverified' })
+const TASK_MS = 180_000, HTTP_MS = 20_000, SETTLEMENT_MS = 100, OUTPUT_TOKENS = 2048, INPUT_TOKENS = 16_000
+type LicenseState = 'UNUSED' | 'CONSUMED' | 'REVOKED' | 'EXPIRED'
+export type LiveACapability = Readonly<{
+  kind: 'TRUSTED_LIVE_A_ONE_SHOT'; userAuthorizationId: string; taskId: string; runId: string
+  stage: 'LIVE-A'; role: 'supervisor'; providerType: 'openai-responses'; providerId: string; model: string
+  method: 'POST'; url: string; credentialRef: string; grantId: string; grantDigest: string
+  requestConstraintsDigest: string; deadline: string; authorizationGeneration: number
+}>
+type HostDependencies = Readonly<{
+  // No default fetch or environment resolver: only a separately authorized host can assemble this.
+  dispatchFetch: typeof fetch; credentialResolver: ProviderCredentialResolver; clock?: () => Date
+}>
+type AdmissionRecord = {
+  capability: LiveACapability; dependencies: HostDependencies; owner: StaticTaskBudgetAllocation
+  input: SupervisorPlanningInput; bodyDigest: string; state: LicenseState; generation: number; started: boolean
+  controller: AbortController; timer: ReturnType<typeof setTimeout>; code?: string
+  transportCompleted: boolean; modelCompleted: boolean; physicalSends: number; logicalRequestId?: string
+  reservationId?: string; expectedReservationId?: string; telemetry?: ProviderRequestTelemetry; inputEstimate: number
+}
+const records = new WeakMap<LiveACapability, AdmissionRecord>()
+const taskClaims = new Set<string>()
+const authorizationClaims = new Set<string>()
+const issueSchema = z.object({ userAuthorizationId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
+  taskId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/), runId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/) }).strict()
+const runSchema = z.object({ taskId: z.string(), runId: z.string(), capability: z.custom<LiveACapability>(value =>
+  !!value && typeof value === 'object' && records.has(value as LiveACapability)), signal: z.instanceof(AbortSignal).optional() }).strict()
+
+function terminate(record: AdmissionRecord, code: string, state?: 'REVOKED' | 'EXPIRED'): void {
+  if (record.state === 'UNUSED' && state) record.state = state
+  if (!record.code) record.code = code
+  record.controller.abort(new ResponseGuardError(record.code))
+  clearTimeout(record.timer)
+}
+function check(record: AdmissionRecord, unused = false): void {
+  const now = (record.dependencies.clock ?? (() => new Date()))().getTime()
+  if (!Number.isFinite(now) || now >= Date.parse(record.capability.deadline)) terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED')
+  requireCondition(records.get(record.capability) === record && record.generation === record.capability.authorizationGeneration
+    && !record.controller.signal.aborted && (!unused || record.state === 'UNUSED'), 'NETWORK_DISABLED')
+}
+function checkDestination(input: Parameters<typeof fetch>[0], init?: RequestInit): void {
+  requireCondition(typeof input === 'string', 'LIVE_A_DESTINATION_REJECTED')
+  const url = new URL(input)
+  requireCondition(input === URL_FIXED && url.protocol === 'https:' && url.hostname === 'yunbay.xyz'
+    && !url.port && url.pathname === '/v1/responses' && !url.username && !url.password && !url.search && !url.hash
+    && init?.method === 'POST' && init.redirect === 'error', 'LIVE_A_DESTINATION_REJECTED')
+}
+
+/** Trusted host assembly only. This factory is deliberately absent from the CLI and public barrel.
+ * The host attests prior user authorization; this cannot defend against arbitrary hostile local code. */
+export function createTrustedLiveAHost(dependencies: HostDependencies) {
+  const owned = new WeakSet<LiveACapability>()
+  const hostDependencies = Object.freeze({ ...dependencies })
+  requireCondition(typeof dependencies.dispatchFetch === 'function' && typeof dependencies.credentialResolver === 'function', 'NETWORK_DISABLED')
+  return Object.freeze({
+    issue(raw: z.input<typeof issueSchema>): LiveACapability {
+      const input = issueSchema.parse(raw)
+      const claim = sha256Canonical([input.taskId, input.runId])
+      requireCondition(!taskClaims.has(claim) && !authorizationClaims.has(input.userAuthorizationId), 'LIVE_A_AUTHORIZATION_ALREADY_ISSUED')
+      const issuedAt = (hostDependencies.clock ?? (() => new Date()))().toISOString()
+      const deadline = new Date(Date.parse(issuedAt) + TASK_MS).toISOString()
+      const context = new RuntimeContextFactory({ namespace: 'live-a-admission' }).create({ task_id: input.taskId, run_id: input.runId,
+        session_id: `session-${randomUUID()}`, agent_id: 'live-a-supervisor', agent_role: 'supervisor' })
+      const allocation = createBudgetUsage({ turns: 1, provider_attempts: 1, input_tokens: INPUT_TOKENS, output_tokens: OUTPUT_TOKENS })
+      const owner = StaticTaskBudgetAllocation.create({ supervisorContext: context, executorId: 'unallocated-live-a-executor',
+        authorizationId: input.userAuthorizationId, issuedAt, deadline, taskCap: allocation,
+        supervisorAllocation: allocation, executorAllocation: createBudgetUsage() })
+      const baseline: SupervisorPlanningInput = { objective: 'Propose one text-only acknowledgement step; do not execute it',
+        requiredConstraints: ['No tools, file access, delegation, execution or additional requests'], authorizedTools: [], authorizedResources: [],
+        acceptanceBaseline: [{ id: 'ack', type: 'text_contains', expected: 'ACK' }], baselineRevision: 1,
+        identity: { task_id: input.taskId, run_id: input.runId, session_id: context.run.session_id, agent_id: context.identity.agent_id },
+        callBudget: { grantId: owner.supervisorGrant.grant_id, grantDigest: budgetGrantDigest(owner.supervisorGrant) }, maxSteps: 1, maxStepAttempts: 1 }
+      const binding: SupervisorPlanBinding = { identity: baseline.identity, baselineRevision: 1,
+        baselineDigest: sha256Canonical({ objective: baseline.objective, constraints: baseline.requiredConstraints,
+          acceptance: baseline.acceptanceBaseline, revision: 1 }),
+        authorityDigest: sha256Canonical({ tools: [], resources: [], maxSteps: 1, maxStepAttempts: 1 }), ...baseline.callBudget }
+      const messages = supervisorPlanningMessages(baseline, binding)
+      const inputEstimate = estimateMessagesTokens(messages)
+      requireCondition(inputEstimate <= INPUT_TOKENS, 'LIVE_A_INPUT_ESTIMATE_EXCEEDED')
+      const bodyDigest = sha256Canonical({ model: MODEL.model_id, input: messages, tools: [], stream: false, max_output_tokens: OUTPUT_TOKENS })
+      const capability: LiveACapability = Object.freeze({ kind: 'TRUSTED_LIVE_A_ONE_SHOT', ...input,
+        stage: 'LIVE-A', role: 'supervisor', providerType: 'openai-responses', providerId: MODEL.provider_id, model: MODEL.model_id,
+        method: 'POST', url: URL_FIXED, credentialRef: CREDENTIAL_REF, grantId: owner.supervisorGrant.grant_id,
+        grantDigest: budgetGrantDigest(owner.supervisorGrant), requestConstraintsDigest: bodyDigest, deadline, authorizationGeneration: 1 })
+      const record: AdmissionRecord = { capability, dependencies: hostDependencies, owner, input: baseline, bodyDigest,
+        state: 'UNUSED', generation: 1, started: false, controller: new AbortController(),
+        timer: setTimeout(() => terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED'), TASK_MS),
+        transportCompleted: false, modelCompleted: false, physicalSends: 0, inputEstimate }
+      record.timer.unref()
+      records.set(capability, record); owned.add(capability); taskClaims.add(claim); authorizationClaims.add(input.userAuthorizationId)
+      return capability
+    },
+    revoke(capability: LiveACapability): void {
+      requireCondition(owned.has(capability), 'NETWORK_DISABLED')
+      const record = records.get(capability)!
+      record.generation++
+      terminate(record, 'AUTHORIZATION_REVOKED', 'REVOKED')
+    },
+    inspect(capability: LiveACapability) {
+      requireCondition(owned.has(capability), 'NETWORK_DISABLED')
+      const record = records.get(capability)!
+      try { check(record) } catch { /* Report irreversible terminal state without restoring authority. */ }
+      return Object.freeze({ state: record.state, generation: record.generation, terminated: record.controller.signal.aborted })
+    },
+    async query(taskId: string, runId: string, capability: LiveACapability) {
+      requireCondition(owned.has(capability) && capability.taskId === taskId && capability.runId === runId, 'NETWORK_DISABLED')
+      return observation(records.get(capability)!)
+    },
+  })
+}
+
+async function observation(record: AdmissionRecord) {
+  const ledger = await (await record.owner.supervisorBudget()).getLedgerSnapshot()
+  const modelRecords = ledger.reservations.filter(item => item.operation.kind === 'MODEL_REQUEST')
+  const settled = record.modelCompleted && modelRecords.length <= 1
+    && modelRecords.every(item => item.state !== 'RESERVED')
+    && ledger.reservations.every(item => item.state !== 'RESERVED')
+    && (!record.physicalSends || (modelRecords.length === 1 && modelRecords[0].state === 'COMMITTED'))
+  return Object.freeze({ taskId: record.capability.taskId, runId: record.capability.runId,
+    grantId: record.capability.grantId, grantDigest: record.capability.grantDigest, ledgerId: ledger.ledger_id,
+    logicalRequestId: record.logicalRequestId, reservationIds: Object.freeze(modelRecords.map(item => item.reservation_id)),
+    modelOperationIds: Object.freeze(modelRecords.map(item => item.operation.operation_id)),
+    physicalAttemptIds: Object.freeze(record.telemetry?.physical_attempts.map(item => item.physical_attempt_id) ?? []),
+    physicalAttemptReservationId: record.reservationId,
+    physicalSends: record.physicalSends, inputEstimate: record.inputEstimate,
+    transport: record.transportCompleted ? 'TRANSPORT_COMPLETED' as const : 'TRANSPORT_PENDING' as const,
+    model: record.modelCompleted ? 'MODEL_PROCESSING_COMPLETED' as const : 'MODEL_PROCESSING_PENDING' as const,
+    accounting: settled ? 'BUDGET_SETTLEMENT_COMPLETED' as const : 'ACCOUNTING_UNCERTAIN' as const,
+    snapshotKind: 'OBSERVATION_AT_QUERY_TIME' as const, ledger,
+    traceEventIds: Object.freeze(record.owner.trace.read().map(event => event.event_id)),
+    cost: 'NOT_MEASURED' as const, realCostHardCap: 'NOT_SUPPORTED' as const })
+}
+
+export type LiveAObservation = Awaited<ReturnType<typeof observation>>
+export type LiveAResult = Readonly<{ status: 'COMPLETED' | 'FAILED' | 'BLOCKED'; code: string;
+  network: 'NETWORK_DISABLED' | 'HOST_TRANSPORT_ONLY'; planningValidated: boolean; observation?: LiveAObservation }>
+
+async function waitForProcessing(processing: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try { await Promise.race([processing.catch(() => undefined), new Promise<void>(resolve => { timer = setTimeout(resolve, SETTLEMENT_MS) })]) }
+  finally { clearTimeout(timer) }
+}
+
+/** No default transport/credential path exists. Only host-issued capabilities reach composition. */
+export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: string; capability?: LiveACapability; signal?: AbortSignal }>): Promise<LiveAResult> {
+  const parsed = runSchema.safeParse(raw)
+  if (!parsed.success) return Object.freeze({ status: 'BLOCKED', code: 'NETWORK_DISABLED', network: 'NETWORK_DISABLED', planningValidated: false })
+  const { capability, signal: external } = parsed.data
+  const record = records.get(capability)!
+  try {
+    check(record, true)
+    requireCondition(capability.taskId === parsed.data.taskId && capability.runId === parsed.data.runId && !record.started, 'NETWORK_DISABLED')
+  } catch { return Object.freeze({ status: 'BLOCKED', code: 'NETWORK_DISABLED', network: 'NETWORK_DISABLED', planningValidated: false }) }
+  record.started = true
+  const cancel = () => terminate(record, 'TASK_CANCELLED', 'REVOKED')
+  external?.addEventListener('abort', cancel, { once: true })
+  if (external?.aborted) cancel()
+  let credential: string | undefined
+  let failure: string | undefined
+  const preDispatchFailure = (code: string): never => {
+    failure = code
+    throw new RuntimeInvocationPreDispatchError(record.input.identity, code)
+  }
+  const fetchBounded: typeof fetch = async (url, init) => {
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    const taskSignal = record.controller.signal
+    init?.signal?.addEventListener('abort', abort, { once: true })
+    taskSignal.addEventListener('abort', abort, { once: true })
+    let response: Response | undefined
+    try {
+      // No await from the final authority check through the actual transport invocation.
+      try {
+        check(record, true); checkDestination(url, init)
+        requireCondition(!init?.signal?.aborted && !taskSignal.aborted, 'LIVE_A_CANCELLED_BEFORE_SEND')
+        requireCondition(typeof init?.body === 'string' && sha256Canonical(JSON.parse(init.body)) === record.bodyDigest, 'LIVE_A_PAYLOAD_REJECTED')
+        const headers = new Headers(init?.headers)
+        let headerCount = 0
+        headers.forEach(() => { headerCount++ })
+        requireCondition(credential && headers.get('authorization') === `Bearer ${credential}`
+          && headers.get('content-type') === 'application/json' && headerCount === 2, 'LIVE_A_HEADERS_REJECTED')
+        const reservation = currentPhysicalAttemptReservation()
+        requireCondition(reservation && reservation === record.expectedReservationId && record.logicalRequestId
+          && !record.reservationId && capability.grantId === record.owner.supervisorGrant.grant_id
+          && capability.grantDigest === budgetGrantDigest(record.owner.supervisorGrant), 'LIVE_A_PHYSICAL_ADMISSION_REQUIRED')
+        record.reservationId = reservation
+      } catch (error) { preDispatchFailure(error instanceof ResponseGuardError ? error.code : 'LIVE_A_REQUEST_REJECTED') }
+      record.state = 'CONSUMED'
+      record.physicalSends++
+      const pending = record.dependencies.dispatchFetch(URL_FIXED, { method: 'POST', body: init!.body,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${credential!}` }, redirect: 'error', signal: controller.signal })
+      // Observe late headers/rejections even if cancellation wins before the await is installed.
+      void pending.then(received => {
+        if (controller.signal.aborted) cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve())
+      }, () => undefined)
+      response = await abortable(controller.signal, async () => {
+        const received = await pending
+        if (controller.signal.aborted) { cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve()); controller.signal.throwIfAborted() }
+        return received
+      })
+      requireCondition(response.ok && !response.redirected, 'PROVIDER_HTTP_FAILURE')
+      const bytes = await readLimitedBody(response, controller.signal, () => check(record))
+      let data: Record<string, unknown>
+      try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown> }
+      catch { throw new ResponseGuardError('RAW_RESPONSE_ENCODING_OR_JSON_INVALID') }
+      requireCondition(data && typeof data === 'object' && !Array.isArray(data) && data.model === MODEL.model_id, 'RAW_MODEL_MISMATCH')
+      strictUsage(data, 'supervisor'); validateSupervisorRaw(data)
+      controller.signal.throwIfAborted(); check(record)
+      const headers = new Headers(response.headers)
+      headers.delete('content-length'); headers.delete('content-encoding')
+      return new Response(bytes, { status: response.status, statusText: response.statusText, headers })
+    } catch (error) {
+      controller.abort()
+      if (response?.body && !response.body.locked) cancelWithoutWaiting(() => response!.body!.cancel())
+      if (error instanceof RuntimeInvocationPreDispatchError && record.physicalSends === 0) throw error
+      failure = record.code ?? (error instanceof ResponseGuardError ? error.code : init?.signal?.aborted ? 'HTTP_TIMEOUT' : 'LIVE_A_TRANSPORT_FAILED')
+      throw new ResponseGuardError(failure)
+    } finally {
+      record.transportCompleted = true
+      init?.signal?.removeEventListener('abort', abort)
+      taskSignal.removeEventListener('abort', abort)
+    }
+  }
+  class ObservedSupervisor extends OpenAIResponsesProvider {
+    override async request(request: ProviderModelRequest) {
+      try {
+        check(record, true)
+        requireCondition(!record.logicalRequestId && request.request_identity?.logical_request_id
+          && sha256Canonical(request.invocation_identity) === sha256Canonical(record.input.identity)
+          && sha256Canonical(request.model) === sha256Canonical(MODEL) && !request.tools.length
+          && sha256Canonical(request.messages) === sha256Canonical(supervisorPlanningMessages(record.input, bindingFor(record))), 'LIVE_A_REQUEST_IDENTITY_REJECTED')
+      } catch { return preDispatchFailure('LIVE_A_REQUEST_IDENTITY_REJECTED') }
+      record.logicalRequestId = request.request_identity!.logical_request_id
+      try {
+        const ledger = await (await record.owner.supervisorBudget()).getLedgerSnapshot()
+        check(record, true)
+        const reservations = ledger.reservations.filter(item => item.operation.kind === 'MODEL_REQUEST')
+        requireCondition(ledger.grant_id === capability.grantId && ledger.grant_digest === capability.grantDigest
+          && reservations.length === 1 && reservations[0].state === 'RESERVED', 'LIVE_A_BUDGET_BINDING_REJECTED')
+        record.expectedReservationId = reservations[0].reservation_id
+      } catch { return preDispatchFailure('LIVE_A_BUDGET_BINDING_REJECTED') }
+      try { const step = await super.request(request); record.telemetry = step.provider_telemetry; return step }
+      catch (error) { if (error instanceof ProviderError) record.telemetry = error.telemetry; throw error }
+    }
+  }
+  const processing = (async (): Promise<SupervisorPlanningResult> => {
+    check(record, true)
+    const registry = new ProviderRegistry()
+    registry.registerProvider(new ObservedSupervisor(createProviderConfiguration({ provider_id: MODEL.provider_id,
+      type: 'openai-responses', base_url: 'https://yunbay.xyz/v1', auth_reference: CREDENTIAL_REF,
+      models: [{ identity: MODEL, capabilities: createModelCapability({ chat: true, stream: false, tool_calling: false, vision: false, context_window: null }) }],
+      options: { stream: false, max_retries: 0, request_timeout_ms: HTTP_MS, max_output_tokens: OUTPUT_TOKENS } }), {
+      fetchImpl: fetchBounded,
+      credentialResolver: reference => {
+        check(record, true)
+        checkDestination(capability.url, { method: capability.method, redirect: 'error' })
+        requireCondition(reference === CREDENTIAL_REF && record.logicalRequestId, 'LIVE_A_CREDENTIAL_REJECTED')
+        try { credential = record.dependencies.credentialResolver(reference)?.trim() || undefined }
+        catch { return preDispatchFailure('LIVE_A_CREDENTIAL_UNAVAILABLE') }
+        check(record, true)
+        return credential
+      },
+    }))
+    const router = new ExplicitModelRouter(registry, { supervisor: MODEL })
+    const runtime = await record.owner.supervisorRuntime(router)
+    check(record, true)
+    return new SupervisorPlanningService(runtime).createPlan(record.input)
+  })().finally(() => { record.modelCompleted = true; credential = undefined })
+  let result: SupervisorPlanningResult | undefined
+  try {
+    result = await abortable(record.controller.signal, () => processing)
+    check(record)
+  } catch { failure = record.code ?? failure ?? 'LIVE_A_PROCESSING_FAILED' }
+  finally {
+    await waitForProcessing(processing)
+  }
+  let observed: LiveAObservation
+  try {
+    observed = await observation(record)
+    if (external?.aborted) cancel()
+    try { check(record) } catch { failure = record.code ?? failure ?? 'LIVE_A_AUTHORIZATION_TERMINATED' }
+  } finally {
+    external?.removeEventListener('abort', cancel)
+    clearTimeout(record.timer)
+  }
+  const exceeded = observed.ledger.consumed.input_tokens > INPUT_TOKENS || observed.ledger.consumed.output_tokens > OUTPUT_TOKENS
+  const success = !!result?.ok && !failure && !record.controller.signal.aborted && !exceeded
+  if (!success && record.state === 'UNUSED') terminate(record, failure ?? 'LIVE_A_NOT_DISPATCHED', 'REVOKED')
+  return Object.freeze({ status: success ? 'COMPLETED' : record.physicalSends ? 'FAILED' : 'BLOCKED',
+    code: success ? 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED' : failure ?? (exceeded ? 'ACCOUNTING_EXCEEDED' : result && !result.ok ? result.code : 'LIVE_A_FAILED'),
+    network: record.physicalSends ? 'HOST_TRANSPORT_ONLY' : 'NETWORK_DISABLED', planningValidated: success, observation: observed })
+}
+
+function bindingFor(record: AdmissionRecord): SupervisorPlanBinding {
+  const input = record.input
+  return { identity: input.identity, baselineRevision: input.baselineRevision,
+    baselineDigest: sha256Canonical({ objective: input.objective, constraints: input.requiredConstraints, acceptance: input.acceptanceBaseline, revision: input.baselineRevision }),
+    authorityDigest: sha256Canonical({ tools: input.authorizedTools, resources: input.authorizedResources, maxSteps: input.maxSteps, maxStepAttempts: input.maxStepAttempts }), ...input.callBudget }
+}

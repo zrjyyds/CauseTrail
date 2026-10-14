@@ -6,6 +6,9 @@ export type PhysicalAttemptPermit = Readonly<{ reservationId: string; start: () 
 type AttemptAdmission = () => Promise<PhysicalAttemptPermit>
 const admission = new AsyncLocalStorage<AttemptAdmission>()
 const tracked = new WeakSet<typeof fetch>()
+// Read-only correlation at the actual dispatch call; this issues no budget permits.
+const dispatchReservation = new AsyncLocalStorage<string>()
+export function currentPhysicalAttemptReservation(): string | undefined { return dispatchReservation.getStore() }
 export class PhysicalAttemptAdmissionError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'PhysicalAttemptAdmissionError' }
 }
@@ -24,7 +27,7 @@ export async function dispatchPhysicalFetch(fetchImpl: typeof fetch, input: Para
     assertRuntimeExecutionDispatch()
     permit?.start()
     unsent = false
-    return await fetchImpl(input, init)
+    return await (permit ? dispatchReservation.run(permit.reservationId, () => fetchImpl(input, init)) : fetchImpl(input, init))
   } catch (error) {
     if (error instanceof RuntimeInvocationDispatchError) unsent = true
     if (unsent && !(error instanceof RuntimeInvocationDispatchError) && !(error instanceof PhysicalAttemptAdmissionError) && !(error instanceof ProviderError))
