@@ -373,6 +373,12 @@ const blockedActivation = (): LiveAResult => Object.freeze({ status: 'BLOCKED', 
   network: 'NETWORK_DISABLED', planningValidated: false })
 const bodyBytesDigest = (body: string) => createHash('sha256').update(body, 'utf8').digest('hex')
 
+export type LiveAIntentDisclosure = Readonly<{
+  intent: LiveAIntent
+  completePrompt: readonly Readonly<{ role: string; content: string }>[]
+  exactRequestBody: string; inputTokenEstimate: number; authorizationExpiry: string; costWarning: string
+}>
+
 /** Consent-governed host assembly. No UI, environment resolver, default Fetch, or approval writer.
  * Only this host's opaque intents can activate its private low-level capabilities. Ordinary
  * callers cannot inject receipts, change dependencies or obtain the low-level issue primitive.
@@ -452,6 +458,32 @@ export function createAuthorizedLiveAHost(dependencies: HostDependencies & { aut
       } })
       prepared.set(intent, item)
       return intent
+    },
+    describeLiveAIntent(intent: LiveAIntent): LiveAIntentDisclosure {
+      const item = owned(intent), body = item.record.exactBody!
+      requireCondition(bodyBytesDigest(body) === intent.requestPayloadDigest
+        && sha256Canonical(JSON.parse(body)) === intent.requestConstraintsDigest, 'LIVE_A_DISCLOSURE_INVALID')
+      // Read the original bytes; never regenerate the prompt or serialize another request.
+      const input = JSON.parse(body).input as { role: string; content: string }[]
+      const completePrompt = Object.freeze(input.map(message => Object.freeze({ role: message.role, content: message.content })))
+      requireCondition(sha256Canonical(completePrompt) === intent.completePromptDigest, 'LIVE_A_DISCLOSURE_INVALID')
+      return Object.freeze({ intent, completePrompt, exactRequestBody: body, inputTokenEstimate: item.record.inputEstimate,
+        authorizationExpiry: intent.absoluteDeadline,
+        costWarning: 'A real API request may incur charges. No exact monetary hard cap. Input tokens are estimated.' })
+    },
+    // Synchronous assertions for the owning composition, not new issuance or consumption APIs.
+    assertLiveACredentialAccess(intent: LiveAIntent): void {
+      const item = owned(intent), record = item.record
+      check(record, true)
+      requireCondition(item.activated && record.started && record.logicalRequestId && record.expectedReservationId,
+        'LIVE_A_CREDENTIAL_REJECTED')
+    },
+    assertConsumedLiveADispatch(intent: LiveAIntent): void {
+      const item = owned(intent), record = item.record
+      check(record)
+      requireCondition(item.activated && item.consumed && record.state === 'CONSUMED' && record.physicalSends === 1
+        && record.reservationId && record.reservationId === currentPhysicalAttemptReservation()
+        && record.reservationId === record.expectedReservationId, 'LIVE_A_PHYSICAL_ADMISSION_REQUIRED')
     },
     async activateApprovedLiveA(raw: Readonly<{ intent: LiveAIntent; signal?: AbortSignal }>): Promise<LiveAResult> {
       const parsed = z.object({ intent: z.custom<LiveAIntent>(value => !!value && typeof value === 'object' && prepared.has(value as LiveAIntent)),
