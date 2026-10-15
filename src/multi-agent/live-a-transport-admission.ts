@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics.js'
 import { RuntimeContextFactory } from '../runtime/agent-context.js'
@@ -16,6 +16,7 @@ import type { ProviderModelRequest } from '../runtime/provider/base-model-provid
 import type { ProviderRequestTelemetry } from '../types.js'
 import { estimateMessagesTokens } from '../utils/token-estimator.js'
 import { StaticTaskBudgetAllocation } from './static-task-budget-allocation.js'
+import type { LiveAIntent, LiveAUserApproval, LiveAUserAuthorizationSource } from './live-a-user-authorization.js'
 import { SupervisorPlanningService, supervisorPlanningMessages, type SupervisorPlanningInput,
   type SupervisorPlanBinding, type SupervisorPlanningResult } from './supervisor-planning-service.js'
 import { abortable, cancelWithoutWaiting, readLimitedBody, strictUsage, validateSupervisorRaw,
@@ -56,6 +57,8 @@ type AdmissionRecord = {
   controller: AbortController; timer: ReturnType<typeof setTimeout>; code?: string
   transport: TransportObservation; modelCompleted: boolean; physicalSends: number; logicalRequestId?: string
   reservationId?: string; expectedReservationId?: string; telemetry?: ProviderRequestTelemetry; inputEstimate: number
+  userAuthorization?: { assertCurrent: () => void; consume: () => void }
+  exactBody?: string
 }
 const records = new WeakMap<LiveACapability, AdmissionRecord>()
 const taskClaims = new Set<string>()
@@ -76,6 +79,7 @@ function check(record: AdmissionRecord, unused = false): void {
   if (!Number.isFinite(now) || now >= Date.parse(record.capability.deadline)) terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED')
   requireCondition(records.get(record.capability) === record && record.generation === record.capability.authorizationGeneration
     && !record.controller.signal.aborted && (!unused || record.state === 'UNUSED'), 'NETWORK_DISABLED')
+  record.userAuthorization?.assertCurrent()
 }
 function checkDestination(input: Parameters<typeof fetch>[0], init?: RequestInit): void {
   requireCondition(typeof input === 'string', 'LIVE_A_DESTINATION_REJECTED')
@@ -85,9 +89,13 @@ function checkDestination(input: Parameters<typeof fetch>[0], init?: RequestInit
     && init?.method === 'POST' && init.redirect === 'error', 'LIVE_A_DESTINATION_REJECTED')
 }
 
-/** Trusted host assembly only. This factory is deliberately absent from the CLI and public barrel.
+/** Low-level trusted primitive retained for offline fixtures, not a user-consent activation API.
+ * Real host assembly must use createAuthorizedLiveAHost and an authoritative consent source.
+ * This factory is deliberately absent from the CLI and public barrel.
  * The host attests prior user authorization; this cannot defend against arbitrary hostile local code. */
 export function createTrustedLiveAHost(dependencies: HostDependencies) {
+  // A consent-governed dependency bundle must never silently select the legacy primitive.
+  requireCondition(!('authorizationSource' in dependencies), 'LIVE_A_USE_AUTHORIZED_HOST')
   const owned = new WeakSet<LiveACapability>()
   const hostDependencies = Object.freeze({ ...dependencies })
   requireCondition(typeof dependencies.dispatchFetch === 'function' && typeof dependencies.credentialResolver === 'function', 'NETWORK_DISABLED')
@@ -217,6 +225,7 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
         check(record, true); checkDestination(url, init)
         requireCondition(!init?.signal?.aborted && !taskSignal.aborted, 'LIVE_A_CANCELLED_BEFORE_SEND')
         requireCondition(typeof init?.body === 'string' && sha256Canonical(JSON.parse(init.body)) === record.bodyDigest, 'LIVE_A_PAYLOAD_REJECTED')
+        requireCondition(record.exactBody === undefined || init.body === record.exactBody, 'LIVE_A_BODY_BYTES_REJECTED')
         const headers = new Headers(init?.headers)
         let headerCount = 0
         headers.forEach(() => { headerCount++ })
@@ -226,6 +235,7 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
         requireCondition(reservation && reservation === record.expectedReservationId && record.logicalRequestId
           && !record.reservationId && capability.grantId === record.owner.supervisorGrant.grant_id
           && capability.grantDigest === budgetGrantDigest(record.owner.supervisorGrant), 'LIVE_A_PHYSICAL_ADMISSION_REQUIRED')
+        record.userAuthorization?.consume()
         record.reservationId = reservation
       } catch (error) { preDispatchFailure(error instanceof ResponseGuardError ? error.code : 'LIVE_A_REQUEST_REJECTED') }
       record.state = 'CONSUMED'
@@ -352,4 +362,135 @@ function bindingFor(record: AdmissionRecord): SupervisorPlanBinding {
   return { identity: input.identity, baselineRevision: input.baselineRevision,
     baselineDigest: sha256Canonical({ objective: input.objective, constraints: input.requiredConstraints, acceptance: input.acceptanceBaseline, revision: input.baselineRevision }),
     authorityDigest: sha256Canonical({ tools: input.authorizedTools, resources: input.authorizedResources, maxSteps: input.maxSteps, maxStepAttempts: input.maxStepAttempts }), ...input.callBudget }
+}
+
+const approvalSchema = z.object({ authorizationId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/),
+  intentId: z.string(), taskId: z.string(), runId: z.string(), intentDigest: z.string(),
+  authorizationGeneration: z.number().int().positive(), approvalState: z.enum(['APPROVED', 'REVOKED']),
+  approvedScope: z.string(), approvedAt: z.string().datetime(), expiresAt: z.string().datetime(),
+  consumedState: z.enum(['UNUSED', 'CONSUMED']) }).strict()
+const blockedActivation = (): LiveAResult => Object.freeze({ status: 'BLOCKED', code: 'NETWORK_DISABLED',
+  network: 'NETWORK_DISABLED', planningValidated: false })
+const bodyBytesDigest = (body: string) => createHash('sha256').update(body, 'utf8').digest('hex')
+
+/** Consent-governed host assembly. No UI, environment resolver, default Fetch, or approval writer.
+ * Only this host's opaque intents can activate its private low-level capabilities. Ordinary
+ * callers cannot inject receipts, change dependencies or obtain the low-level issue primitive.
+ * Local code allowed to construct other trusted hosts remains outside this authority boundary.
+ */
+export function createAuthorizedLiveAHost(dependencies: HostDependencies & { authorizationSource: LiveAUserAuthorizationSource }) {
+  const source = dependencies.authorizationSource
+  requireCondition(source && typeof source.readCurrent === 'function' && typeof source.consume === 'function'
+    && typeof source.subscribe === 'function', 'LIVE_A_AUTHORITY_REQUIRED')
+  const read = source.readCurrent.bind(source), consume = source.consume.bind(source), subscribe = source.subscribe.bind(source)
+  const clock = dependencies.clock ?? (() => new Date())
+  const low = createTrustedLiveAHost({ dispatchFetch: dependencies.dispatchFetch,
+    credentialResolver: dependencies.credentialResolver, clock: dependencies.clock })
+  type Prepared = { intent: LiveAIntent; capability: LiveACapability; record: AdmissionRecord; activated: boolean
+    consumed: boolean; consumption: 'NOT_ATTEMPTED' | 'UNKNOWN' | 'CONSUMED'
+    terminal: boolean; approval?: LiveAUserApproval; assertCurrent: () => void }
+  const prepared = new WeakMap<LiveAIntent, Prepared>()
+  const owned = (intent: LiveAIntent): Prepared => {
+    const item = intent && typeof intent === 'object' ? prepared.get(intent) : undefined
+    requireCondition(item, 'NETWORK_DISABLED')
+    return item
+  }
+  return Object.freeze({
+    prepareLiveAIntent(): LiveAIntent {
+      const intentId = `intent-${randomUUID()}`
+      const capability = low.issue({ userAuthorizationId: intentId, taskId: `task-${randomUUID()}`, runId: `run-${randomUUID()}` })
+      const record = records.get(capability)!
+      const messages = supervisorPlanningMessages(record.input, bindingFor(record))
+      // Matches the existing Responses adapter's JSON.stringify payload, including property order.
+      const body = JSON.stringify({ model: MODEL.model_id, input: messages, tools: [], stream: false, max_output_tokens: OUTPUT_TOKENS })
+      const fields = { intentId, taskId: capability.taskId, runId: capability.runId, stage: 'LIVE-A' as const, role: 'supervisor' as const,
+        providerType: 'openai-responses' as const, model: 'gpt-6.1-sol' as const, method: 'POST' as const, url: URL_FIXED, credentialRef: CREDENTIAL_REF,
+        completePromptDigest: sha256Canonical(messages), requestPayloadDigest: bodyBytesDigest(body),
+        requestConstraintsDigest: capability.requestConstraintsDigest, budgetGrantId: capability.grantId, budgetGrantDigest: capability.grantDigest,
+        maxLogicalRequests: 1 as const, maxPhysicalSends: 1 as const, maxInputTokens: 16000 as const, maxOutputTokens: 2048 as const,
+        httpTimeoutMs: 20000 as const, httpRetries: 0 as const, taskRetries: 0 as const, allowedTools: Object.freeze([]) as readonly [],
+        absoluteDeadline: capability.deadline, authorizationGeneration: 1 }
+      const intent: LiveAIntent = Object.freeze({ ...fields, intentDigest: sha256Canonical(fields) })
+      const item: Prepared = { intent, capability, record, activated: false, consumed: false, consumption: 'NOT_ATTEMPTED', terminal: false,
+        assertCurrent: () => {
+          try {
+            const now = clock().getTime()
+            requireCondition(item.activated && !item.terminal && Number.isFinite(now) && now < Date.parse(intent.absoluteDeadline), 'LIVE_A_USER_AUTHORIZATION_INVALID')
+            const current = approvalSchema.parse(read(intentId))
+            requireCondition(current.intentId === intentId && current.taskId === intent.taskId && current.runId === intent.runId
+              && current.intentDigest === intent.intentDigest && current.approvedScope === intent.intentDigest
+              && current.authorizationGeneration === intent.authorizationGeneration && current.approvalState === 'APPROVED'
+              && Date.parse(current.approvedAt) <= now && Date.parse(current.expiresAt) > now
+              && Date.parse(current.expiresAt) <= Date.parse(intent.absoluteDeadline)
+              && Date.parse(current.approvedAt) < Date.parse(current.expiresAt)
+              && current.consumedState === (item.consumed ? 'CONSUMED' : 'UNUSED'), 'LIVE_A_USER_AUTHORIZATION_INVALID')
+            if (item.approval) {
+              requireCondition(sha256Canonical(current) === sha256Canonical({ ...item.approval,
+                consumedState: item.consumed ? 'CONSUMED' : 'UNUSED' }), 'LIVE_A_USER_AUTHORIZATION_CHANGED')
+            } else item.approval = Object.freeze(current)
+          } catch {
+            item.terminal = true
+            terminate(record, 'AUTHORIZATION_REVOKED', 'REVOKED')
+            throw new ResponseGuardError('LIVE_A_USER_AUTHORIZATION_INVALID')
+          }
+        } }
+      record.exactBody = body
+      record.userAuthorization = Object.freeze({ assertCurrent: item.assertCurrent, consume: () => {
+        item.assertCurrent()
+        requireCondition(!item.consumed && item.approval, 'LIVE_A_USER_AUTHORIZATION_CONSUMED')
+        // The trusted authority performs a synchronous compare-and-consume; no await or
+        // caller callbacks may intervene before the existing license consumption/dispatch.
+        item.consumption = 'UNKNOWN'
+        try { requireCondition(consume(item.approval) === true, 'LIVE_A_USER_AUTHORIZATION_CONSUME_FAILED') }
+        catch {
+          item.terminal = true; terminate(record, 'AUTHORIZATION_REVOKED', 'REVOKED')
+          throw new ResponseGuardError('LIVE_A_USER_AUTHORIZATION_CONSUME_FAILED')
+        }
+        item.consumed = true
+        item.consumption = 'CONSUMED'
+        item.assertCurrent()
+      } })
+      prepared.set(intent, item)
+      return intent
+    },
+    async activateApprovedLiveA(raw: Readonly<{ intent: LiveAIntent; signal?: AbortSignal }>): Promise<LiveAResult> {
+      const parsed = z.object({ intent: z.custom<LiveAIntent>(value => !!value && typeof value === 'object' && prepared.has(value as LiveAIntent)),
+        signal: z.instanceof(AbortSignal).optional() }).strict().safeParse(raw)
+      if (!parsed.success) return blockedActivation()
+      const item = owned(parsed.data.intent)
+      if (item.activated || item.terminal) return blockedActivation()
+      item.activated = true
+      let detach: (() => void) | undefined, timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        item.assertCurrent()
+        detach = subscribe(item.intent.intentId, () => { try { item.assertCurrent() } catch { /* Already terminal and aborted. */ } })
+        requireCondition(typeof detach === 'function', 'LIVE_A_AUTHORITY_SUBSCRIPTION_REQUIRED')
+        item.assertCurrent()
+        timer = setTimeout(() => { item.terminal = true; terminate(item.record, 'AUTHORIZATION_REVOKED', 'EXPIRED') },
+          Date.parse(item.approval!.expiresAt) - clock().getTime())
+        return await runLiveAOneShot({ taskId: item.intent.taskId, runId: item.intent.runId, capability: item.capability, signal: parsed.data.signal })
+      } catch {
+        item.terminal = true; terminate(item.record, 'AUTHORIZATION_REVOKED', 'REVOKED')
+        return blockedActivation()
+      } finally {
+        clearTimeout(timer)
+        try { detach?.() } catch { /* Disposer errors cannot restore consumed authority. */ }
+      }
+    },
+    revoke(intent: LiveAIntent): void {
+      const item = owned(intent)
+      item.terminal = true
+      low.revoke(item.capability)
+    },
+    async query(intent: LiveAIntent) {
+      const item = owned(intent)
+      if (item.activated) { try { item.assertCurrent() } catch { /* Report terminal facts. */ } }
+      return Object.freeze({ intent, userAuthorization: Object.freeze({
+        state: item.terminal ? 'TERMINATED' as const : item.consumed ? 'CONSUMED' as const : item.activated ? 'ACTIVE' as const : 'UNCONFIRMED' as const,
+        consumption: item.consumption,
+        authorizationId: item.approval?.authorizationId, generation: item.approval?.authorizationGeneration }),
+      license: Object.freeze({ state: item.record.state, generation: item.record.generation,
+        terminated: item.record.controller.signal.aborted }), observation: await low.query(intent.taskId, intent.runId, item.capability) })
+    },
+  })
 }

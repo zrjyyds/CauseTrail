@@ -20,3 +20,4 @@ export * from './static-task-budget-allocation.js'
 export * from './staged-readonly-e2e-runner.js'
 // Issuance stays in the explicit trusted-host module; ordinary consumers get only a closed runner.
 export { runLiveAOneShot, type LiveACapability, type LiveAObservation, type LiveAResult } from './live-a-transport-admission.js'
+export type { LiveAIntent, LiveAUserApproval, LiveAUserAuthorizationSource } from './live-a-user-authorization.js'
