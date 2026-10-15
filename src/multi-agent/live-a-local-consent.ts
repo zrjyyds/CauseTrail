@@ -8,7 +8,7 @@ export type LiveATerminalPort = Readonly<{
   open: (signal: AbortSignal) => Promise<'INTERACTIVE' | 'NON_INTERACTIVE'>
   present: (text: string, signal: AbortSignal) => Promise<Readonly<{ kind: 'DISPLAYED'; digest: string; utf8Bytes: number }> | Readonly<{ kind: 'FAILED' | 'TRUNCATED' }>>
   read: (signal: AbortSignal) => Promise<Readonly<{ kind: 'LINE'; line: string }> | Readonly<{ kind: 'EOF' | 'CANCEL' }>>
-  close: () => void
+  close: () => void | Promise<void>
 }>
 export type LocalConsentState = 'PREPARED' | 'DISPLAYED' | 'APPROVED' | 'CONSUMED' | 'CANCELLED' | 'EXPIRED' | 'REVOKED'
 export const liveADisplayDigest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -47,6 +47,13 @@ export function createLiveALocalConsent(dependencies: Readonly<{
   let disclosure: LiveAIntentDisclosure | undefined, approval: LiveAUserApproval | undefined
   let state: LocalConsentState = 'PREPARED', generation = 1, attempted = false, sealed = false, closed = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  const closeOnce = () => {
+    if (closed) return
+    // This marks the close request, not completion of underlying terminal cleanup.
+    closed = true
+    try { void Promise.resolve(close()).then(undefined, () => undefined) }
+    catch { /* Synchronous close/normalization failures cannot restore authority. */ }
+  }
   const terminal = () => ['CANCELLED', 'EXPIRED', 'REVOKED'].includes(state)
   const now = () => { const value = clock().getTime(); requireCondition(Number.isFinite(value), 'LIVE_A_CLOCK_INVALID'); return value }
   const live = () => !sealed && !terminal() && !!disclosure && now() < Date.parse(disclosure.authorizationExpiry)
@@ -59,13 +66,13 @@ export function createLiveALocalConsent(dependencies: Readonly<{
       controller.abort(new ResponseGuardError('LIVE_A_INTERACTION_TERMINATED'))
       const pending = [...listeners]
       listeners.clear()
-      if (!closed) { closed = true; try { close() } catch { /* Terminal even if the port refuses cleanup. */ } }
+      closeOnce()
       for (const listener of pending) { try { listener() } catch { /* Terminal state survives subscriber errors. */ } }
     }
   }
   const seal = () => {
     sealed = true; clearTimeout(timer); listeners.clear()
-    if (!closed) { closed = true; try { close() } catch { /* No restoration on close failure. */ } }
+    closeOnce()
   }
   const source: LiveAUserAuthorizationSource = Object.freeze({
     readCurrent: (id: string) => disclosure?.intent.intentId === id ? approval : undefined,

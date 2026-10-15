@@ -1,14 +1,131 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { spawnSync } from 'node:child_process'
 import { createAuthorizedLiveAHost } from '../src/multi-agent/live-a-transport-admission.js'
 import { createLiveALocalConsent, liveADisplayDigest, renderLiveADisclosure, type LiveATerminalPort } from '../src/multi-agent/live-a-local-consent.js'
 import { sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import type { LiveAUserAuthorizationSource } from '../src/multi-agent/live-a-user-authorization.js'
 
+test('close: immediate rejection is handled without a process-level listener or sensitive stderr', () => {
+  const script = `
+    import assert from 'node:assert/strict';
+    import { createLiveALocalConsent } from ${JSON.stringify(new URL('../src/multi-agent/live-a-local-consent.ts', import.meta.url).href)};
+    let closes = 0;
+    const authority = createLiveALocalConsent({ clock: () => new Date(), entropy: () => 'unused_entropy_12345', terminal: {
+      open: async () => 'NON_INTERACTIVE', present: async () => ({ kind: 'FAILED' }), read: async () => ({ kind: 'EOF' }),
+      close: async () => { closes++; throw new Error('OFFLINE_CLOSE_SECRET Authorization: Bearer OFFLINE_CLOSE_ONLY'); }
+    } });
+    authority.cancel(); authority.seal(); authority.revoke();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closes, 1); assert.equal(authority.snapshot().state, 'CANCELLED');
+    assert.equal(authority.snapshot().consumed, false);
+  `
+  const result = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--import',
+    new URL('./offline-network-guard.mjs', import.meta.url).href, '--import', 'tsx', '--input-type=module', '-'],
+  { input: script, encoding: 'utf8', timeout: 10000, cwd: new URL('../', import.meta.url) })
+  assert.equal(result.error, undefined, 'isolated close diagnostic must complete')
+  assert.equal(result.status, 0, 'close rejection must not terminate the isolated process')
+  assert.equal(result.stderr, '', 'close failure must not be written to stderr')
+  assert.equal(result.stdout, '', 'close failure must not be written to stdout')
+})
+
 function deferred<T>() {
   let resolve!: (value: T) => void
   const promise = new Promise<T>(yes => { resolve = yes })
   return { promise, resolve }
+}
+
+function assertIsolatedClose(script: string): void {
+  const result = spawnSync(process.execPath, ['--unhandled-rejections=strict', '--import',
+    new URL('./offline-network-guard.mjs', import.meta.url).href, '--import', 'tsx', '--input-type=module', '-'],
+  { input: script, encoding: 'utf8', timeout: 10000, cwd: new URL('../', import.meta.url) })
+  assert.equal(result.error, undefined, 'isolated cleanup must finish without waiting for the terminal')
+  assert.equal(result.status, 0, 'isolated cleanup assertions and strict rejection checks must pass')
+  assert.equal(result.stderr, '', 'cleanup must not expose raw errors on stderr')
+  assert.equal(result.stdout, '', 'cleanup must not expose raw errors on stdout')
+}
+
+for (const [mode, lifecycle] of [
+  ['void', 'cancel-dispose'], ['throw', 'cancel-dispose'], ['pending', 'cancel-dispose'],
+  ['fulfilled', 'cancel-dispose'], ['late-reject', 'cancel-dispose'],
+  ['then-getter', 'cancel-dispose'], ['then-reject', 'cancel-dispose'],
+  ['late-reject', 'dispose-cancel'], ['late-reject', 'confirm-failure'],
+  ['late-reject', 'timeout'], ['late-reject', 'success'], ['late-reject', 'late-input'],
+] as const) {
+  test(`close: ${mode} during ${lifecycle} is bounded, idempotent and cannot restore authorization`, () => {
+    assertIsolatedClose(`
+      import assert from 'node:assert/strict';
+      import { createLiveAHostComposition } from ${JSON.stringify(new URL('../src/multi-agent/live-a-host-composition.ts', import.meta.url).href)};
+      import { liveADisplayDigest } from ${JSON.stringify(new URL('../src/multi-agent/live-a-local-consent.ts', import.meta.url).href)};
+      const mode = ${JSON.stringify(mode)}, lifecycle = ${JSON.stringify(lifecycle)};
+      const secret = 'OFFLINE_CLOSE_SECRET Authorization: Bearer OFFLINE_CLOSE_ONLY';
+      let settleClose, rejectClose, releaseRead, enteredRead, view = '', closes = 0, sends = 0, reads = 0, elapsed = 0;
+      const waitingRead = new Promise(resolve => { enteredRead = resolve; });
+      const closing = new Promise((resolve, reject) => { settleClose = resolve; rejectClose = reject; });
+      const terminal = {
+        open: async () => 'INTERACTIVE',
+        present: async text => { view = text; return { kind: 'DISPLAYED', digest: liveADisplayDigest(text), utf8Bytes: Buffer.byteLength(text) }; },
+        read: async () => {
+          if (lifecycle === 'confirm-failure') return { kind: 'EOF' };
+          if (lifecycle === 'late-input') { enteredRead(); return new Promise(resolve => { releaseRead = resolve; }); }
+          return { kind: 'LINE', line: view.match(/Confirm once: (.*)\\n$/)[1] };
+        },
+        close: () => {
+          closes++;
+          if (mode === 'void') return;
+          if (mode === 'throw') throw new Error(secret);
+          if (mode === 'then-getter') return { get then() { throw new Error(secret); } };
+          if (mode === 'then-reject') return { then(_resolve, reject) { reject(new Error(secret)); } };
+          return closing;
+        }
+      };
+      function response(init) {
+        const payload = JSON.parse(init.body), { task, binding } = JSON.parse(payload.input[1].content);
+        const plan = { schemaVersion: '1.0', planId: 'close-offline-plan', objective: task.objective, assumptions: [],
+          constraints: task.requiredConstraints, successCriteria: task.acceptanceBaseline, createdAt: new Date().toISOString(), revision: 1,
+          steps: [{ id: 'ack', title: 'Acknowledge', description: 'Propose ACK', dependsOn: [], allowedTools: ['none'], expectedInputs: [],
+            expectedOutputs: ['ACK'], successCriteria: [], maxAttempts: 1, optional: false }] };
+        return new Response(JSON.stringify({ model: 'gpt-6.1-sol', status: 'completed', output: [{ type: 'message', role: 'assistant',
+          content: [{ type: 'output_text', text: JSON.stringify({ binding, plan, stepResources: [{ stepId: 'ack', resourceIds: [] }] }) }] }],
+          usage: { input_tokens: 100, output_tokens: 100, total_tokens: 200 } }));
+      }
+      const root = createLiveAHostComposition({ terminal, entropy: () => 'close_deterministic_challenge_123',
+        time: { wallTime: () => Date.now(), monotonicTime: () => elapsed },
+        readCredential: () => { reads++; return 'OFFLINE_ROOT_CLOSE_ONLY'; },
+        fetchImpl: (_url, init) => { sends++; return Promise.resolve(response(init)); } });
+      let outcome;
+      if (lifecycle === 'late-input') {
+        const confirming = root.prepareAndConfirm(); await waitingRead;
+        root.dispose(); root.cancel();
+        rejectClose(new Error(secret));
+        releaseRead({ kind: 'LINE', line: view.match(/Confirm once: (.*)\\n$/)[1] });
+        outcome = await confirming; assert.equal(outcome.status, 'BLOCKED');
+      } else {
+        const preparation = await root.prepareAndConfirm();
+        assert.equal(preparation.status, lifecycle === 'confirm-failure' ? 'BLOCKED' : 'APPROVED');
+        if (lifecycle === 'success') { outcome = await root.execute(); assert.equal(outcome.status, 'COMPLETED'); }
+        if (lifecycle === 'timeout') { elapsed = 180000; outcome = await root.execute(); assert.equal(outcome.status, 'BLOCKED'); }
+        if (lifecycle === 'dispose-cancel') { root.dispose(); root.cancel(); }
+        else { root.cancel(); root.dispose(); }
+      }
+      assert.equal(closes, 1);
+      const before = await root.query(), serialized = JSON.stringify({ before, outcome });
+      assert.equal(before.authorization.listenerCount, 0);
+      assert.ok(!serialized.includes(secret));
+      if (mode === 'late-reject' && lifecycle !== 'late-input') rejectClose(new Error(secret));
+      if (mode === 'fulfilled') settleClose();
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(JSON.stringify({ before, outcome }), serialized);
+      assert.deepEqual((await root.query()).authorization, before.authorization);
+      assert.equal((await root.execute()).status, 'BLOCKED');
+      assert.equal((await root.prepareAndConfirm()).status, 'BLOCKED');
+      root.dispose(); root.cancel(); assert.equal(closes, 1);
+      assert.equal(reads, lifecycle === 'success' ? 1 : 0);
+      assert.equal(sends, lifecycle === 'success' ? 1 : 0);
+      assert.equal(before.authorization.consumed, lifecycle === 'success');
+    `)
+  })
 }
 function fixture(change: Partial<LiveATerminalPort> = {}) {
   let elapsed = 0, view = '', reads = 0, closes = 0
@@ -27,6 +144,32 @@ function fixture(change: Partial<LiveATerminalPort> = {}) {
   authority.register(disclosure)
   return { authority, disclosure, intent, host, view: () => view, reads: () => reads, closes: () => closes, advance: (ms: number) => { elapsed += ms } }
 }
+
+test('close: synchronous cleanup reentry through end and seal cannot invoke close again', async () => {
+  let calls = 0
+  const f = fixture({ close: () => { calls++; f.authority.cancel(); f.authority.seal(); f.authority.revoke() } })
+  await f.authority.confirm()
+  f.authority.cancel(); f.authority.seal(); f.authority.revoke()
+  assert.equal(calls, 1); assert.equal(f.authority.snapshot().state, 'CANCELLED')
+  assert.equal(f.authority.snapshot().consumed, false)
+})
+
+test('close: expiry clears subscribers and late rejection cannot alter the terminal snapshot', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let rejectClose!: (error: Error) => void, calls = 0, notifications = 0
+  const pending = new Promise<void>((_resolve, reject) => { rejectClose = reject })
+  const f = fixture({ close: () => { calls++; return pending } })
+  await f.authority.confirm()
+  f.authority.source.subscribe(f.intent.intentId, () => { notifications++ })
+  f.advance(180000); context.mock.timers.tick(180000)
+  const snapshot = f.authority.snapshot()
+  assert.equal(snapshot.state, 'EXPIRED'); assert.equal(snapshot.listenerCount, 0)
+  assert.equal(notifications, 1); assert.equal(calls, 1)
+  rejectClose(new Error('OFFLINE_CLOSE_EXPIRY_ONLY'))
+  await new Promise<void>(resolve => setImmediate(resolve))
+  f.authority.cancel(); f.authority.seal(); f.authority.revoke()
+  assert.deepEqual(f.authority.snapshot(), snapshot); assert.equal(calls, 1)
+})
 
 test('disclosure: original bytes, prompt and nested snapshots remain frozen and owner bound', () => {
   const f = fixture(), { disclosure: d, intent } = f
