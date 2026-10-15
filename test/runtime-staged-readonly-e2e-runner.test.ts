@@ -767,8 +767,9 @@ test('configuration-shaped data cannot replace fixed providers, credential refs 
 for (const altered of ['binding', 'expired'] as const) test(`HUMAN_REQUIRED rejects ${altered} confirmation from the trusted lookup`, async () => {
   await harness('LIVE-C', async (input, calls) => {
     const original = input.control!.humans
+    const expiredAt = altered === 'expired' ? new Date(Date.now() - 1000).toISOString() : ''
     const change = (value: TrustedHumanConfirmation) => ({ ...value,
-      ...(altered === 'binding' ? { bindingDigest: '0'.repeat(64) } : { expiresAt: new Date(Date.now() - 1000).toISOString() }) })
+      ...(altered === 'binding' ? { bindingDigest: '0'.repeat(64) } : { expiresAt: expiredAt }) })
     const humans = Object.assign(async (ref: string) => { const value = await original(ref); return value && change(value) },
       { readCurrent: (ref: string) => { const current = original.readCurrent!(ref); return current && { ...current, value: change(current.value) } } })
     const result = await runStagedReadonlyE2E({ ...input, control: { ...input.control!, humans } })
