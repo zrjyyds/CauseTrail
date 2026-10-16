@@ -444,7 +444,7 @@ for (const kind of ['reject', 'type-error', 'throw', 'abort-error', 'custom-abor
   assert.equal(summary.code, 'LIVE_A_TRANSPORT_FAILED'); assert.equal(summary.failureStage, 'FETCH')
   assert.equal(summary.failureCause, ['abort-error', 'custom-abort-error', 'unknown'].includes(kind) ? 'UNKNOWN' : 'TRANSPORT_FAILURE')
   assert.equal(summary.underlyingFetch, kind === 'throw' ? 'THREW_SYNCHRONOUSLY' : 'REJECTED')
-  assert.equal(summary.responseBody, 'NOT_STARTED')
+  assert.equal(summary.responseBody, 'NOT_STARTED'); assert.equal(summary.httpStatus, null)
   assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED'); assert.equal(f.sends(), 1)
 })
 
@@ -463,7 +463,7 @@ test('diagnostic: HTTP timer aborts pending Fetch at 20000ms and preserves its f
   assert.equal(sendSignal!.aborted, true); assert.equal(summary.consentState, 'CONSUMED')
   assert.equal(summary.code, 'HTTP_TIMEOUT'); assert.equal(summary.failureCause, 'HTTP_TIMEOUT')
   assert.equal(summary.failureStage, 'FETCH'); assert.equal(summary.underlyingFetch, 'REJECTED')
-  assert.equal(summary.responseBody, 'NOT_STARTED')
+  assert.equal(summary.responseBody, 'NOT_STARTED'); assert.equal(summary.httpStatus, null)
 })
 
 test('diagnostic: terminal cancellation after dispatch revokes consent but cannot restore a consumed license', async () => {
@@ -476,7 +476,7 @@ test('diagnostic: terminal cancellation after dispatch revokes consent but canno
   const summary = await cliSnapshot(await running)
   assertOneOfflineAttempt(f, summary)
   assert.equal(sendSignal!.aborted, true); assert.equal(summary.consentState, 'CANCELLED')
-  assert.equal(summary.code, 'TASK_CANCELLED'); assert.equal(summary.failureCause, 'TASK_CANCELLED')
+  assert.equal(summary.code, 'TASK_CANCELLED'); assert.equal(summary.failureCause, 'TASK_CANCELLED'); assert.equal(summary.httpStatus, null)
   assert.equal(summary.underlyingFetch, 'REJECTED')
   assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED'); assert.equal(f.sends(), 1)
   assert.equal(f.input.isRaw, false)
@@ -519,8 +519,10 @@ for (const [fault, stage, code] of [
   const f = fixture({ fault, ...(fault === 'read' ? { source: () => Promise.resolve(new Response(new ReadableStream({
     start(controller) { controller.error(Error('OFFLINE_DIAGNOSTIC_PRIVATE')) },
   }))) } : {}) })
-  const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
   assertOneOfflineAttempt(f, summary)
+  assert.equal(summary.httpStatus, fault === '401' ? 401 : 200)
+  assert.equal(production.result!.observation!.transport.httpStatus, summary.httpStatus)
   assert.equal(summary.underlyingFetch, 'FULFILLED'); assert.equal(summary.failureStage, stage)
   assert.equal(summary.code, code); assert.equal(summary.failureCause, 'UNKNOWN')
 })
@@ -564,6 +566,8 @@ for (const race of ['deadline', 'cancel'] as const) test(`P2 snapshot: final ${r
   assert.equal(production.code, code); assert.equal(summary.code, code)
   assert.deepEqual(observed.failure, { stage: 'POST_RESPONSE', cause: code })
   assert.equal(summary.failureStage, 'POST_RESPONSE'); assert.equal(summary.failureCause, code)
+  assert.equal(observed.transport.httpStatus, 200); assert.equal(summary.httpStatus, 200)
+  assert.equal(historical!.run!.observation.transport.httpStatus, 200)
   assert.equal(observed.ledger, finalLedger)
   assert.equal(observed.ledger.reservations.filter(item => item.operation.kind === 'MODEL_REQUEST').length, 1)
   assert.equal(observed.ledger.consumed.provider_attempts, 1)
@@ -580,4 +584,38 @@ for (const race of ['deadline', 'cancel'] as const) test(`P2 snapshot: final ${r
   assert.equal(JSON.stringify(historical), historicalJSON)
   assert.equal(commits, settledCommits); assert.equal(f.sends(), 1)
   assert.deepEqual(await cliSnapshot(production), summary)
+})
+
+for (const status of [400, 401, 403, 404, 429, 500, 502]) test(`HTTP status: ${status} is retained without reading private error content or retrying`, async () => {
+  let bodyReads = 0
+  const f = fixture({ source: () => {
+    const reply = new Response('OFFLINE_DIAGNOSTIC_PRIVATE', { status })
+    for (const name of ['headers', 'statusText', 'url']) Object.defineProperty(reply, name, { get() { assert.fail('private response metadata read') } })
+    Object.defineProperty(reply, 'body', { get() { return new ReadableStream({
+      pull(controller) { bodyReads++; controller.error(Error('PRIVATE_BODY_READ')) },
+    }, { highWaterMark: 0 }) } })
+    return Promise.resolve(reply)
+  } })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(production.result!.observation!.transport.httpStatus, status)
+  assert.equal(summary.httpStatus, status); assert.equal(typeof summary.httpStatus, 'number')
+  assert.equal(summary.code, 'PROVIDER_HTTP_FAILURE'); assert.equal(summary.failureStage, 'HTTP_STATUS')
+  assert.equal(summary.failureCause, 'UNKNOWN'); assert.equal(summary.responseBody, 'NOT_STARTED')
+  assert.equal(summary.underlyingFetch, 'FULFILLED'); assert.equal(bodyReads, 0)
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED'); assert.equal(f.sends(), 1)
+})
+
+test('HTTP status: invalid or missing response status remains null in core and CLI', async () => {
+  for (const status of [undefined, null, '401', NaN, Infinity, 401.5, 99, 600]) {
+    const f = fixture({ source: () => {
+      const reply = new Response(null, { status: 401 })
+      Object.defineProperty(reply, 'status', { value: status })
+      return Promise.resolve(reply)
+    } })
+    const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+    assertOneOfflineAttempt(f, summary)
+    assert.equal(production.result!.observation!.transport.httpStatus, null)
+    assert.equal(summary.httpStatus, null); assert.equal(summary.code, 'PROVIDER_HTTP_FAILURE')
+  }
 })

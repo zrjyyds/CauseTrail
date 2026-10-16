@@ -13,6 +13,8 @@ function member<const T extends readonly string[]>(value: unknown, allowed: T): 
 const flag = (value: unknown) => typeof value === 'boolean' ? value : missing
 const count = (value: unknown) => value === 0 || value === 1 ? value : missing
 
+const httpStatus = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : null
+
 // code is an open string in the core contract. Never echo unrecognized text.
 const safeCodes = ['NETWORK_DISABLED', 'LIVE_A_PRODUCTION_BLOCKED', 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED',
   'LIVE_A_CREDENTIAL_UNAVAILABLE', 'LIVE_A_FAILED', 'ACCOUNTING_EXCEEDED', 'HTTP_TIMEOUT',
@@ -76,6 +78,7 @@ export async function runLiveAProductionCli(args: readonly string[], start: Star
       approvalConsumed: flag(query?.authorization.consumed),
       licenseState: member(query?.run?.license.state, ['UNUSED', 'CONSUMED', 'REVOKED', 'EXPIRED']),
       controlledCalls: count(query?.transport.controlledCalls), nativeFetchInvoked, physicalSends, planningValidated,
+      httpStatus: httpStatus(observation?.transport.httpStatus),
       responseBody: member(observation?.transport.responseBody, ['NOT_STARTED', 'PENDING', 'SUCCEEDED', 'FAILED']),
       underlyingFetch: member(observation?.transport.underlyingFetch,
         ['NOT_CALLED', 'PENDING', 'FULFILLED', 'REJECTED', 'THREW_SYNCHRONOUSLY']),

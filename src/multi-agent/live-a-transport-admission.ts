@@ -31,6 +31,7 @@ type FailureStage = 'PRE_SEND' | 'FETCH' | 'HTTP_STATUS' | 'RESPONSE_BODY' | 'RE
 type FailureCause = 'HTTP_TIMEOUT' | 'TASK_CANCELLED' | 'TASK_DEADLINE_EXCEEDED' | 'AUTHORIZATION_REVOKED' | 'TRANSPORT_FAILURE' | 'UNKNOWN'
 type FailureDiagnostic = Readonly<{ stage: FailureStage; cause: FailureCause }>
 type TransportObservation = {
+  httpStatus: number | null
   localWait: 'NOT_STARTED' | 'PENDING' | 'LOCAL_WAIT_FINISHED'
   underlyingFetch: 'NOT_CALLED' | 'PENDING' | 'FULFILLED' | 'REJECTED' | 'THREW_SYNCHRONOUSLY'
   responseBody: 'NOT_STARTED' | 'PENDING' | 'SUCCEEDED' | 'FAILED'
@@ -161,7 +162,7 @@ export function createTrustedLiveAHost(dependencies: HostDependencies) {
       const record: AdmissionRecord = { capability, dependencies: hostDependencies, owner, input: baseline, bodyDigest,
         state: 'UNUSED', phase: 'PRE_SEND', generation: 1, started: false, controller: new AbortController(),
         timer: setTimeout(() => terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED'), TASK_MS),
-        transport: { localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED' },
+        transport: { httpStatus: null, localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED' },
         modelCompleted: false, physicalSends: 0, inputEstimate }
       record.timer.unref()
       records.set(capability, record); owned.add(capability); taskClaims.add(claim); authorizationClaims.add(input.userAuthorizationId)
@@ -285,6 +286,8 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
         return received
       })
       record.phase = 'HTTP_STATUS'
+      const status = response.status
+      transport.httpStatus = typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null
       requireCondition(response.ok && !response.redirected, 'PROVIDER_HTTP_FAILURE')
       record.phase = 'RESPONSE_BODY'
       transport.responseBody = 'PENDING'

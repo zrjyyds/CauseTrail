@@ -180,7 +180,7 @@ test('payload: explicit nonstreaming, fixed model/output, no tools, same Runtime
   assert.deepEqual(body.tools, []); assert.equal(new Headers(init!.headers).get('authorization'), `Bearer ${SENTINEL}`)
   assert.ok(Object.isFrozen(f.capability)); assert.ok(!JSON.stringify(f.capability).includes(SENTINEL))
   const o = result.observation!, reservation = modelReservation(o)
-  assert.deepEqual(o.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+  assert.deepEqual(o.transport, { httpStatus: 200, localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
     responseBody: 'SUCCEEDED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(o.accounting, 'BUDGET_SETTLEMENT_COMPLETED'); assert.equal(o.transport.localWait, 'LOCAL_WAIT_FINISHED')
   assert.equal(o.model, 'MODEL_PROCESSING_COMPLETED'); assert.equal(o.ledger.consumed.turns, 1)
@@ -434,7 +434,7 @@ test('observation: local cancellation finishes waiting while the original Fetch 
   const result = await running
   assert.equal(result.status, 'FAILED')
   assert.equal(underlyingSettled, false)
-  assert.deepEqual(result.observation!.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'PENDING',
+  assert.deepEqual(result.observation!.transport, { httpStatus: null, localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'PENDING',
     responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(result.observation!.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
   assert.equal(modelReservation(result.observation!).accounting_quality, 'ESTIMATED')
@@ -491,14 +491,14 @@ test('observation: fulfilled headers and pending body remain distinct until raw 
   const running = runLiveAOneShot(f.input)
   await reading.promise
   const before = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
-  assert.deepEqual(before.transport, { localWait: 'PENDING', underlyingFetch: 'FULFILLED',
+  assert.deepEqual(before.transport, { httpStatus: 200, localWait: 'PENDING', underlyingFetch: 'FULFILLED',
     responseBody: 'PENDING', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(before.accounting, 'ACCOUNTING_UNCERTAIN')
   assert.equal(modelReservation(before).state, 'RESERVED')
   release.resolve()
   const result = await running, after = result.observation!
   assert.equal(result.status, 'COMPLETED')
-  assert.deepEqual(after.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+  assert.deepEqual(after.transport, { httpStatus: 200, localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
     responseBody: 'SUCCEEDED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(after.model, 'MODEL_PROCESSING_COMPLETED')
   assert.equal(after.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
@@ -551,7 +551,7 @@ for (const outcome of ['reject', 'throw'] as const) test(`observation: Fetch ${o
   const capability = host.issue(id), input = { taskId: id.taskId, runId: id.runId, capability }
   const result = await runLiveAOneShot(input), observed = result.observation!
   assert.equal(result.status, 'FAILED')
-  assert.deepEqual(observed.transport, { localWait: 'LOCAL_WAIT_FINISHED',
+  assert.deepEqual(observed.transport, { httpStatus: null, localWait: 'LOCAL_WAIT_FINISHED',
     underlyingFetch: outcome === 'throw' ? 'THREW_SYNCHRONOUSLY' : 'REJECTED', responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(observed.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
   assert.equal(modelReservation(observed).accounting_quality, 'ESTIMATED')
@@ -570,7 +570,7 @@ for (const fault of ['size', 'utf8', 'json', 'usage'] as const) test(`observatio
   })
   const result = await runLiveAOneShot(f.input), observed = result.observation!
   assert.equal(result.status, 'FAILED')
-  assert.deepEqual(observed.transport, { localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
+  assert.deepEqual(observed.transport, { httpStatus: 200, localWait: 'LOCAL_WAIT_FINISHED', underlyingFetch: 'FULFILLED',
     responseBody: 'FAILED', bodyFailure: fault === 'size' ? 'SIZE_LIMIT_EXCEEDED' : 'PROCESSING_FAILED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(observed.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
   assert.equal(modelReservation(observed).accounting_quality, 'ESTIMATED')
@@ -580,7 +580,7 @@ for (const fault of ['size', 'utf8', 'json', 'usage'] as const) test(`observatio
 
 test('observation: an issued but unstarted task does not claim a Fetch or local wait', async () => {
   const f = setup(), observed = await f.host.query(f.identity.taskId, f.identity.runId, f.capability)
-  assert.deepEqual(observed.transport, { localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED',
+  assert.deepEqual(observed.transport, { httpStatus: null, localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED',
     responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(observed.accounting, 'ACCOUNTING_UNCERTAIN'); assert.equal(observed.physicalSends, 0)
   assert.equal(f.host.inspect(f.capability).state, 'UNUSED'); assert.equal(f.refs.length, 0)
@@ -592,7 +592,7 @@ for (const fault of ['credential', 'destination'] as const) test(`observation: u
   const f = setup(undefined, () => fault === 'credential' ? undefined : SENTINEL)
   const result = await runLiveAOneShot(f.input), observed = result.observation!
   assert.equal(result.status, 'BLOCKED'); assert.equal(f.calls.length, 0)
-  assert.deepEqual(observed.transport, { localWait: fault === 'credential' ? 'NOT_STARTED' : 'LOCAL_WAIT_FINISHED',
+  assert.deepEqual(observed.transport, { httpStatus: null, localWait: fault === 'credential' ? 'NOT_STARTED' : 'LOCAL_WAIT_FINISHED',
     underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED', remote: 'REMOTE_COMPLETION_UNKNOWN' })
   assert.equal(modelReservation(observed).state, 'RELEASED')
   assert.equal(observed.ledger.consumed.provider_attempts, 0)
@@ -609,6 +609,7 @@ test('observation: a late historical Fetch update cannot contaminate a different
   await new Promise<void>(resolve => setImmediate(resolve))
   const firstNow = await first.host.query(first.identity.taskId, first.identity.runId, first.capability)
   const otherNow = await other.host.query(other.identity.taskId, other.identity.runId, other.capability)
+  assert.equal(firstNow.transport.httpStatus, null); assert.equal(stopped.observation!.transport.httpStatus, null)
   assert.equal(firstNow.transport.underlyingFetch, 'REJECTED')
   assert.equal(stopped.observation!.transport.underlyingFetch, 'PENDING')
   assert.deepEqual(otherNow.transport, completed.observation!.transport)

@@ -11,7 +11,7 @@ import ts from 'typescript'
 const { createContext, SourceTextModule, SyntheticModule } = vm
 
 if (typeof SourceTextModule !== 'function') {
-  test('CLI source in a capability-isolated VM (23 offline cases)', () => {
+  test('CLI source in a capability-isolated VM (24 offline cases)', () => {
     const windows = process.platform === 'win32'
     const environment: Record<string, string> = { TSX_DISABLE_CACHE: '1',
       PATH: dirname(process.execPath) + (windows ? ';C:\\Windows\\System32;C:\\Windows' : ':/usr/bin:/bin') }
@@ -21,7 +21,7 @@ if (typeof SourceTextModule !== 'function') {
     const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '--import', 'tsx',
       '--test', fileURLToPath(import.meta.url)], { env: environment, encoding: 'utf8', timeout: 30000 })
     assert.equal(child.status, 0, child.stdout + child.stderr)
-    assert.match(child.stdout, /# pass 23\b/)
+    assert.match(child.stdout, /# pass 24\b/)
   })
 } else {
 
@@ -125,7 +125,7 @@ test('whitelist excludes secrets, unknown codes, arbitrary nested strings and to
   assert.ok(!seen.output.join('').includes(secret))
   assert.deepEqual(Object.keys(safe).sort(), ['exitCode', 'classification', 'status', 'code', 'consentState',
     'approvalConsumed', 'licenseState', 'controlledCalls', 'nativeFetchInvoked', 'physicalSends', 'planningValidated',
-    'responseBody', 'underlyingFetch', 'remote', 'accounting', 'failureStage', 'failureCause'].sort())
+    'responseBody', 'underlyingFetch', 'remote', 'accounting', 'failureStage', 'failureCause', 'httpStatus'].sort())
 })
 
 test('exception is fixed, sanitized and never retried', async () => {
@@ -179,6 +179,18 @@ test('diagnostics permit only fixed scalars and never serialize nested private d
   const safe = JSON.parse(seen.output[0])
   assert.equal(safe.failureStage, 'NOT_OBSERVED'); assert.equal(safe.failureCause, 'NOT_OBSERVED')
   assert.ok(!seen.output.join('').includes(secret))
+})
+
+test('HTTP status accepts only integer numbers without coercing or serializing objects', async () => {
+  const hostile = { toJSON() { assert.fail('toJSON forbidden') }, valueOf() { assert.fail('coercion forbidden') }, toString() { assert.fail('conversion forbidden') } }
+  for (const status of [undefined, null, '401', hostile, NaN, Infinity, 401.5, 99, 600, 0, 100, 599, 401]) {
+    const value = result('FAILED')
+    Object.assign(value.result.observation.transport, { httpStatus: status })
+    const seen = await load(['LIVE_A_ONE_SHOT'], { value })
+    assert.equal(JSON.parse(seen.output[0]).httpStatus,
+      typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null)
+    assert.equal(seen.calls, 1)
+  }
 })
 
 }
