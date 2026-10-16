@@ -27,6 +27,9 @@ const CREDENTIAL_REF = 'env:MINICODE_SUPERVISOR_API_KEY'
 const MODEL = Object.freeze({ provider_id: 'live-a-supervisor-responses', model_id: 'gpt-6.1-sol', model_version: 'configured-unverified' })
 const TASK_MS = 180_000, HTTP_MS = 20_000, SETTLEMENT_MS = 100, OUTPUT_TOKENS = 2048, INPUT_TOKENS = 16_000
 type LicenseState = 'UNUSED' | 'CONSUMED' | 'REVOKED' | 'EXPIRED'
+type FailureStage = 'PRE_SEND' | 'FETCH' | 'HTTP_STATUS' | 'RESPONSE_BODY' | 'RESPONSE_PROTOCOL' | 'SUPERVISOR_PLAN' | 'POST_RESPONSE'
+type FailureCause = 'HTTP_TIMEOUT' | 'TASK_CANCELLED' | 'TASK_DEADLINE_EXCEEDED' | 'AUTHORIZATION_REVOKED' | 'TRANSPORT_FAILURE' | 'UNKNOWN'
+type FailureDiagnostic = Readonly<{ stage: FailureStage; cause: FailureCause }>
 type TransportObservation = {
   localWait: 'NOT_STARTED' | 'PENDING' | 'LOCAL_WAIT_FINISHED'
   underlyingFetch: 'NOT_CALLED' | 'PENDING' | 'FULFILLED' | 'REJECTED' | 'THREW_SYNCHRONOUSLY'
@@ -34,12 +37,12 @@ type TransportObservation = {
   bodyFailure?: 'SIZE_LIMIT_EXCEEDED' | 'HTTP_TIMEOUT' | 'TASK_CANCELLED' | 'TASK_DEADLINE_EXCEEDED'
     | 'AUTHORIZATION_REVOKED' | 'PROCESSING_FAILED'
 }
-// One observer per physical call. It retains no capability, credential, ledger or error text.
-function observeFetchSettlement(pending: Promise<Response>, transport: TransportObservation, signal: AbortSignal): void {
+// One observer per physical call. No rejection object or text is retained in diagnostics.
+function observeFetchSettlement(pending: Promise<Response>, transport: TransportObservation, signal: AbortSignal, rejected: (error: unknown) => void): void {
   void pending.then(response => {
     transport.underlyingFetch = 'FULFILLED'
     if (signal.aborted) cancelWithoutWaiting(() => response.body?.cancel() ?? Promise.resolve())
-  }, () => { transport.underlyingFetch = 'REJECTED' })
+  }, error => { transport.underlyingFetch = 'REJECTED'; rejected(error) })
 }
 export type LiveACapability = Readonly<{
   kind: 'TRUSTED_LIVE_A_ONE_SHOT'; userAuthorizationId: string; taskId: string; runId: string
@@ -59,6 +62,7 @@ type AdmissionRecord = {
   reservationId?: string; expectedReservationId?: string; telemetry?: ProviderRequestTelemetry; inputEstimate: number
   userAuthorization?: { assertCurrent: () => void; consume: () => void }
   exactBody?: string
+  phase: FailureStage; failure?: FailureDiagnostic; diagnosticsSealed?: boolean
 }
 const records = new WeakMap<LiveACapability, AdmissionRecord>()
 const taskClaims = new Set<string>()
@@ -68,9 +72,34 @@ const issueSchema = z.object({ userAuthorizationId: z.string().regex(/^[A-Za-z0-
 const runSchema = z.object({ taskId: z.string(), runId: z.string(), capability: z.custom<LiveACapability>(value =>
   !!value && typeof value === 'object' && records.has(value as LiveACapability)), signal: z.instanceof(AbortSignal).optional() }).strict()
 
+// Diagnostics never retain exception text/objects and never change execution authority.
+function diagnose(record: AdmissionRecord, cause: FailureCause): void {
+  if (record.diagnosticsSealed) return
+  record.failure ??= Object.freeze({ stage: record.phase, cause })
+}
+function signalCause(record: AdmissionRecord, http?: AbortSignal | null): FailureCause | undefined {
+  if (record.code === 'TASK_CANCELLED' || record.code === 'TASK_DEADLINE_EXCEEDED' || record.code === 'AUTHORIZATION_REVOKED') return record.code
+  if (http?.aborted) return 'HTTP_TIMEOUT'
+  return undefined
+}
+function rejectionCause(error: unknown): FailureCause {
+  // AbortError alone has no reliable provenance. Never read message, stack or cause.
+  try {
+    if (error instanceof DOMException) return 'UNKNOWN'
+    if (error instanceof Error) {
+      const prototype = Object.getPrototypeOf(error)
+      if (prototype !== Error.prototype && prototype !== TypeError.prototype) return 'UNKNOWN'
+      const name = Object.getOwnPropertyDescriptor(error, 'name')
+      if (name && (!('value' in name) || !['Error', 'TypeError'].includes(name.value))) return 'UNKNOWN'
+      return 'TRANSPORT_FAILURE'
+    }
+  } catch { /* Untrusted objects cannot affect the transport outcome. */ }
+  return 'UNKNOWN'
+}
 function terminate(record: AdmissionRecord, code: string, state?: 'REVOKED' | 'EXPIRED'): void {
   if (record.state === 'UNUSED' && state) record.state = state
   if (!record.code) record.code = code
+  diagnose(record, signalCause(record) ?? 'UNKNOWN')
   record.controller.abort(new ResponseGuardError(record.code))
   clearTimeout(record.timer)
 }
@@ -130,7 +159,7 @@ export function createTrustedLiveAHost(dependencies: HostDependencies) {
         method: 'POST', url: URL_FIXED, credentialRef: CREDENTIAL_REF, grantId: owner.supervisorGrant.grant_id,
         grantDigest: budgetGrantDigest(owner.supervisorGrant), requestConstraintsDigest: bodyDigest, deadline, authorizationGeneration: 1 })
       const record: AdmissionRecord = { capability, dependencies: hostDependencies, owner, input: baseline, bodyDigest,
-        state: 'UNUSED', generation: 1, started: false, controller: new AbortController(),
+        state: 'UNUSED', phase: 'PRE_SEND', generation: 1, started: false, controller: new AbortController(),
         timer: setTimeout(() => terminate(record, 'TASK_DEADLINE_EXCEEDED', 'EXPIRED'), TASK_MS),
         transport: { localWait: 'NOT_STARTED', underlyingFetch: 'NOT_CALLED', responseBody: 'NOT_STARTED' },
         modelCompleted: false, physicalSends: 0, inputEstimate }
@@ -171,6 +200,7 @@ async function observation(record: AdmissionRecord) {
     physicalAttemptIds: Object.freeze(record.telemetry?.physical_attempts.map(item => item.physical_attempt_id) ?? []),
     physicalAttemptReservationId: record.reservationId,
     physicalSends: record.physicalSends, inputEstimate: record.inputEstimate,
+    ...(record.failure ? { failure: record.failure } : {}),
     // Copy scalar observations: late Fetch settlement cannot mutate a returned snapshot.
     transport: Object.freeze({ ...record.transport, remote: 'REMOTE_COMPLETION_UNKNOWN' as const }),
     model: record.modelCompleted ? 'MODEL_PROCESSING_COMPLETED' as const : 'MODEL_PROCESSING_PENDING' as const,
@@ -214,7 +244,7 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
     const transport = record.transport
     transport.localWait = 'PENDING'
     const controller = new AbortController()
-    const abort = () => controller.abort()
+    const abort = () => { diagnose(record, signalCause(record, init?.signal) ?? 'UNKNOWN'); controller.abort() }
     const taskSignal = record.controller.signal
     init?.signal?.addEventListener('abort', abort, { once: true })
     taskSignal.addEventListener('abort', abort, { once: true })
@@ -242,20 +272,24 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
       record.physicalSends++
       transport.underlyingFetch = 'PENDING'
       let pending: Promise<Response>
+      record.phase = 'FETCH'
       try {
         pending = record.dependencies.dispatchFetch(URL_FIXED, { method: 'POST', body: init!.body,
           headers: { 'content-type': 'application/json', authorization: `Bearer ${credential!}` }, redirect: 'error', signal: controller.signal })
-      } catch (error) { transport.underlyingFetch = 'THREW_SYNCHRONOUSLY'; throw error }
+      } catch (error) { transport.underlyingFetch = 'THREW_SYNCHRONOUSLY'; diagnose(record, signalCause(record, init?.signal) ?? rejectionCause(error)); throw error }
       // Fulfillment means headers are available, not body completion or remote termination.
-      observeFetchSettlement(pending, transport, controller.signal)
+      observeFetchSettlement(pending, transport, controller.signal, error => { diagnose(record, signalCause(record, init?.signal) ?? rejectionCause(error)) })
       response = await abortable(controller.signal, async () => {
         const received = await pending
         if (controller.signal.aborted) { cancelWithoutWaiting(() => received.body?.cancel() ?? Promise.resolve()); controller.signal.throwIfAborted() }
         return received
       })
+      record.phase = 'HTTP_STATUS'
       requireCondition(response.ok && !response.redirected, 'PROVIDER_HTTP_FAILURE')
+      record.phase = 'RESPONSE_BODY'
       transport.responseBody = 'PENDING'
       const bytes = await readLimitedBody(response, controller.signal, () => check(record))
+      record.phase = 'RESPONSE_PROTOCOL'
       let data: Record<string, unknown>
       try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown> }
       catch { throw new ResponseGuardError('RAW_RESPONSE_ENCODING_OR_JSON_INVALID') }
@@ -267,8 +301,10 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
       const boundedResponse = new Response(bytes, { status: response.status, statusText: response.statusText, headers })
       // Includes bounded reading, UTF-8/JSON and raw protocol validation, before Adapter parsing.
       transport.responseBody = 'SUCCEEDED'
+      record.phase = 'POST_RESPONSE'
       return boundedResponse
     } catch (error) {
+      diagnose(record, signalCause(record, init?.signal) ?? (record.phase === 'FETCH' ? rejectionCause(error) : 'UNKNOWN'))
       if (transport.responseBody === 'PENDING') {
         transport.responseBody = 'FAILED'
         transport.bodyFailure = record.code === 'TASK_CANCELLED' || record.code === 'TASK_DEADLINE_EXCEEDED'
@@ -336,7 +372,11 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
   try {
     result = await abortable(record.controller.signal, () => processing)
     check(record)
-  } catch { failure = record.code ?? failure ?? 'LIVE_A_PROCESSING_FAILED' }
+    if (!result.ok) {
+      if (['PARSE', 'VALIDATION', 'BINDING'].includes(result.stage)) record.phase = 'SUPERVISOR_PLAN'
+      diagnose(record, 'UNKNOWN')
+    }
+  } catch { diagnose(record, signalCause(record) ?? 'UNKNOWN'); failure = record.code ?? failure ?? 'LIVE_A_PROCESSING_FAILED' }
   finally {
     await waitForProcessing(processing)
   }
@@ -352,6 +392,9 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
   const exceeded = observed.ledger.consumed.input_tokens > INPUT_TOKENS || observed.ledger.consumed.output_tokens > OUTPUT_TOKENS
   const success = !!result?.ok && !failure && !record.controller.signal.aborted && !exceeded
   if (!success && record.state === 'UNUSED') terminate(record, failure ?? 'LIVE_A_NOT_DISPATCHED', 'REVOKED')
+  // Final checks may first diagnose a failure after the ledger snapshot was captured.
+  if (record.failure && observed.failure !== record.failure) observed = Object.freeze({ ...observed, failure: record.failure })
+  record.diagnosticsSealed = true
   return Object.freeze({ status: success ? 'COMPLETED' : record.physicalSends ? 'FAILED' : 'BLOCKED',
     code: success ? 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED' : failure ?? (exceeded ? 'ACCOUNTING_EXCEEDED' : result && !result.ok ? result.code : 'LIVE_A_FAILED'),
     network: record.physicalSends ? 'HOST_TRANSPORT_ONLY' : 'NETWORK_DISABLED', planningValidated: success, observation: observed })

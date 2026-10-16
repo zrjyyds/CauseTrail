@@ -11,7 +11,7 @@ import ts from 'typescript'
 const { createContext, SourceTextModule, SyntheticModule } = vm
 
 if (typeof SourceTextModule !== 'function') {
-  test('CLI source in a capability-isolated VM (21 offline assertions)', () => {
+  test('CLI source in a capability-isolated VM (23 offline cases)', () => {
     const windows = process.platform === 'win32'
     const environment: Record<string, string> = { TSX_DISABLE_CACHE: '1',
       PATH: dirname(process.execPath) + (windows ? ';C:\\Windows\\System32;C:\\Windows' : ':/usr/bin:/bin') }
@@ -21,7 +21,7 @@ if (typeof SourceTextModule !== 'function') {
     const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '--import', 'tsx',
       '--test', fileURLToPath(import.meta.url)], { env: environment, encoding: 'utf8', timeout: 30000 })
     assert.equal(child.status, 0, child.stdout + child.stderr)
-    assert.match(child.stdout, /# pass 21\b/)
+    assert.match(child.stdout, /# pass 23\b/)
   })
 } else {
 
@@ -125,7 +125,7 @@ test('whitelist excludes secrets, unknown codes, arbitrary nested strings and to
   assert.ok(!seen.output.join('').includes(secret))
   assert.deepEqual(Object.keys(safe).sort(), ['exitCode', 'classification', 'status', 'code', 'consentState',
     'approvalConsumed', 'licenseState', 'controlledCalls', 'nativeFetchInvoked', 'physicalSends', 'planningValidated',
-    'responseBody', 'underlyingFetch', 'remote', 'accounting'].sort())
+    'responseBody', 'underlyingFetch', 'remote', 'accounting', 'failureStage', 'failureCause'].sort())
 })
 
 test('exception is fixed, sanitized and never retried', async () => {
@@ -159,4 +159,26 @@ test('package script is local tsx; PowerShell only passes an exact positional mo
   assert.ok(!source.includes('process.env'))
   assert.ok(!source.includes('setRawMode'))
 })
+
+test('audited fixed transport, processing, HTTP, body and plan codes survive the whitelist', async () => {
+  for (const code of ['LIVE_A_TRANSPORT_FAILED', 'LIVE_A_PROCESSING_FAILED', 'PROVIDER_HTTP_FAILURE',
+    'RAW_RESPONSE_TOO_LARGE', 'RAW_RESPONSE_READ_FAILED', 'RAW_USAGE_INVALID_OR_PARTIAL', 'INVALID_PLAN_ENVELOPE']) {
+    const value = Object.assign(result('FAILED'), { code })
+    const seen = await load(['LIVE_A_ONE_SHOT'], { value })
+    assert.equal(JSON.parse(seen.output[0]).code, code)
+    assert.equal(seen.calls, 1)
+  }
+})
+
+test('diagnostics permit only fixed scalars and never serialize nested private data', async () => {
+  const value = result('FAILED')
+  Object.assign(value.result.observation, { failure: { stage: secret, cause: secret,
+    message: secret, stack: secret, headers: { authorization: secret }, prompt: secret, responseBody: secret,
+    toJSON() { throw Error('PRIVATE_DIAGNOSTIC_SERIALIZED') } } })
+  const seen = await load(['LIVE_A_ONE_SHOT'], { value })
+  const safe = JSON.parse(seen.output[0])
+  assert.equal(safe.failureStage, 'NOT_OBSERVED'); assert.equal(safe.failureCause, 'NOT_OBSERVED')
+  assert.ok(!seen.output.join('').includes(secret))
+})
+
 }

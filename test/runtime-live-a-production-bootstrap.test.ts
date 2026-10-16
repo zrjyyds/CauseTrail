@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { runLiveAProductionCli } from '../src/multi-agent/live-a-production-cli.js'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
@@ -6,6 +7,7 @@ import { createLiveAProductionBootstrap, type LiveAProductionDependencies, type 
 import { BudgetManager } from '../src/runtime/budget/budget-manager.js'
 import { createTrustedLiveAHost } from '../src/multi-agent/live-a-transport-admission.js'
 import { ProviderRegistry } from '../src/runtime/provider/provider-registry.js'
+import { SupervisorPlanningService } from '../src/multi-agent/supervisor-planning-service.js'
 
 function response(init?: RequestInit, fault?: string) {
   const body = JSON.parse(String(init?.body)), { task, binding } = JSON.parse(body.input[1].content)
@@ -409,3 +411,173 @@ for (const scenario of ['extra-latch', 'admission-notification', 'cancel-recover
     assert.ok(!child.stderr.includes('INPUT_MUTATION_NOT_INSTALLED'))
   })
 }
+
+
+// All sessions below use fixture entropy, credentials, streams and Fetch only.
+async function cliSnapshot(production: Awaited<ReturnType<ReturnType<typeof fixture>['bootstrap']['run']>>) {
+  return JSON.parse(JSON.stringify(await runLiveAProductionCli(['LIVE_A_ONE_SHOT'], async () => production))) as Record<string, unknown>
+}
+function assertOneOfflineAttempt(f: ReturnType<typeof fixture>, summary: Record<string, unknown>) {
+  assert.equal(f.reads(), 1); assert.equal(f.sends(), 1)
+  assert.equal(summary.approvalConsumed, true); assert.equal(summary.licenseState, 'CONSUMED')
+  assert.equal(summary.controlledCalls, 1); assert.equal(summary.nativeFetchInvoked, true)
+  assert.equal(summary.physicalSends, 1); assert.equal(summary.planningValidated, false)
+  assert.equal(summary.remote, 'REMOTE_COMPLETION_UNKNOWN'); assert.equal(summary.exitCode, 1)
+  assert.equal(summary.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  assert.ok(!JSON.stringify(summary).includes('OFFLINE_BOOTSTRAP_KEY'))
+  assert.ok(!JSON.stringify(summary).includes('OFFLINE_DIAGNOSTIC_PRIVATE'))
+}
+for (const kind of ['reject', 'type-error', 'throw', 'abort-error', 'custom-abort-error', 'unknown'] as const) test(`diagnostic: ${kind} reaches the CLI without leaking the original exception`, async () => {
+  const privateError = Object.assign(Error('OFFLINE_DIAGNOSTIC_PRIVATE'), { stack: 'OFFLINE_DIAGNOSTIC_PRIVATE', cause: 'OFFLINE_DIAGNOSTIC_PRIVATE' })
+  const f = fixture({ source: () => {
+    if (kind === 'throw') throw privateError
+    class CustomAbort extends Error {}
+    CustomAbort.prototype.name = 'AbortError'
+    return Promise.reject(kind === 'abort-error' ? new DOMException('OFFLINE_DIAGNOSTIC_PRIVATE', 'AbortError')
+      : kind === 'type-error' ? new TypeError('OFFLINE_DIAGNOSTIC_PRIVATE')
+      : kind === 'custom-abort-error' ? new CustomAbort('OFFLINE_DIAGNOSTIC_PRIVATE')
+      : kind === 'unknown' ? { message: 'OFFLINE_DIAGNOSTIC_PRIVATE' } : privateError)
+  } })
+  const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(summary.consentState, 'CONSUMED')
+  assert.equal(summary.code, 'LIVE_A_TRANSPORT_FAILED'); assert.equal(summary.failureStage, 'FETCH')
+  assert.equal(summary.failureCause, ['abort-error', 'custom-abort-error', 'unknown'].includes(kind) ? 'UNKNOWN' : 'TRANSPORT_FAILURE')
+  assert.equal(summary.underlyingFetch, kind === 'throw' ? 'THREW_SYNCHRONOUSLY' : 'REJECTED')
+  assert.equal(summary.responseBody, 'NOT_STARTED')
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED'); assert.equal(f.sends(), 1)
+})
+
+test('diagnostic: HTTP timer aborts pending Fetch at 20000ms and preserves its first cause', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  let entered!: () => void, sendSignal: AbortSignal | undefined
+  const ready = new Promise<void>(resolve => { entered = resolve })
+  const f = fixture({ source: (_url, init) => new Promise((_resolve, reject) => {
+    sendSignal = init!.signal!; sendSignal.addEventListener('abort', () => reject(new DOMException('OFFLINE_DIAGNOSTIC_PRIVATE', 'AbortError')), { once: true }); entered()
+  }) })
+  const running = f.bootstrap.run('LIVE_A_ONE_SHOT'); await ready
+  context.mock.timers.tick(19999); assert.equal(sendSignal!.aborted, false)
+  context.mock.timers.tick(1)
+  const summary = await cliSnapshot(await running)
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(sendSignal!.aborted, true); assert.equal(summary.consentState, 'CONSUMED')
+  assert.equal(summary.code, 'HTTP_TIMEOUT'); assert.equal(summary.failureCause, 'HTTP_TIMEOUT')
+  assert.equal(summary.failureStage, 'FETCH'); assert.equal(summary.underlyingFetch, 'REJECTED')
+  assert.equal(summary.responseBody, 'NOT_STARTED')
+})
+
+test('diagnostic: terminal cancellation after dispatch revokes consent but cannot restore a consumed license', async () => {
+  let entered!: () => void, sendSignal: AbortSignal | undefined
+  const ready = new Promise<void>(resolve => { entered = resolve })
+  const f = fixture({ source: (_url, init) => new Promise((_resolve, reject) => {
+    sendSignal = init!.signal!; sendSignal.addEventListener('abort', () => reject(new DOMException('OFFLINE_DIAGNOSTIC_PRIVATE', 'AbortError')), { once: true }); entered()
+  }) })
+  const running = f.bootstrap.run('LIVE_A_ONE_SHOT'); await ready; f.input.emit('data', '\x03')
+  const summary = await cliSnapshot(await running)
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(sendSignal!.aborted, true); assert.equal(summary.consentState, 'CANCELLED')
+  assert.equal(summary.code, 'TASK_CANCELLED'); assert.equal(summary.failureCause, 'TASK_CANCELLED')
+  assert.equal(summary.underlyingFetch, 'REJECTED')
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED'); assert.equal(f.sends(), 1)
+  assert.equal(f.input.isRaw, false)
+})
+
+for (const order of ['reject-then-close', 'reject-then-close-after-result', 'cancel-then-reject'] as const) test(`diagnostic: ordered race ${order} preserves snapshots and the first failure`, async () => {
+  let entered!: () => void, rejectFetch!: (error: Error) => void
+  const ready = new Promise<void>(resolve => { entered = resolve })
+  const f = fixture({ source: () => new Promise((_resolve, reject) => { rejectFetch = reject; entered() }) })
+  const running = f.bootstrap.run('LIVE_A_ONE_SHOT'); await ready
+  if (order.startsWith('reject-then')) {
+    rejectFetch(Error('OFFLINE_DIAGNOSTIC_PRIVATE'))
+    if (order === 'reject-then-close') queueMicrotask(() => f.input.emit('close'))
+  } else f.input.emit('data', '\x03')
+  const production = await running, summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  if (order === 'cancel-then-reject') {
+    assert.equal(summary.consentState, 'CANCELLED'); assert.equal(summary.code, 'TASK_CANCELLED')
+    assert.equal(summary.failureCause, 'TASK_CANCELLED'); assert.equal(summary.underlyingFetch, 'PENDING')
+    rejectFetch(Error('OFFLINE_DIAGNOSTIC_PRIVATE')); await new Promise<void>(resolve => setImmediate(resolve))
+    const later = await f.bootstrap.query()
+    assert.equal(later!.run!.observation.transport.underlyingFetch, 'REJECTED')
+    assert.equal(later!.run!.observation.failure!.cause, 'TASK_CANCELLED')
+    assert.equal(summary.underlyingFetch, 'PENDING')
+  } else {
+    assert.equal(summary.underlyingFetch, 'REJECTED'); assert.equal(summary.failureCause, 'TRANSPORT_FAILURE')
+    assert.equal(summary.consentState, order === 'reject-then-close' ? 'CANCELLED' : 'CONSUMED')
+    assert.equal(summary.code, order === 'reject-then-close' ? 'TASK_CANCELLED' : 'LIVE_A_TRANSPORT_FAILED')
+    f.input.emit('close')
+    assert.deepEqual(await cliSnapshot(production), summary)
+  }
+  assert.equal(f.sends(), 1); assert.equal(f.input.isRaw, false)
+})
+
+for (const [fault, stage, code] of [
+  ['401', 'HTTP_STATUS', 'PROVIDER_HTTP_FAILURE'], ['json', 'RESPONSE_PROTOCOL', 'RAW_RESPONSE_ENCODING_OR_JSON_INVALID'],
+  ['usage', 'RESPONSE_PROTOCOL', 'RAW_USAGE_INVALID_OR_PARTIAL'], ['model', 'RESPONSE_PROTOCOL', 'RAW_MODEL_MISMATCH'],
+  ['plan', 'SUPERVISOR_PLAN', 'INVALID_PLAN_ENVELOPE'], ['read', 'RESPONSE_BODY', 'RAW_RESPONSE_READ_FAILED'],
+] as const) test(`diagnostic: ${fault} exposes its bounded failure stage`, async () => {
+  const f = fixture({ fault, ...(fault === 'read' ? { source: () => Promise.resolve(new Response(new ReadableStream({
+    start(controller) { controller.error(Error('OFFLINE_DIAGNOSTIC_PRIVATE')) },
+  }))) } : {}) })
+  const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(summary.underlyingFetch, 'FULFILLED'); assert.equal(summary.failureStage, stage)
+  assert.equal(summary.code, code); assert.equal(summary.failureCause, 'UNKNOWN')
+})
+
+for (const race of ['deadline', 'cancel'] as const) test(`P2 snapshot: final ${race} reaches the CLI without rewriting history or rereading the ledger`, async context => {
+  const f = fixture()
+  let finished = false, finalReads = 0, commits = 0
+  let historical: Awaited<ReturnType<typeof f.bootstrap.query>>
+  let historicalJSON = ''
+  let finalLedger: Awaited<ReturnType<BudgetManager['getLedgerSnapshot']>> | undefined
+  const originalPlan = SupervisorPlanningService.prototype.createPlan
+  const originalRead = BudgetManager.prototype.getLedgerSnapshot, originalCommit = BudgetManager.prototype.commit
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', async function (this: SupervisorPlanningService, input: Parameters<SupervisorPlanningService['createPlan']>[0]) {
+    const result = await originalPlan.call(this, input)
+    historical = await f.bootstrap.query()
+    historicalJSON = JSON.stringify(historical)
+    finished = true
+    return result
+  })
+  context.mock.method(BudgetManager.prototype, 'commit', function (this: BudgetManager, ...args: Parameters<BudgetManager['commit']>) {
+    commits++
+    return originalCommit.apply(this, args)
+  })
+  context.mock.method(BudgetManager.prototype, 'getLedgerSnapshot', async function (this: BudgetManager) {
+    const finalRead = finished && ++finalReads === 1
+    if (finalRead) {
+      // No timer callback: expiry is first detected by the final authority check.
+      if (race === 'deadline') f.advance(180000)
+      else f.signal()
+    }
+    const ledger = await originalRead.call(this)
+    if (finalRead) finalLedger = ledger
+    return ledger
+  })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT')
+  // One admission snapshot plus Bootstrap's existing final query, with no repair read.
+  assert.equal(finalReads, 2)
+  const observed = production.result!.observation!, summary = await cliSnapshot(production)
+  const code = race === 'deadline' ? 'TASK_DEADLINE_EXCEEDED' : 'TASK_CANCELLED'
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(production.code, code); assert.equal(summary.code, code)
+  assert.deepEqual(observed.failure, { stage: 'POST_RESPONSE', cause: code })
+  assert.equal(summary.failureStage, 'POST_RESPONSE'); assert.equal(summary.failureCause, code)
+  assert.equal(observed.ledger, finalLedger)
+  assert.equal(observed.ledger.reservations.filter(item => item.operation.kind === 'MODEL_REQUEST').length, 1)
+  assert.equal(observed.ledger.consumed.provider_attempts, 1)
+  assert.ok(Object.isFrozen(observed)); assert.ok(Object.isFrozen(observed.failure))
+  assert.equal(historical!.run!.observation.failure, undefined)
+  assert.equal(JSON.stringify(historical), historicalJSON)
+  const finalJSON = JSON.stringify(observed), settledCommits = commits
+  assert.ok(settledCommits > 0)
+  f.input.emit('close'); f.bootstrap.cancel()
+  const later = await f.bootstrap.query()
+  assert.equal(later!.run!.observation.failure, observed.failure)
+  assert.deepEqual(later!.run!.observation.ledger, observed.ledger)
+  assert.equal(JSON.stringify(observed), finalJSON)
+  assert.equal(JSON.stringify(historical), historicalJSON)
+  assert.equal(commits, settledCommits); assert.equal(f.sends(), 1)
+  assert.deepEqual(await cliSnapshot(production), summary)
+})
