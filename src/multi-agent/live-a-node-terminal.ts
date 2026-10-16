@@ -13,7 +13,7 @@ export type LiveANodeTerminalIO = Readonly<{
 /** Trusted injected handles, never a caller-supplied isTTY assertion. No ambient I/O. */
 export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: () => void): LiveATerminalPort {
   let opened = false, closed = false, presented = false, presenting = false, readUsed = false
-  let previousRaw = false, rawChanged = false, line = ''
+  let previousRaw = false, rawChanged = false, line = '', trailingLF = false
   let finishRead: ((event: { kind: 'LINE'; line: string } | { kind: 'EOF' | 'CANCEL' }) => void) | undefined
   const pending = new AbortController()
   const removers: (() => void)[] = []
@@ -46,13 +46,20 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
     if (!(typeof chunk === 'string' || Buffer.isBuffer(chunk))) { terminate(); return }
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
     if (text.includes('\x03') || text.includes('\x04')) { terminate(text.includes('\x04') ? 'EOF' : 'CANCEL'); return }
-    // Input received before display/read is never buffered as approval.
-    if (!finishRead) return
+    if (!finishRead) {
+      // Before read, discard typeahead. After LINE, keep observing until close:
+      // only one LF completing a split CRLF is permitted; violations terminate
+      // synchronously through the existing callback even after LINE resolved.
+      if (!readUsed || !text.length) return
+      if (trailingLF && text === '\n') { trailingLF = false; return }
+      terminate(); return
+    }
     line += text
     if (line.length > 512 || /[^\x20-\x7e\r\n]/.test(line)) { terminate(); return }
     if (/[\r\n]/.test(line)) {
       if (!/^[\x20-\x7e]*(?:\r\n|\r|\n)$/.test(line)) { terminate(); return }
       const value = line.replace(/(?:\r\n|\r|\n)$/, '')
+      trailingLF = line.endsWith('\r')
       line = ''; const done = finishRead; finishRead = undefined
       done({ kind: 'LINE', line: value })
     }

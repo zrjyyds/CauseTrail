@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { createLiveAProductionBootstrap, type LiveAProductionDependencies, type LiveAProductionMode } from '../src/multi-agent/live-a-production-bootstrap.js'
 import { BudgetManager } from '../src/runtime/budget/budget-manager.js'
@@ -212,3 +213,199 @@ test('bootstrap: final display cancellation keeps credentials and Fetch uncalled
   assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
   assert.equal(f.reads(), 0); assert.equal(f.sends(), 0)
 })
+
+for (const order of ['same-chunk', 'split-chunk', 'line-ctrl-c'] as const) {
+  test(`bootstrap: input boundary ${order} rejects before credentials and dispatch`, async () => {
+    const f = fixture({ noInput: true, source: () => Promise.reject(new Error('OFFLINE_INPUT_BOUNDARY_FETCH')) })
+    const running = f.bootstrap.run('LIVE_A_ONE_SHOT')
+    await enteredRead(f)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const line = f.view().match(/Confirm once: (.*)\n$/)![1]
+    if (order === 'same-chunk') f.input.emit('data', line + '\r\nEXTRA\r\n')
+    else {
+      f.input.emit('data', line + '\r\n')
+      f.input.emit('data', order === 'split-chunk' ? 'EXTRA\r\n' : '\x03')
+    }
+    const result = await running
+    assert.deepEqual({ status: result.status, reads: f.reads(), sends: f.sends() }, { status: 'BLOCKED', reads: 0, sends: 0 })
+    assert.equal((await f.bootstrap.query())!.authorization.consumed, false)
+    assert.equal(f.input.isRaw, false)
+    assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+  })
+}
+
+for (const ending of [['\n'], ['\r'], ['\r\n'], ['\r', '\n']] as const) {
+  test(`bootstrap: exact approval ending ${JSON.stringify(ending)} admits one send`, async () => {
+    const f = fixture({ noInput: true }), running = f.bootstrap.run('LIVE_A_ONE_SHOT')
+    await enteredRead(f); await new Promise<void>(resolve => setImmediate(resolve))
+    const line = f.view().match(/Confirm once: (.*)\n$/)![1]
+    f.input.emit('data', line + ending[0])
+    if (ending.length === 2) { await Promise.resolve(); f.input.emit('data', ending[1]) }
+    const result = await running
+    assert.equal(result.status, 'COMPLETED'); assert.equal(f.reads(), 1); assert.equal(f.sends(), 1)
+    assert.equal(result.result!.observation!.physicalSends, 1)
+    assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+  })
+}
+for (const fault of ['ctrl-d', 'eof', 'input-close', 'output-close', 'input-error', 'output-error', 'overflow', 'unicode', 'empty-line'] as const) {
+  test(`bootstrap: resolved LINE then ${fault} cannot preserve approval`, async () => {
+    const f = fixture({ noInput: true }), running = f.bootstrap.run('LIVE_A_ONE_SHOT')
+    await enteredRead(f); await new Promise<void>(resolve => setImmediate(resolve))
+    f.input.emit('data', f.view().match(/Confirm once: (.*)\n$/)![1] + '\r\n')
+    if (fault === 'ctrl-d') f.input.emit('data', '\x04')
+    if (fault === 'eof') f.input.emit('end')
+    if (fault === 'input-close') f.input.emit('close')
+    if (fault === 'output-close') f.output.emit('close')
+    if (fault === 'input-error') f.input.emit('error', new Error('OFFLINE_POST_LINE_ERROR'))
+    if (fault === 'output-error') f.output.emit('error', new Error('OFFLINE_POST_LINE_ERROR'))
+    if (fault === 'overflow') f.input.emit('data', 'x'.repeat(513))
+    if (fault === 'unicode') f.input.emit('data', '\u202e')
+    if (fault === 'empty-line') f.input.emit('data', '\n')
+    const result = await running
+    assert.equal(result.status, 'BLOCKED'); assert.equal(f.reads(), 0); assert.equal(f.sends(), 0)
+    assert.equal((await f.bootstrap.query())!.authorization.consumed, false)
+    assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+  })
+}
+test('bootstrap: extra input after consent approval during budget admission prevents credential access', async context => {
+  const f = fixture(), reserve = BudgetManager.prototype.reserve
+  let observedState: string | undefined, observedConsumed: boolean | undefined
+  context.mock.method(BudgetManager.prototype, 'reserve', async function (this: BudgetManager, ...args: Parameters<BudgetManager['reserve']>) {
+    const receipt = await reserve.apply(this, args), query = await f.bootstrap.query()
+    observedState = query?.authorization.state; observedConsumed = query?.authorization.consumed
+    f.input.emit('data', 'EXTRA\r\n')
+    return receipt
+  })
+  const result = await f.bootstrap.run('LIVE_A_ONE_SHOT')
+  assert.equal(observedState, 'APPROVED'); assert.equal(observedConsumed, false)
+  assert.equal(result.status, 'BLOCKED'); assert.equal(f.reads(), 0); assert.equal(f.sends(), 0)
+  assert.equal((await f.bootstrap.query())!.authorization.consumed, false)
+  assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+})
+test('bootstrap: extra input inside credential resolution prevents subsequent consumption and dispatch', async () => {
+  const f = fixture()
+  const bootstrap = createLiveAProductionBootstrap({ ...f.deps, readSupervisorKey: () => {
+    const key = f.deps.readSupervisorKey(); f.input.emit('data', 'EXTRA\r\n'); return key
+  } })
+  const result = await bootstrap.run('LIVE_A_ONE_SHOT')
+  assert.equal(result.status, 'BLOCKED'); assert.equal(f.reads(), 1); assert.equal(f.sends(), 0)
+  assert.equal((await bootstrap.query())!.authorization.consumed, false)
+  assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+})
+test('bootstrap: split CRLF may finish after approval without granting a second line', async context => {
+  const f = fixture({ noInput: true }), reserve = BudgetManager.prototype.reserve
+  let observedState: string | undefined
+  context.mock.method(BudgetManager.prototype, 'reserve', async function (this: BudgetManager, ...args: Parameters<BudgetManager['reserve']>) {
+    const receipt = await reserve.apply(this, args)
+    observedState = (await f.bootstrap.query())?.authorization.state
+    f.input.emit('data', '\n')
+    return receipt
+  })
+  const running = f.bootstrap.run('LIVE_A_ONE_SHOT')
+  await enteredRead(f); await new Promise<void>(resolve => setImmediate(resolve))
+  f.input.emit('data', f.view().match(/Confirm once: (.*)\n$/)![1] + '\r')
+  const result = await running
+  assert.equal(observedState, 'APPROVED'); assert.equal(result.status, 'COMPLETED')
+  assert.equal(f.reads(), 1); assert.equal(f.sends(), 1); assert.equal(f.input.isRaw, false)
+  assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+})
+test('bootstrap: extra input after Mock Fetch starts cancels locally without claiming unsent or retrying', async () => {
+  let entered!: () => void, settle!: (response: Response) => void
+  const ready = new Promise<void>(resolve => { entered = resolve })
+  const f = fixture({ source: () => { entered(); return new Promise(resolve => { settle = resolve }) } })
+  const running = f.bootstrap.run('LIVE_A_ONE_SHOT'); await ready
+  f.input.emit('data', 'EXTRA\r\n')
+  const result = await running
+  assert.equal(result.status, 'FAILED'); assert.equal(f.reads(), 1); assert.equal(f.sends(), 1)
+  assert.equal(result.result!.observation!.physicalSends, 1)
+  assert.equal(result.result!.observation!.transport.remote, 'REMOTE_COMPLETION_UNKNOWN')
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
+  settle(new Response('OFFLINE_LATE_RESPONSE')); await new Promise<void>(resolve => setImmediate(resolve))
+  assert.equal(f.sends(), 1); assert.equal(f.input.isRaw, false)
+  assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+})
+
+// Load mutations only in isolated child memory. Assertions run after production
+// returns, so its fail-closed catches cannot turn assertion failures into passes.
+function inputBoundaryChild(scenario: 'extra-latch' | 'admission-notification' | 'cancel-recovery', mutate: boolean) {
+  const loader = String.raw`
+    let scenario, mutate;
+    export function initialize(data) { ({ scenario, mutate } = data); }
+    export async function load(url, context, next) {
+      const result = await next(url, context);
+      if (!mutate) return result;
+      const target = scenario === 'cancel-recovery' ? /live-a-production-bootstrap\.ts$/ : /live-a-node-terminal\.ts$/;
+      if (!target.test(url)) return result;
+      let source = typeof result.source === 'string' ? result.source : Buffer.from(result.source).toString();
+      const original = source;
+      if (/live-a-node-terminal\.ts$/.test(url)) {
+        if (scenario === 'extra-latch') source = source.replace(/if\s*\(!readUsed\s*\|\|\s*!text\.length\)\s*return/, 'if(true)return');
+        if (scenario === 'admission-notification') source = source.replace(/onTerminate\(\)/, 'void 0');
+      }
+      if (scenario === 'cancel-recovery' && /live-a-production-bootstrap\.ts$/.test(url)) {
+        source = source.replace(/controller\.abort\(\)/, 'void 0').replace(/root\?\.dispose\(\)/, 'void 0');
+      }
+      if (target.test(url) && source === original) throw Error('INPUT_MUTATION_NOT_INSTALLED');
+      return source === original ? result : { ...result, source };
+    }
+  `
+  const script = `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import { register } from 'node:module';
+    const scenario = ${JSON.stringify(scenario)};
+    register('data:text/javascript,' + encodeURIComponent(${JSON.stringify(loader)}), {
+      parentURL: import.meta.url, data: { scenario, mutate: ${JSON.stringify(mutate)} }
+    });
+    const { createLiveAProductionBootstrap } = await import(${JSON.stringify(new URL('../src/multi-agent/live-a-production-bootstrap.ts', import.meta.url).href)});
+    const { BudgetManager } = await import(${JSON.stringify(new URL('../src/runtime/budget/budget-manager.ts', import.meta.url).href)});
+    let view = '', reads = 0, sends = 0, scheduled = false, observedApproval = false;
+    const input = Object.assign(new EventEmitter(), { fd: 0, isTTY: true, isRaw: false,
+      resume() {}, pause() {}, setRawMode(value) { this.isRaw = value; } });
+    const output = Object.assign(new EventEmitter(), { fd: 1, isTTY: true, write(text, done) {
+      view += text; queueMicrotask(() => done());
+      if (!scheduled && view.includes('Confirm once:') && view.endsWith('\\n')) {
+        scheduled = true; setImmediate(() => {
+          input.emit('data', view.match(/Confirm once: (.*)\\n$/)[1] + '\\r\\n');
+          if (scenario !== 'admission-notification') input.emit('data', scenario === 'cancel-recovery' ? '\\x03' : 'EXTRA\\r\\n');
+        });
+      }
+      return true;
+    } });
+    const bootstrap = createLiveAProductionBootstrap({ terminalIO: { input, output, isatty: () => true },
+      requestEntropy: done => done(null, new Uint8Array(32).fill(17)),
+      time: { wallTime: () => Date.now(), monotonicTime: () => 0 },
+      readSupervisorKey: () => { reads++; return 'OFFLINE_INPUT_SENTINEL'; },
+      fetchImpl: () => { sends++; return Promise.reject(Error('OFFLINE_REJECTING_FETCH')); },
+      subscribeTermination: () => () => {} });
+    if (scenario === 'admission-notification') {
+      const reserve = BudgetManager.prototype.reserve;
+      BudgetManager.prototype.reserve = async function (...args) {
+        const receipt = await reserve.apply(this, args), query = await bootstrap.query();
+        observedApproval = query.authorization.state === 'APPROVED' && !query.authorization.consumed;
+        input.emit('data', 'EXTRA\\r\\n'); return receipt;
+      };
+    }
+    const result = await bootstrap.run('LIVE_A_ONE_SHOT');
+    if (scenario === 'admission-notification') assert.equal(observedApproval, true, 'APPROVAL_WINDOW_NOT_REACHED');
+    assert.deepEqual({ reads, sends }, { reads: 0, sends: 0 }, 'INPUT_BOUNDARY_REOPENED');
+    assert.equal(result.status, 'BLOCKED');
+    assert.equal(input.isRaw, false); assert.deepEqual(input.eventNames(), []); assert.deepEqual(output.eventNames(), []);
+  `
+  return spawnSync(process.execPath, ['--unhandled-rejections=strict', '--import',
+    new URL('./offline-network-guard.mjs', import.meta.url).href, '--import', 'tsx', '--input-type=module', '-'],
+  { input: script, encoding: 'utf8', timeout: 15000, cwd: new URL('../', import.meta.url) })
+}
+for (const scenario of ['extra-latch', 'admission-notification', 'cancel-recovery'] as const) {
+  test(`bootstrap: isolated input boundary ${scenario} blocks with the unmodified implementation`, () => {
+    const child = inputBoundaryChild(scenario, false)
+    assert.equal(child.error, undefined); assert.equal(child.status, 0, child.stderr)
+    assert.equal(child.stdout, ''); assert.equal(child.stderr, '')
+  })
+  test(`bootstrap: negative input boundary sensitivity ${scenario}`, () => {
+    const child = inputBoundaryChild(scenario, true)
+    assert.equal(child.error, undefined); assert.equal(child.status, 1)
+    assert.equal(child.stdout, ''); assert.ok(child.stderr.includes('INPUT_BOUNDARY_REOPENED'), child.stderr)
+    assert.ok(!child.stderr.includes('INPUT_MUTATION_NOT_INSTALLED'))
+  })
+}

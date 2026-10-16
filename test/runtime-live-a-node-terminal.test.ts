@@ -17,6 +17,41 @@ function fixture() {
   return { input, output, chunks, io, terminal, signal, terminations: () => terminations }
 }
 
+for (const ending of [['\n'], ['\r'], ['\r\n'], ['\r', '\n']] as const) {
+  test(`terminal: one line ending ${JSON.stringify(ending)} stays valid until close`, async () => {
+    const f = fixture(); await f.terminal.open(f.signal.signal); await f.terminal.present('disclosure', f.signal.signal)
+    const reading = f.terminal.read(f.signal.signal)
+    f.input.emit('data', 'valid' + ending[0])
+    if (ending.length === 2) { await reading; f.input.emit('data', ending[1]) }
+    assert.deepEqual(await reading, { kind: 'LINE', line: 'valid' })
+    f.input.emit('data', Buffer.alloc(0))
+    assert.equal(f.terminations(), 0); assert.equal(f.input.listenerCount('data'), 1)
+    f.terminal.close(); f.input.emit('data', 'after normal close')
+    assert.equal(f.terminations(), 0); assert.equal(f.input.isRaw, false)
+    assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+  })
+}
+for (const extra of ['EXTRA\r\n', '\n', '\r', '\nEXTRA\r\n', 'x'.repeat(513), '\u202e', '\x00'] as const) {
+  test(`terminal: post-LINE input ${JSON.stringify(extra.slice(0, 16))} synchronously terminates once`, async () => {
+    const f = fixture(); await f.terminal.open(f.signal.signal); await f.terminal.present('disclosure', f.signal.signal)
+    const reading = f.terminal.read(f.signal.signal)
+    f.input.emit('data', 'valid\r\n'); f.input.emit('data', extra)
+    assert.equal(f.terminations(), 1)
+    assert.deepEqual(await reading, { kind: 'LINE', line: 'valid' })
+    f.input.emit('data', 'valid\r\n'); f.terminal.close(); f.terminal.close()
+    assert.equal(f.terminations(), 1); assert.equal(f.input.isRaw, false)
+    assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
+  })
+}
+test('terminal: a split CRLF permits exactly one trailing LF, not another line', async () => {
+  const f = fixture(); await f.terminal.open(f.signal.signal); await f.terminal.present('disclosure', f.signal.signal)
+  const reading = f.terminal.read(f.signal.signal)
+  f.input.emit('data', 'valid\r'); assert.equal((await reading).kind, 'LINE')
+  f.input.emit('data', '\n'); assert.equal(f.terminations(), 0)
+  f.input.emit('data', '\n'); assert.equal(f.terminations(), 1)
+  assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), [])
+})
+
 for (const fault of ['input-pipe', 'output-pipe', 'input-fd', 'output-fd', 'native-not-tty', 'destroyed', 'unreadable', 'unwritable', 'raw-failure'] as const) {
   test(`terminal: ${fault} cannot open an interactive session`, async () => {
     const f = fixture()
