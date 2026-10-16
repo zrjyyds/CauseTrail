@@ -5,7 +5,7 @@ import { test } from 'node:test'
 
 // Execute the actual entry source with synthetic native modules, retaining the real Root.
 // No production stdin/stdout getter, process.env, randomBytes, isatty or Fetch is invoked.
-function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
+function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header', proxy?: string) {
   const script = `
       import assert from 'node:assert/strict';
       import { readFileSync } from 'node:fs';
@@ -13,10 +13,16 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
       import { createContext, SourceTextModule, SyntheticModule } from 'node:vm';
       import ts from 'typescript';
       import { createHash } from 'node:crypto';
+      import { mock } from 'node:test';
       import { createLiveAProductionBootstrap } from ${JSON.stringify(new URL('../src/multi-agent/live-a-production-bootstrap.ts', import.meta.url).href)};
       const mode = ${JSON.stringify(mode)};
       let view = '', handles = 0, ttyCalls = 0, entropyCalls = 0, keyReads = 0, sends = 0, nativeCalls = 0;
-      let entry, rejectLate, bootstrapLoads = 0;
+      let entry, rejectLate, bootstrapLoads = 0, proxyReads = 0, proxyCreated = 0, proxyDestroyed = 0;
+      const proxy = ${JSON.stringify(proxy ?? null)}, dispatcher = { destroy() {
+        proxyDestroyed++;
+        if (mode === 'cleanup-throw') throw Error('OFFLINE_ENTRY_PRIVATE');
+        return mode === 'cleanup-reject' ? Promise.reject(Error('OFFLINE_ENTRY_PRIVATE')) : Promise.resolve();
+      } };
       const calls = [], displayKeyReads = [], credentialNames = [], keyDisclosure = [], entropySizes = [], ttyFDs = [];
       const corruption = ${JSON.stringify(corruption ?? null)};
       const signals = new EventEmitter();
@@ -36,6 +42,7 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
         return true;
       } });
       const environment = new Proxy({}, { get(_target, name) {
+        if (name === 'MINICODE_LIVE_A_PROXY_URL') { proxyReads++; return proxy ?? undefined; }
         keyReads++; credentialNames.push(name); keyDisclosure.push(view.includes('Confirm once:'));
         return mode === 'missing-key' ? undefined : mode === 'invalid-key' ? 'bad\\r\\n' : mode === 'unicode-key' ? '\\u0100key' : 'OFFLINE_ENTRY_KEY';
       } });
@@ -50,26 +57,39 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
           constraints: task.requiredConstraints, successCriteria: task.acceptanceBaseline, createdAt: new Date().toISOString(), revision: 1,
           steps: [{ id: 'ack', title: 'Acknowledge', description: 'ACK', dependsOn: [], allowedTools: ['none'], expectedInputs: [],
             expectedOutputs: ['ACK'], successCriteria: [], maxAttempts: 1, optional: false }] };
+        if (mode === 'http-403') return new Response('OFFLINE_ENTRY_PRIVATE', { status: 403 });
+        if (mode === 'json-fail') return new Response('{');
+        if (mode === 'plan-fail') plan.steps = [];
         return new Response(JSON.stringify({ model: 'gpt-6.1-sol', status: 'completed', output: [{ type: 'message', role: 'assistant',
           content: [{ type: 'output_text', text: JSON.stringify({ binding, plan, stepResources: [{ stepId: 'ack', resourceIds: [] }] }) }] }],
           usage: { input_tokens: 100, output_tokens: 100, total_tokens: 200 } }));
       }
       const fakeFetch = (url, init) => {
+        assert.equal(proxyDestroyed, 0, 'DISPATCHER_DESTROYED_BEFORE_REQUEST');
         nativeCalls++; sends++;
         calls.push({ url: corruption === 'url' ? 'https://offline-wrong.invalid/' : url,
           init: corruption === 'header' ? { ...init, headers: { 'content-type': 'application/json' } } : init,
           readsAtCall: keyReads, abortedAtCall: init.signal?.aborted });
         if (mode === 'fetch-throw') throw Error('OFFLINE_ENTRY_PRIVATE');
         if (mode === 'fetch-reject') return Promise.reject(Error('OFFLINE_ENTRY_PRIVATE'));
+        if (mode === 'http-timeout') return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new DOMException('OFFLINE_ENTRY_PRIVATE', 'AbortError')), { once: true });
+          queueMicrotask(() => mock.timers.tick(20000));
+        });
         if (mode === 'pending-cancel') { entry.cancelLiveAProduction(); return new Promise((_resolve, reject) => { rejectLate = reject; }); }
         return Promise.resolve(response(init));
       };
-      const context = createContext({ fetch: mode === 'missing-fetch' ? undefined : fakeFetch });
+      const context = createContext({ fetch: mode === 'missing-fetch' ? undefined : fakeFetch, URL });
       const modules = {
         'node:process': { default: fakeProcess },
         'node:crypto': { randomBytes(size, callback) { entropyCalls++; entropySizes.push(size);
           if (mode === 'entropy-error') callback(Error('OFFLINE_ENTRY_PRIVATE')); else callback(null, new Uint8Array(32).fill(37)); } },
         'node:tty': { isatty(fd) { ttyCalls++; ttyFDs.push(fd); return mode !== 'native-not-tty'; } },
+        'undici': { ProxyAgent: class { constructor(options) {
+          proxyCreated++; assert.equal(options.uri, proxy);
+          if (mode === 'cancel-proxy') entry.cancelLiveAProduction();
+          return dispatcher;
+        } } },
         './live-a-production-bootstrap.js': { createLiveAProductionBootstrap }
       };
       const code = ts.transpileModule(readFileSync(new URL(${JSON.stringify(new URL('../src/multi-agent/live-a-production-entry.ts', import.meta.url).href)}), 'utf8'),
@@ -79,6 +99,13 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
         return new SyntheticModule(Object.keys(exports), function () { for (const [key, value] of Object.entries(exports)) this.setExport(key, value); }, { context });
       };
       const module = new SourceTextModule(code, { context, importModuleDynamically: async specifier => {
+        if (specifier === './live-a-loopback-proxy.js') {
+          const source = readFileSync(new URL(${JSON.stringify(new URL('../src/multi-agent/live-a-loopback-proxy.ts', import.meta.url).href)}), 'utf8');
+          const helper = new SourceTextModule(ts.transpileModule(source, { compilerOptions: {
+            target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText, { context,
+            importModuleDynamically: async name => { const dep = synthetic(name); await dep.link(() => { throw Error('TRANSITIVE_IMPORT'); }); await dep.evaluate(); return dep; } });
+          await helper.link(synthetic); await helper.evaluate(); return helper;
+        }
         if (specifier === './live-a-production-bootstrap.js') bootstrapLoads++;
         const loaded = synthetic(specifier); await loaded.link(() => { throw Error('UNEXPECTED_SYNTHETIC_IMPORT'); });
         await loaded.evaluate(); return loaded;
@@ -92,7 +119,9 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
       else if (mode === 'default') { assert.equal((await entry.startLiveAProduction()).status, 'PREFLIGHT_ONLY'); assert.equal(handles, 0); }
       else if (mode === 'invalid-mode') { assert.equal((await entry.startLiveAProduction({ approved: true })).status, 'BLOCKED'); assert.equal(handles, 0); }
       else {
+        if (mode === 'http-timeout') mock.timers.enable({ apis: ['setTimeout'] });
         const result = await entry.startLiveAProduction('LIVE_A_ONE_SHOT');
+        if (mode === 'http-timeout') mock.timers.reset();
         // All boundary assertions run AFTER production returns, outside its catch.
         for (const { url, init, readsAtCall, abortedAtCall } of calls) {
           assert.equal(url, 'https://yunbay.xyz/v1/responses', 'FETCH_URL_MISMATCH');
@@ -107,11 +136,15 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
           const payload = JSON.parse(init.body); assert.equal(payload.model, 'gpt-6.1-sol');
           assert.deepEqual(payload.tools, []); assert.equal(payload.stream, false); assert.equal(payload.max_output_tokens, 2048);
         }
-        const dispatched = ['success', 'fetch-throw', 'fetch-reject', 'pending-cancel'].includes(mode);
-        assert.equal(result.status, mode === 'success' ? 'COMPLETED' : dispatched ? 'FAILED' : 'BLOCKED');
+        const dispatched = ['success', 'fetch-throw', 'fetch-reject', 'pending-cancel', 'http-403', 'json-fail', 'plan-fail', 'http-timeout', 'cleanup-throw', 'cleanup-reject'].includes(mode);
+        assert.equal(result.status, ['success', 'cleanup-throw', 'cleanup-reject'].includes(mode) ? 'COMPLETED' : dispatched ? 'FAILED' : 'BLOCKED');
         assert.equal(sends, dispatched ? 1 : 0);
         assert.equal(keyReads, dispatched || ['missing-key', 'invalid-key', 'unicode-key'].includes(mode) ? 1 : 0);
         if (dispatched) {
+          for (const call of calls) {
+            assert.equal(call.init.dispatcher, proxy ? dispatcher : undefined);
+            assert.deepEqual(Object.keys(call.init).sort(), ['method', 'body', 'redirect', 'headers', 'signal', ...(proxy ? ['dispatcher'] : [])].sort());
+          }
           const q = await entry.queryLiveAProduction(); assert.equal(q.authorization.consumed, true); assert.equal(q.run.license.state, 'CONSUMED');
           const reservation = q.run.observation.ledger.reservations.find(item => item.operation.kind === 'MODEL_REQUEST');
           assert.equal(q.run.observation.physicalAttemptReservationId, reservation.reservation_id);
@@ -120,12 +153,18 @@ function runNativeBindingScenario(mode: string, corruption?: 'url' | 'header') {
         assert.equal((await entry.startLiveAProduction('LIVE_A_ONE_SHOT')).status, 'BLOCKED');
         assert.equal(sends, dispatched ? 1 : 0); assert.equal(calls.length, sends);
         assert.ok(!JSON.stringify(result).includes('OFFLINE_ENTRY_KEY')); assert.ok(!JSON.stringify(result).includes('OFFLINE_ENTRY_PRIVATE'));
+        if (proxy) assert.ok(!JSON.stringify(result).includes(proxy));
+        if (mode === 'invalid-proxy') assert.equal(handles + ttyCalls + entropyCalls + keyReads + sends + proxyCreated, 0);
+        if (mode === 'cancel-proxy') assert.equal(handles + ttyCalls + entropyCalls + keyReads + sends, 0);
         if (rejectLate) { rejectLate(Error('OFFLINE_ENTRY_PRIVATE')); await new Promise(resolve => setImmediate(resolve)); }
       }
       assert.ok(displayKeyReads.every(count => count === 0));
       assert.deepEqual(credentialNames, keyReads ? ['MINICODE_SUPERVISOR_API_KEY'] : []);
       assert.ok(keyDisclosure.every(Boolean)); assert.ok(ttyFDs.every(fd => fd === 0 || fd === 1));
       assert.deepEqual(entropySizes, entropyCalls ? [32] : []);
+      assert.equal(proxyCreated, proxy && !['import-only', 'default', 'invalid-mode', 'missing-fetch', 'invalid-proxy'].includes(mode) ? 1 : 0);
+      assert.equal(proxyDestroyed, proxyCreated);
+      assert.equal(proxyReads, ['import-only', 'default', 'invalid-mode', 'missing-fetch'].includes(mode) ? 0 : 1);
       assert.equal(bootstrapLoads, ['import-only', 'default', 'invalid-mode'].includes(mode) ? 0 : 1);
       entry.cancelLiveAProduction(); entry.cancelLiveAProduction();
       assert.equal(nativeCalls, sends); assert.deepEqual(signals.eventNames(), []);
@@ -147,6 +186,19 @@ for (const mode of ['import-only', 'default', 'invalid-mode', 'input-pipe', 'out
     assert.equal(result.stdout, ''); assert.equal(result.stderr, '')
   })
 }
+for (const mode of ['success', 'http-403', 'fetch-throw', 'fetch-reject', 'pending-cancel', 'http-timeout',
+  'json-fail', 'plan-fail', 'wrong-confirmation', 'entropy-error', 'input-pipe', 'cleanup-throw', 'cleanup-reject', 'cancel-proxy'] as const) {
+  test(`entry: private loopback proxy ${mode} preserves approval, one-shot dispatch and cleanup`, () => {
+    const result = runNativeBindingScenario(mode, undefined, 'http://127.0.0.1:8181')
+    assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stdout, ''); assert.equal(result.stderr, '')
+  })
+}
+test('entry: invalid proxy fails before terminal, entropy, key or native dispatch', () => {
+  const result = runNativeBindingScenario('invalid-proxy', undefined, 'http://user:PRIVATE@remote.invalid:8181')
+  assert.equal(result.error, undefined); assert.equal(result.status, 0, result.stderr)
+  assert.equal(result.stdout, ''); assert.equal(result.stderr, '')
+})
 for (const corruption of ['url', 'header'] as const) test(`entry: post-execution assertions detect corrupted ${corruption} even for Fetch throw`, () => {
   const result = runNativeBindingScenario('fetch-throw', corruption)
   assert.equal(result.error, undefined); assert.equal(result.status, 1)
@@ -156,8 +208,9 @@ for (const corruption of ['url', 'header'] as const) test(`entry: post-execution
 })
 test('entry: source uses a literal Supervisor variable and no executable CLI/bootstrap side effect', () => {
   const source = readFileSync(new URL('../src/multi-agent/live-a-production-entry.ts', import.meta.url), 'utf8')
-  assert.equal((source.match(/process\.env\./g) ?? []).length, 1)
+  assert.equal((source.match(/process\.env\./g) ?? []).length, 2)
   assert.match(source, /process\.env\.MINICODE_SUPERVISOR_API_KEY/)
+  assert.match(source, /process\.env\.MINICODE_LIVE_A_PROXY_URL/)
   assert.ok(!/process\.argv|from ['\"][^'\"]*(?:index|probe)|requireProviderCredential|createEnvironmentCredentialResolver/.test(source))
 })
 
