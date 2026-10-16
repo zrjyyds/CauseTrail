@@ -11,7 +11,7 @@ import ts from 'typescript'
 const { createContext, SourceTextModule, SyntheticModule } = vm
 
 if (typeof SourceTextModule !== 'function') {
-  test('CLI source in a capability-isolated VM (24 offline cases)', () => {
+  test('CLI source in a capability-isolated VM (32 offline cases)', () => {
     const windows = process.platform === 'win32'
     const environment: Record<string, string> = { TSX_DISABLE_CACHE: '1',
       PATH: dirname(process.execPath) + (windows ? ';C:\\Windows\\System32;C:\\Windows' : ':/usr/bin:/bin') }
@@ -21,7 +21,7 @@ if (typeof SourceTextModule !== 'function') {
     const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--no-warnings', '--import', 'tsx',
       '--test', fileURLToPath(import.meta.url)], { env: environment, encoding: 'utf8', timeout: 30000 })
     assert.equal(child.status, 0, child.stdout + child.stderr)
-    assert.match(child.stdout, /# pass 24\b/)
+    assert.match(child.stdout, /# pass 32\b/)
   })
 } else {
 
@@ -125,7 +125,7 @@ test('whitelist excludes secrets, unknown codes, arbitrary nested strings and to
   assert.ok(!seen.output.join('').includes(secret))
   assert.deepEqual(Object.keys(safe).sort(), ['exitCode', 'classification', 'status', 'code', 'consentState',
     'approvalConsumed', 'licenseState', 'controlledCalls', 'nativeFetchInvoked', 'physicalSends', 'planningValidated',
-    'responseBody', 'underlyingFetch', 'remote', 'accounting', 'failureStage', 'failureCause', 'httpStatus'].sort())
+    'responseBody', 'underlyingFetch', 'remote', 'accounting', 'failureStage', 'failureCause', 'httpStatus', 'planParseCause'].sort())
 })
 
 test('exception is fixed, sanitized and never retried', async () => {
@@ -191,6 +191,70 @@ test('HTTP status accepts only integer numbers without coercing or serializing o
       typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null)
     assert.equal(seen.calls, 1)
   }
+})
+
+
+test('plan parsing cause accepts only fixed primitive strings without coercion or serialization', async () => {
+  const hostile = { toJSON() { assert.fail('toJSON forbidden') }, valueOf() { assert.fail('coercion forbidden') }, toString() { assert.fail('conversion forbidden') }, message: secret, stack: secret, cause: secret }
+  for (const cause of ['MODEL_JSON_INVALID', 'ENVELOPE_SCHEMA_INVALID', 'TASKPLAN_PARSE_INVALID', 'UNKNOWN',
+    undefined, null, secret, 'MODEL_JSON_INVALID_suffix', new String('MODEL_JSON_INVALID'), hostile, ['MODEL_JSON_INVALID'], 1]) {
+    const value = Object.assign(result('FAILED'), { code: 'INVALID_PLAN_ENVELOPE' })
+    Object.assign(value.result.observation, { planParseCause: cause })
+    const seen = await load(['LIVE_A_ONE_SHOT'], { value }), safe = JSON.parse(seen.output[0])
+    assert.equal(safe.planParseCause, typeof cause === 'string' && ['MODEL_JSON_INVALID', 'ENVELOPE_SCHEMA_INVALID', 'TASKPLAN_PARSE_INVALID', 'UNKNOWN'].includes(cause) ? cause : 'NOT_OBSERVED')
+    assert.ok(!seen.output.join('').includes(secret)); assert.equal(seen.calls, 1)
+  }
+})
+
+test('P2 isolation: throwing parse diagnostic getter preserves the trusted summary', async () => {
+  const value = result('FAILED')
+  Object.assign(value, { code: 'INVALID_PLAN_ENVELOPE' })
+  Object.assign(value.result.observation.transport, { httpStatus: 200 })
+  Object.assign(value.result.observation, { failure: { stage: 'SUPERVISOR_PLAN', cause: 'UNKNOWN' } })
+  const expected = JSON.parse((await load(['LIVE_A_ONE_SHOT'], { value })).output[0])
+  let reads = 0
+  Object.defineProperty(value.result.observation, 'planParseCause', { get() { reads++; throw Object.assign(Error(secret), { stack: secret, cause: secret }) } })
+  const seen = await load(['LIVE_A_ONE_SHOT'], { value })
+  assert.deepEqual(JSON.parse(seen.output[0]), expected)
+  assert.equal(expected.code, 'INVALID_PLAN_ENVELOPE'); assert.equal(expected.status, 'FAILED')
+  assert.equal(expected.httpStatus, 200); assert.equal(expected.failureStage, 'SUPERVISOR_PLAN')
+  assert.equal(expected.planParseCause, 'NOT_OBSERVED'); assert.equal(reads, 1)
+  assert.ok(!seen.output.join('').includes(secret)); assert.equal(seen.calls, 1)
+})
+
+for (const kind of ['proxy', 'toString', 'valueOf', 'toJSON', 'side-effect'] as const) test('P2 isolation: CLI ' + kind, async () => {
+  const value = result('FAILED')
+  Object.assign(value, { code: 'INVALID_PLAN_ENVELOPE' })
+  Object.assign(value.result.observation.transport, { httpStatus: 200 })
+  Object.assign(value.result.observation, { failure: { stage: 'SUPERVISOR_PLAN', cause: 'UNKNOWN' } })
+  const expected = JSON.parse((await load(['LIVE_A_ONE_SHOT'], { value })).output[0])
+  let reads = 0, conversions = 0, subsequentReads = 0
+  if (kind === 'proxy') value.result.observation = new Proxy(value.result.observation, { get(target, key, receiver) {
+    if (key === 'planParseCause') { reads++; throw Error(secret) }
+    return Reflect.get(target, key, receiver)
+  } })
+  else if (kind === 'side-effect') Object.defineProperty(value.result.observation, 'planParseCause', { get() {
+    reads++
+    for (const key of ['transport', 'failure']) Object.defineProperty(value.result.observation, key, { get() { subsequentReads++; throw Error(secret) } })
+    Object.defineProperty(value, 'code', { get() { subsequentReads++; throw Error(secret) } })
+    return 'MODEL_JSON_INVALID'
+  } })
+  else Object.assign(value.result.observation, { planParseCause: { [kind]() { conversions++; throw Error(secret) } } })
+  const seen = await load(['LIVE_A_ONE_SHOT'], { value }), safe = JSON.parse(seen.output[0])
+  assert.deepEqual(safe, { ...expected, planParseCause: kind === 'side-effect' ? 'MODEL_JSON_INVALID' : 'NOT_OBSERVED' })
+  assert.equal(reads, ['proxy', 'side-effect'].includes(kind) ? 1 : 0)
+  assert.equal(conversions, 0); assert.equal(subsequentReads, 0); assert.equal(seen.calls, 1)
+  assert.ok(!seen.output.join('').includes(secret))
+})
+
+test('P2 isolation: authoritative getter failure still uses the CLI safety fallback', async () => {
+  const value = result('FAILED')
+  let diagnosticReads = 0
+  Object.defineProperty(value.result.observation, 'planParseCause', { get() { diagnosticReads++; return 'UNKNOWN' } })
+  Object.defineProperty(value, 'code', { get() { throw Error(secret) } })
+  const seen = await load(['LIVE_A_ONE_SHOT'], { value })
+  assert.equal(JSON.parse(seen.output[0]).classification, 'CLI_EXCEPTION')
+  assert.equal(diagnosticReads, 0); assert.equal(seen.calls, 1); assert.ok(!seen.output.join('').includes(secret))
 })
 
 }

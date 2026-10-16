@@ -18,7 +18,7 @@ import { estimateMessagesTokens } from '../utils/token-estimator.js'
 import { StaticTaskBudgetAllocation } from './static-task-budget-allocation.js'
 import type { LiveAIntent, LiveAUserApproval, LiveAUserAuthorizationSource } from './live-a-user-authorization.js'
 import { SupervisorPlanningService, supervisorPlanningMessages, type SupervisorPlanningInput,
-  type SupervisorPlanBinding, type SupervisorPlanningResult } from './supervisor-planning-service.js'
+  type SupervisorPlanBinding, type SupervisorPlanningResult, type PlanParseCause } from './supervisor-planning-service.js'
 import { abortable, cancelWithoutWaiting, readLimitedBody, strictUsage, validateSupervisorRaw,
   requireResponse as requireCondition, ResponseGuardError } from './response-body-guard.js'
 
@@ -63,7 +63,7 @@ type AdmissionRecord = {
   reservationId?: string; expectedReservationId?: string; telemetry?: ProviderRequestTelemetry; inputEstimate: number
   userAuthorization?: { assertCurrent: () => void; consume: () => void }
   exactBody?: string
-  phase: FailureStage; failure?: FailureDiagnostic; diagnosticsSealed?: boolean
+  phase: FailureStage; failure?: FailureDiagnostic; diagnosticsSealed?: boolean; planParseCause?: PlanParseCause
 }
 const records = new WeakMap<LiveACapability, AdmissionRecord>()
 const taskClaims = new Set<string>()
@@ -202,6 +202,7 @@ async function observation(record: AdmissionRecord) {
     physicalAttemptReservationId: record.reservationId,
     physicalSends: record.physicalSends, inputEstimate: record.inputEstimate,
     ...(record.failure ? { failure: record.failure } : {}),
+    ...(record.planParseCause ? { planParseCause: record.planParseCause } : {}),
     // Copy scalar observations: late Fetch settlement cannot mutate a returned snapshot.
     transport: Object.freeze({ ...record.transport, remote: 'REMOTE_COMPLETION_UNKNOWN' as const }),
     model: record.modelCompleted ? 'MODEL_PROCESSING_COMPLETED' as const : 'MODEL_PROCESSING_PENDING' as const,
@@ -371,12 +372,26 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
     check(record, true)
     return new SupervisorPlanningService(runtime).createPlan(record.input)
   })().finally(() => { record.modelCompleted = true; credential = undefined })
-  let result: SupervisorPlanningResult | undefined
+  let planningSucceeded = false
+  let planningFailureCode: string | undefined
   try {
-    result = await abortable(record.controller.signal, () => processing)
+    const result = await abortable(record.controller.signal, () => processing)
     check(record)
-    if (!result.ok) {
-      if (['PARSE', 'VALIDATION', 'BINDING'].includes(result.stage)) record.phase = 'SUPERVISOR_PLAN'
+    if (result.ok) planningSucceeded = true
+    else {
+      // Snapshot authoritative fields before reading optional, potentially hostile diagnostics.
+      const stage = result.stage, code = result.code
+      planningFailureCode = code
+      if (['PARSE', 'VALIDATION', 'BINDING'].includes(stage)) record.phase = 'SUPERVISOR_PLAN'
+      if (!record.diagnosticsSealed && !record.failure && stage === 'PARSE' && code === 'INVALID_PLAN_ENVELOPE') {
+        let cause: unknown
+        try { cause = result.planParseCause } catch { /* Diagnostic access cannot change the planning outcome. */ }
+        // A diagnostic accessor may synchronously cancel the session. Preserve that first failure.
+        if (!record.diagnosticsSealed && !record.failure && !record.controller.signal.aborted) {
+          record.planParseCause = cause === 'MODEL_JSON_INVALID' || cause === 'ENVELOPE_SCHEMA_INVALID'
+            || cause === 'TASKPLAN_PARSE_INVALID' ? cause : 'UNKNOWN'
+        }
+      }
       diagnose(record, 'UNKNOWN')
     }
   } catch { diagnose(record, signalCause(record) ?? 'UNKNOWN'); failure = record.code ?? failure ?? 'LIVE_A_PROCESSING_FAILED' }
@@ -393,13 +408,13 @@ export async function runLiveAOneShot(raw: Readonly<{ taskId: string; runId: str
     clearTimeout(record.timer)
   }
   const exceeded = observed.ledger.consumed.input_tokens > INPUT_TOKENS || observed.ledger.consumed.output_tokens > OUTPUT_TOKENS
-  const success = !!result?.ok && !failure && !record.controller.signal.aborted && !exceeded
+  const success = planningSucceeded && !failure && !record.controller.signal.aborted && !exceeded
   if (!success && record.state === 'UNUSED') terminate(record, failure ?? 'LIVE_A_NOT_DISPATCHED', 'REVOKED')
   // Final checks may first diagnose a failure after the ledger snapshot was captured.
   if (record.failure && observed.failure !== record.failure) observed = Object.freeze({ ...observed, failure: record.failure })
   record.diagnosticsSealed = true
   return Object.freeze({ status: success ? 'COMPLETED' : record.physicalSends ? 'FAILED' : 'BLOCKED',
-    code: success ? 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED' : failure ?? (exceeded ? 'ACCOUNTING_EXCEEDED' : result && !result.ok ? result.code : 'LIVE_A_FAILED'),
+    code: success ? 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED' : failure ?? (exceeded ? 'ACCOUNTING_EXCEEDED' : planningFailureCode ?? 'LIVE_A_FAILED'),
     network: record.physicalSends ? 'HOST_TRANSPORT_ONLY' : 'NETWORK_DISABLED', planningValidated: success, observation: observed })
 }
 

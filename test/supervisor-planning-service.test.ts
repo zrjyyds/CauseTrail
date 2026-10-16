@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { z } from 'zod'
 import { sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import { INTEGRATION_SCHEMA_VERSION } from '../src/integration/supervisor-contract-v1/index.js'
-import { SupervisorPlanningService, type SupervisorPlanningInput } from '../src/multi-agent/supervisor-planning-service.js'
+import { SupervisorPlanningService, SupervisorPlanEnvelopeSchema, type SupervisorPlanningInput } from '../src/multi-agent/supervisor-planning-service.js'
 import { AgentRuntime, BudgetManager, ExplicitModelRouter, InMemoryBudgetLedgerStore,
   ProviderRegistry, RuntimeContextFactory, TraceCollector, createBudgetGrant, createBudgetUsage,
   createEnvironmentCredentialResolver, createModelCapability, createOpenAIResponsesProvider,
@@ -255,4 +256,125 @@ describe('Supervisor structured planning Runtime offline bridge', () => {
     assert.equal(second.evidence.reservationIds.length, 1)
     assert.notEqual(second.evidence.reservationIds[0], first.evidence.reservationIds[0])
   })
+})
+
+
+it('contract: the model sees the authoritative complete Envelope syntax and Runtime-only limits', async () => {
+  const app = await setup(), result = await app.service.createPlan(app.input)
+  assert.ok(result.ok)
+  const system = app.calls[0].body.input[0].content as string
+  const schema = JSON.parse(system.split('\n').at(-1)!).envelopeSchema
+  assert.deepEqual(schema as unknown, z.toJSONSchema(SupervisorPlanEnvelopeSchema, { io: 'input' }))
+  assert.equal(system.includes('taskPlanSchema'), false)
+  assert.match(system, /syntax only/); assert.match(system, /maximum 40/)
+  assert.deepEqual(schema.required, ['binding', 'plan', 'stepResources'])
+  const binding = schema.properties.binding, plan = schema.properties.plan, step = plan.properties.steps.items
+  assert.deepEqual(binding.required, ['identity', 'baselineRevision', 'baselineDigest', 'authorityDigest', 'grantId', 'grantDigest'])
+  assert.deepEqual(binding.properties.identity.required, ['task_id', 'run_id', 'session_id', 'agent_id'])
+  assert.deepEqual(plan.required, ['schemaVersion', 'planId', 'objective', 'assumptions', 'constraints', 'successCriteria', 'steps', 'createdAt', 'revision'])
+  assert.deepEqual(step.required, ['id', 'title', 'description', 'dependsOn', 'allowedTools', 'expectedInputs', 'expectedOutputs', 'successCriteria', 'maxAttempts', 'optional'])
+  for (const object of [schema, binding, binding.properties.identity, plan, step, schema.properties.stepResources.items, plan.properties.successCriteria.items]) {
+    assert.equal(object.additionalProperties, false)
+  }
+  assert.equal(plan.properties.schemaVersion.const, '1.0'); assert.equal(plan.properties.createdAt.format, 'date-time')
+  assert.equal(plan.properties.revision.type, 'integer'); assert.equal(plan.properties.revision.minimum, 0)
+  assert.equal(plan.properties.planId.minLength, 1); assert.equal(plan.properties.planId.maxLength, 8192)
+  assert.equal(plan.properties.steps.minItems, 1); assert.equal(plan.properties.steps.maxItems, 10)
+  assert.equal(step.properties.dependsOn.maxItems, 5); assert.equal(step.properties.allowedTools.minItems, 1)
+  assert.equal(step.properties.allowedTools.maxItems, 64); assert.equal(step.properties.optional.type, 'boolean')
+  assert.equal(step.properties.parallelizable.type, 'boolean'); assert.ok(!step.required.includes('parallelizable'))
+  assert.equal(step.properties.maxAttempts.minimum, 1); assert.equal(step.properties.maxAttempts.maximum, 5)
+  assert.equal(step.properties.successCriteria.maxItems, 10)
+  assert.equal(schema.properties.stepResources.maxItems, 10)
+  assert.equal(schema.properties.stepResources.items.properties.resourceIds.maxItems, 64)
+  const criterion = plan.properties.successCriteria.items
+  assert.deepEqual(criterion.required, ['id', 'type'])
+  assert.deepEqual(criterion.properties.type.enum, ['file_exists', 'file_not_exists', 'text_contains', 'text_not_contains',
+    'tool_called', 'tool_not_called', 'exit_code', 'trace_event_exists', 'artifact_exists', 'json_path_equals', 'custom_evaluator'])
+  assert.deepEqual(criterion.properties.expected, {})
+  assert.equal(binding.properties.baselineDigest.pattern, '^[a-f0-9]{64}$')
+  assert.equal(binding.properties.grantDigest.pattern, binding.properties.baselineDigest.pattern)
+})
+
+for (const [name, mutate, accepted] of [
+  ['lower values', (e: Envelope) => { e.plan.planId = 'x'; e.plan.revision = 0; e.plan.steps[0].maxAttempts = 1 }, true],
+  ['upper values', (e: Envelope) => { e.plan.planId = 'x'.repeat(8192); e.plan.assumptions = Array(64).fill('x'); e.plan.steps[0].maxAttempts = 5; e.plan.steps = Array.from({ length: 10 }, (_, i) => ({ ...e.plan.steps[0], id: String(i) })) }, true],
+  ['empty string', (e: Envelope) => { e.plan.planId = '' }, false],
+  ['oversized string', (e: Envelope) => { e.plan.planId = 'x'.repeat(8193) }, false],
+  ['array overflow', (e: Envelope) => { e.plan.constraints = Array(65).fill('x') }, false],
+  ['step overflow', (e: Envelope) => { e.plan.steps = Array(11).fill(e.plan.steps[0]) }, false],
+  ['unicode', (e: Envelope) => { e.plan.assumptions = ['离线 🧪']; e.plan.createdAt = '2026-10-16T00:00:00Z' }, true],
+] as const) it('contract: schema boundary ' + name + ' is unchanged', async () => {
+  let captured!: Envelope
+  const app = await setup({ mutate: e => { captured = structuredClone(e); mutate(captured) } })
+  await app.service.createPlan(app.input)
+  assert.equal(SupervisorPlanEnvelopeSchema.safeParse(captured).success, accepted)
+})
+
+it('contract: parsing failures expose only a fixed cause and retain existing PARSE evidence', async () => {
+  for (const [text, cause] of [['ACK', 'MODEL_JSON_INVALID'], ['{}', 'ENVELOPE_SCHEMA_INVALID']] as const) {
+    const app = await setup({ text }), result = await app.service.createPlan(app.input)
+    assert.ok(!result.ok); assert.equal(result.stage, 'PARSE'); assert.equal(result.code, 'INVALID_PLAN_ENVELOPE')
+    assert.equal(result.planParseCause, cause); assert.equal(result.evidence.validation, 'NOT_RUN')
+    assert.equal(app.calls.length, 1); assert.equal((await app.budget.getLedgerSnapshot()).reservations[0].state, 'COMMITTED')
+    assert.ok(Object.isFrozen(result)); assert.ok(!JSON.stringify(result).includes('PLANNING_OFFLINE_SENTINEL'))
+  }
+})
+
+for (const nesting of [35, 36]) it('contract: TaskPlan depth boundary with nesting ' + nesting, async () => {
+  const app = await setup({ mutate: e => {
+    let expected: unknown = null
+    for (let i = 0; i < nesting; i++) expected = { child: expected }
+    e.plan.steps[0].successCriteria = [{ id: 'depth', type: 'custom_evaluator', expected }]
+  } })
+  const result = await app.service.createPlan(app.input)
+  if (nesting === 35) assert.ok(result.ok)
+  else {
+    assert.ok(!result.ok); assert.equal(result.code, 'INVALID_PLAN_ENVELOPE')
+    assert.equal(result.stage, 'PARSE'); assert.equal(result.planParseCause, 'TASKPLAN_PARSE_INVALID')
+  }
+  assert.equal(app.calls.length, 1)
+})
+
+for (const duplicate of ['resource', 'criterion'] as const) it('contract: duplicate input ' + duplicate + ' IDs fail before a model request', async () => {
+  const app = await setup(), input = structuredClone(app.input)
+  if (duplicate === 'resource') input.authorizedResources.push(input.authorizedResources[0])
+  else input.acceptanceBaseline.push(input.acceptanceBaseline[0])
+  const result = await app.service.createPlan(input)
+  assert.ok(!result.ok); assert.equal(result.stage, 'INPUT'); assert.equal(result.code, 'DUPLICATE_CONTRACT_ID')
+  assert.equal(result.planParseCause, undefined); assert.equal(app.calls.length, 0)
+})
+
+it('contract: redundant authorized IDs within one resource claim retain existing acceptance', async () => {
+  const app = await setup({ mutate: e => { e.stepResources[0].resourceIds = ['file:source', 'file:source'] } })
+  const result = await app.service.createPlan(app.input)
+  assert.ok(result.ok); assert.equal(result.executionAuthorized, false); assert.equal(app.calls.length, 1)
+})
+
+// JSON Schema counts code points; Zod string bounds count UTF-16 code units. Keep Runtime authoritative.
+for (const variant of ['boundary', 'overflow', 'binding', 'resource'] as const) it('P3 boundary: non-BMP Unicode ' + variant, async () => {
+  const count = variant === 'overflow' ? 4097 : 4096
+  let captured!: Envelope
+  const app = await setup({ mutate: e => {
+    e.plan.planId = String.fromCodePoint(0x1f9ea).repeat(count)
+    if (variant === 'binding') e.binding.grantId = 'unapproved'
+    if (variant === 'resource') e.stepResources[0].resourceIds = ['unapproved']
+    captured = structuredClone(e)
+  } })
+  const result = await app.service.createPlan(app.input)
+  const schema = JSON.parse(app.calls[0].body.input[0].content.split('\n').at(-1)!).envelopeSchema
+  assert.equal(schema.properties.plan.properties.planId.maxLength, 8192)
+  assert.equal(Array.from(captured.plan.planId as string).length, count)
+  assert.equal((captured.plan.planId as string).length, count * 2)
+  assert.ok(count <= schema.properties.plan.properties.planId.maxLength)
+  assert.equal(SupervisorPlanEnvelopeSchema.safeParse(captured).success, variant !== 'overflow')
+  if (variant === 'boundary') { assert.ok(result.ok); assert.equal(result.executionAuthorized, false) }
+  else {
+    assert.ok(!result.ok)
+    assert.equal(result.code, variant === 'overflow' ? 'INVALID_PLAN_ENVELOPE' : variant === 'binding' ? 'BASELINE_BINDING_MISMATCH' : 'RESOURCE_SCOPE_MISMATCH')
+    assert.equal(result.stage, variant === 'overflow' ? 'PARSE' : 'BINDING')
+    assert.equal(result.planParseCause, variant === 'overflow' ? 'ENVELOPE_SCHEMA_INVALID' : undefined)
+  }
+  assert.equal(app.calls.length, 1)
+  assert.equal((await app.budget.getLedgerSnapshot()).reservations[0].state, 'COMMITTED')
 })

@@ -619,3 +619,310 @@ test('HTTP status: invalid or missing response status remains null in core and C
     assert.equal(summary.httpStatus, null); assert.equal(summary.code, 'PROVIDER_HTTP_FAILURE')
   }
 })
+
+// Reuse the governed Bootstrap fixture: no production Entry, credential or network capability.
+type EnvelopeMutation = (envelope: Record<string, any>) => void
+const planFaults: [string, EnvelopeMutation, string][] = [
+  ['missing binding', e => { delete e.binding }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['missing plan', e => { delete e.plan }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['missing resources', e => { delete e.stepResources }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['top extra', e => { e.private = 'OFFLINE_DIAGNOSTIC_PRIVATE' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['plan extra', e => { e.plan.budget = {} }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['type', e => { e.plan.steps[0].optional = 'false' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['digest', e => { e.binding.grantDigest = 'invalid' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['date', e => { e.plan.createdAt = '2026-10-16' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['revision negative', e => { e.plan.revision = -1 }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['revision fraction', e => { e.plan.revision = 0.5 }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['optional', e => { delete e.plan.steps[0].optional }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['step field', e => { delete e.plan.steps[0].expectedInputs }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['criterion', e => { e.plan.successCriteria[0].type = 'private' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['array', e => { e.plan.assumptions = Array(65).fill('a') }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['string empty', e => { e.plan.planId = '' }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['string large', e => { e.plan.planId = 'a'.repeat(8193) }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['steps empty', e => { e.plan.steps = [] }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['attempt zero', e => { e.plan.steps[0].maxAttempts = 0 }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['attempt six', e => { e.plan.steps[0].maxAttempts = 6 }, 'ENVELOPE_SCHEMA_INVALID'],
+  ['depth', e => { let value: unknown = null; for (let i = 0; i < 42; i++) value = { child: value }; e.plan.steps[0].successCriteria = [{ id: 'deep', type: 'custom_evaluator', expected: value }] }, 'TASKPLAN_PARSE_INVALID'],
+]
+for (const [name, mutate, cause] of planFaults) test(`contract: ${name} is safely classified through real Runtime and CLI`, async () => {
+  const f = fixture({ source: async (_url, init) => {
+    const raw = await response(init).json(), envelope = JSON.parse(raw.output[0].content[0].text)
+    mutate(envelope); raw.output[0].content[0].text = JSON.stringify(envelope)
+    return new Response(JSON.stringify(raw))
+  } })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE'); assert.equal(summary.planParseCause, cause)
+  assert.equal(production.result!.observation!.planParseCause, cause)
+  assert.equal(summary.failureStage, 'SUPERVISOR_PLAN'); assert.equal(summary.failureCause, 'UNKNOWN')
+  assert.equal(summary.responseBody, 'SUCCEEDED'); assert.equal(summary.httpStatus, 200)
+  const snapshot = JSON.stringify(production), before = await f.bootstrap.query()
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
+  f.bootstrap.cancel(); f.input.emit('close')
+  const later = await f.bootstrap.query()
+  assert.equal(later!.run!.observation.planParseCause, cause)
+  assert.deepEqual(later!.run!.observation.ledger, before!.run!.observation.ledger)
+  assert.equal(JSON.stringify(production), snapshot); assert.equal(f.sends(), 1)
+})
+
+for (const [name, text, cause] of [
+  ['natural language', 'ACK', 'MODEL_JSON_INVALID'],
+  ['Markdown', '```json\n{}\n```', 'MODEL_JSON_INVALID'],
+  ['prefix', 'Here: {}', 'MODEL_JSON_INVALID'], ['suffix', '{} done', 'MODEL_JSON_INVALID'],
+  ['invalid', '{broken', 'MODEL_JSON_INVALID'], ['truncated', '{"plan":', 'MODEL_JSON_INVALID'],
+  ['multiple objects', '{}{}', 'MODEL_JSON_INVALID'], ['bad escape', '{"x":"\\q"}', 'MODEL_JSON_INVALID'],
+  ['null', 'null', 'ENVELOPE_SCHEMA_INVALID'], ['array', '[]', 'ENVELOPE_SCHEMA_INVALID'],
+  ['number', '1', 'ENVELOPE_SCHEMA_INVALID'], ['string', '"ACK"', 'ENVELOPE_SCHEMA_INVALID'],
+  ['TaskPlan only', '{"schemaVersion":"1.0"}', 'ENVELOPE_SCHEMA_INVALID'],
+] as const) test(`contract: model text ${name} is never repaired or retried`, async () => {
+  const f = fixture({ source: async (_url, init) => {
+    const raw = await response(init).json(); raw.output[0].content[0].text = text
+    return new Response(JSON.stringify(raw))
+  } })
+  const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
+  assertOneOfflineAttempt(f, summary); assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE')
+  assert.equal(summary.planParseCause, cause); assert.equal(summary.failureStage, 'SUPERVISOR_PLAN')
+})
+
+const bindingFaults: [string, EnvelopeMutation, string][] = [
+  ['identity', e => { e.binding.identity.task_id = 'other' }, 'BASELINE_BINDING_MISMATCH'],
+  ['baseline revision', e => { e.binding.baselineRevision++ }, 'BASELINE_BINDING_MISMATCH'],
+  ['digest', e => { e.binding.authorityDigest = '0'.repeat(64) }, 'BASELINE_BINDING_MISMATCH'],
+  ['grant', e => { e.binding.grantId = 'other' }, 'BASELINE_BINDING_MISMATCH'],
+  ['resources', e => { e.stepResources[0].resourceIds = ['unapproved'] }, 'RESOURCE_SCOPE_MISMATCH'],
+  ['duplicate claims', e => { e.stepResources.push(e.stepResources[0]) }, 'RESOURCE_SCOPE_MISMATCH'],
+  ['missing claim', e => { e.stepResources = [] }, 'RESOURCE_SCOPE_MISMATCH'],
+  ['unknown tool', e => { e.plan.steps[0].allowedTools = ['shell'] }, 'PLAN_UNKNOWN_TOOL'],
+  ['cycle', e => { e.plan.steps[0].dependsOn = ['ack'] }, 'PLAN_DEPENDENCY_CYCLE'],
+  ['attempt limit', e => { e.plan.steps[0].maxAttempts = 2 }, 'STEP_ATTEMPT_LIMIT_EXCEEDED'],
+  ['step limit', e => { e.plan.steps.push({ ...e.plan.steps[0], id: 'second' }) }, 'PLAN_TOO_MANY_STEPS'],
+]
+for (const [name, mutate, code] of bindingFaults) test(`contract: semantic ${name} retains its dedicated error`, async () => {
+  const f = fixture({ source: async (_url, init) => {
+    const raw = await response(init).json(), envelope = JSON.parse(raw.output[0].content[0].text)
+    mutate(envelope); raw.output[0].content[0].text = JSON.stringify(envelope)
+    return new Response(JSON.stringify(raw))
+  } })
+  const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
+  assertOneOfflineAttempt(f, summary); assert.equal(summary.code, code)
+  assert.equal(summary.planParseCause, 'NOT_OBSERVED'); assert.equal(summary.failureStage, 'SUPERVISOR_PLAN')
+})
+
+
+for (const [kind, code] of [
+  ['http', 'PROVIDER_HTTP_FAILURE'], ['json', 'RAW_RESPONSE_ENCODING_OR_JSON_INVALID'],
+  ['utf8', 'RAW_RESPONSE_ENCODING_OR_JSON_INVALID'], ['empty', 'SUPERVISOR_TEXT_EMPTY'],
+  ['whitespace', 'SUPERVISOR_TEXT_EMPTY'], ['no text', 'SUPERVISOR_TEXT_EMPTY'],
+  ['refusal', 'SUPERVISOR_TEXT_ONLY_INVALID'], ['incomplete', 'RESPONSES_NOT_COMPLETED'],
+  ['model', 'RAW_MODEL_MISMATCH'], ['usage', 'RAW_USAGE_INVALID_OR_PARTIAL'],
+  ['oversize', 'RAW_RESPONSE_TOO_LARGE'],
+] as const) test('contract: protocol ' + kind + ' is not a plan parsing cause', async () => {
+  const f = fixture({ source: async (_url, init) => {
+    if (kind === 'http') return new Response('OFFLINE_DIAGNOSTIC_PRIVATE', { status: 403 })
+    if (kind === 'json') return new Response('{')
+    if (kind === 'utf8') return new Response(new Uint8Array([0xc3, 0x28]))
+    if (kind === 'oversize') return new Response('x'.repeat(65537))
+    const raw = await response(init).json()
+    if (kind === 'empty') raw.output = []
+    if (kind === 'whitespace') raw.output[0].content[0].text = ' \n\t'
+    if (kind === 'no text') raw.output[0].content = []
+    if (kind === 'refusal') raw.output[0].content = [{ type: 'refusal', refusal: 'OFFLINE_DIAGNOSTIC_PRIVATE' }]
+    if (kind === 'incomplete') raw.status = 'incomplete'
+    if (kind === 'model') raw.model = 'unexpected'
+    if (kind === 'usage') raw.usage.total_tokens++
+    return new Response(JSON.stringify(raw))
+  } })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary); assert.equal(summary.code, code)
+  assert.equal(summary.planParseCause, 'NOT_OBSERVED'); assert.equal(production.result!.observation!.planParseCause, undefined)
+  assert.notEqual(summary.failureStage, 'SUPERVISOR_PLAN')
+})
+
+for (const variant of ['split', 'reasoning', 'boundary', 'unicode', 'reversed'] as const) test('contract: valid output framing ' + variant + ' preserves exact text order', async () => {
+  const f = fixture({ source: async (_url, init) => {
+    const raw = await response(init).json(), envelope = JSON.parse(raw.output[0].content[0].text)
+    if (variant === 'unicode') { envelope.plan.assumptions = ['离线 🧪']; envelope.plan.revision = 0 }
+    if (variant === 'boundary') { envelope.plan.planId = 'a'.repeat(8192); envelope.plan.assumptions = Array(64).fill('a') }
+    const text = JSON.stringify(envelope), parts = [text.slice(0, 19), text.slice(19)]
+    raw.output[0].content = (variant === 'reversed' ? parts.reverse() : parts).map(text => ({ type: 'output_text', text }))
+    if (variant === 'reasoning') raw.output.unshift({ type: 'reasoning', summary: [] })
+    return new Response(JSON.stringify(raw))
+  } })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  if (variant === 'reversed') {
+    assertOneOfflineAttempt(f, summary); assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE')
+    assert.equal(summary.planParseCause, 'MODEL_JSON_INVALID')
+  } else {
+    assert.equal(summary.code, 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED'); assert.equal(summary.planParseCause, 'NOT_OBSERVED')
+    assert.equal(summary.planningValidated, true); assert.equal(summary.physicalSends, 1)
+    assert.equal(summary.approvalConsumed, true); assert.equal(summary.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+  }
+  assert.equal(f.sends(), 1); assert.equal(summary.controlledCalls, 1)
+})
+
+for (const timing of ['before parse result', 'after parse result'] as const) test('contract: cancellation ' + timing + ' preserves first diagnosis and snapshots', async context => {
+  const f = fixture({ fault: 'plan' }), original = SupervisorPlanningService.prototype.createPlan
+  let historical: Awaited<ReturnType<typeof f.bootstrap.query>>, oldJSON = '', commits = 0
+  const commit = BudgetManager.prototype.commit
+  context.mock.method(BudgetManager.prototype, 'commit', function (this: BudgetManager, ...args: Parameters<typeof commit>) {
+    commits++; return commit.apply(this, args)
+  })
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', async function (this: SupervisorPlanningService, ...args: Parameters<typeof original>) {
+    const result = await original.apply(this, args)
+    historical = await f.bootstrap.query(); oldJSON = JSON.stringify(historical)
+    if (timing === 'before parse result') f.signal()
+    return result
+  })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  if (timing === 'before parse result') {
+    assert.equal(summary.code, 'TASK_CANCELLED'); assert.equal(summary.planParseCause, 'NOT_OBSERVED')
+  } else {
+    assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE'); assert.equal(summary.planParseCause, 'ENVELOPE_SCHEMA_INVALID')
+  }
+  const snapshot = JSON.stringify(production), committed = commits
+  f.signal(); f.bootstrap.cancel(); f.input.emit('close')
+  const later = await f.bootstrap.query()
+  assert.equal(later!.run!.observation.planParseCause, production.result!.observation!.planParseCause)
+  assert.equal(JSON.stringify(historical!), oldJSON); assert.equal(JSON.stringify(production), snapshot)
+  assert.equal(commits, committed); assert.equal(f.sends(), 1)
+})
+
+
+test('contract: Admission independently filters unexpected service parsing causes', async context => {
+  const original = SupervisorPlanningService.prototype.createPlan
+  const hostile = { toString() { assert.fail('coercion forbidden') }, toJSON() { assert.fail('serialization forbidden') }, message: 'OFFLINE_DIAGNOSTIC_PRIVATE' }
+  let cause: unknown
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', async function (this: SupervisorPlanningService, ...args: Parameters<typeof original>) {
+    const result = await original.apply(this, args)
+    assert.ok(!result.ok)
+    return { ...result, planParseCause: cause } as typeof result
+  })
+  for (cause of [undefined, 'UNKNOWN', 'MODEL_JSON_INVALID_suffix', hostile]) {
+    const f = fixture({ fault: 'plan' }), production = await f.bootstrap.run('LIVE_A_ONE_SHOT')
+    const summary = await cliSnapshot(production)
+    assertOneOfflineAttempt(f, summary)
+    assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE'); assert.equal(summary.planParseCause, 'UNKNOWN')
+    assert.equal(production.result!.observation!.planParseCause, 'UNKNOWN')
+    assert.ok(!JSON.stringify(production).includes('OFFLINE_DIAGNOSTIC_PRIVATE'))
+  }
+})
+
+for (const kind of ['MODEL_JSON_INVALID', 'ENVELOPE_SCHEMA_INVALID', 'TASKPLAN_PARSE_INVALID',
+  'unknown', 'prefix', 'suffix', 'boxed', 'array', 'object', 'toString', 'valueOf', 'toJSON',
+  'missing', 'getter', 'proxy', 'side-effect'] as const) test('P2 isolation: Admission ' + kind, async context => {
+  const original = SupervisorPlanningService.prototype.createPlan
+  let reads = 0, conversions = 0, subsequentReads = 0, calls = 0, commits = 0
+  const commit = BudgetManager.prototype.commit
+  context.mock.method(BudgetManager.prototype, 'commit', function (this: BudgetManager, ...args: Parameters<typeof commit>) {
+    commits++; return commit.apply(this, args)
+  })
+  const privateError = Object.assign(Error('OFFLINE_DIAGNOSTIC_PRIVATE'), {
+    stack: 'OFFLINE_DIAGNOSTIC_PRIVATE', cause: 'OFFLINE_DIAGNOSTIC_PRIVATE' })
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', async function (this: SupervisorPlanningService, ...args: Parameters<typeof original>) {
+    calls++
+    const result = await original.apply(this, args)
+    assert.ok(!result.ok)
+    const value = { ...result }
+    delete value.planParseCause
+    if (kind === 'missing') return value
+    if (kind === 'proxy') return new Proxy(value, { get(target, key, receiver) {
+      if (key === 'planParseCause') { reads++; throw privateError }
+      return Reflect.get(target, key, receiver)
+    } })
+    if (kind === 'getter' || kind === 'side-effect') return Object.defineProperty(value, 'planParseCause', { get() {
+      reads++
+      if (kind === 'getter') throw privateError
+      // Optional diagnostics must not force a second read of authoritative service properties.
+      for (const key of ['ok', 'stage', 'code']) Object.defineProperty(value, key, { get() { subsequentReads++; throw privateError } })
+      return 'UNKNOWN'
+    } })
+    const causes: Record<string, unknown> = { unknown: 'invalid', prefix: 'xMODEL_JSON_INVALID', suffix: 'MODEL_JSON_INVALIDx',
+      boxed: new String('MODEL_JSON_INVALID'), array: ['MODEL_JSON_INVALID'], object: {} }
+    const cause = ['toString', 'valueOf', 'toJSON'].includes(kind)
+      ? { [kind]() { conversions++; throw privateError } } : causes[kind] ?? kind
+    return { ...value, planParseCause: cause } as typeof result
+  })
+  const f = fixture({ fault: 'plan' }), production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  const expected = ['MODEL_JSON_INVALID', 'ENVELOPE_SCHEMA_INVALID', 'TASKPLAN_PARSE_INVALID'].includes(kind) ? kind : 'UNKNOWN'
+  assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE'); assert.equal(summary.failureStage, 'SUPERVISOR_PLAN')
+  assert.equal(summary.failureCause, 'UNKNOWN'); assert.equal(summary.planParseCause, expected)
+  assert.equal(production.result!.observation!.planParseCause, expected)
+  assert.equal(conversions, 0); assert.equal(subsequentReads, 0); assert.equal(calls, 1)
+  assert.equal(reads, ['getter', 'proxy', 'side-effect'].includes(kind) ? 1 : 0)
+  const frozen = JSON.stringify(production), settled = commits
+  assert.ok(settled > 0); assert.ok(Object.isFrozen(production.result!.observation))
+  f.bootstrap.cancel(); f.signal(); f.input.emit('close')
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
+  const later = await f.bootstrap.query()
+  assert.equal(JSON.stringify(production), frozen); assert.equal(later!.run!.observation.planParseCause, expected)
+  assert.equal(commits, settled); assert.equal(calls, 1); assert.equal(f.sends(), 1)
+})
+
+for (const timing of ['before-result', 'inside-getter', 'after-seal', 'late-after-seal', 'settlement'] as const) test('P2 isolation: cancellation and sealing ' + timing, async context => {
+  const original = SupervisorPlanningService.prototype.createPlan, commit = BudgetManager.prototype.commit
+  const getLedger = BudgetManager.prototype.getLedgerSnapshot
+  const f = fixture({ fault: 'plan' })
+  let reads = 0, commits = 0, cancelled = false
+  let historical: Awaited<ReturnType<typeof f.bootstrap.query>>, history = ''
+  let entered!: () => void, release!: () => void, returned!: () => void
+  const ready = new Promise<void>(resolve => { entered = resolve })
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const finished = new Promise<void>(resolve => { returned = resolve })
+  context.mock.method(BudgetManager.prototype, 'commit', function (this: BudgetManager, ...args: Parameters<typeof commit>) {
+    commits++; return commit.apply(this, args)
+  })
+  context.mock.method(BudgetManager.prototype, 'getLedgerSnapshot', async function (this: BudgetManager) {
+    if (timing === 'settlement' && reads && !cancelled) { cancelled = true; f.signal() }
+    return getLedger.call(this)
+  })
+  context.mock.method(SupervisorPlanningService.prototype, 'createPlan', async function (this: SupervisorPlanningService, ...args: Parameters<typeof original>) {
+    const result = await original.apply(this, args)
+    assert.ok(!result.ok)
+    historical = await f.bootstrap.query(); history = JSON.stringify(historical)
+    const value = Object.defineProperty({ ...result }, 'planParseCause', { get() {
+      reads++
+      if (timing === 'inside-getter') f.signal()
+      throw Object.assign(Error('OFFLINE_DIAGNOSTIC_PRIVATE'), { stack: 'OFFLINE_DIAGNOSTIC_PRIVATE' })
+    } })
+    if (timing === 'before-result') f.signal()
+    if (timing === 'late-after-seal') { entered(); await gate }
+    returned()
+    return value
+  })
+  const pending = f.bootstrap.run('LIVE_A_ONE_SHOT')
+  if (timing === 'late-after-seal') { await ready; f.signal() }
+  const production = await pending, summary = await cliSnapshot(production)
+  if (timing === 'late-after-seal') {
+    // Processing deliberately exceeds the settlement wait. Preserve the original uncertainty snapshot.
+    assert.equal(summary.accounting, 'ACCOUNTING_UNCERTAIN')
+    assert.equal(summary.approvalConsumed, true); assert.equal(summary.licenseState, 'CONSUMED')
+    assert.equal(summary.controlledCalls, 1); assert.equal(summary.nativeFetchInvoked, true)
+    assert.equal(summary.physicalSends, 1); assert.equal(summary.planningValidated, false)
+    assert.equal(summary.remote, 'REMOTE_COMPLETION_UNKNOWN'); assert.equal(summary.exitCode, 1)
+    assert.equal(f.reads(), 1); assert.equal(f.sends(), 1)
+    const models = production.result!.observation!.ledger.reservations.filter(r => r.operation.kind === 'MODEL_REQUEST')
+    assert.equal(models.length, 1); assert.equal(models[0].state, 'COMMITTED')
+  } else assertOneOfflineAttempt(f, summary)
+  const cancelledFirst = ['before-result', 'inside-getter', 'late-after-seal'].includes(timing)
+  assert.equal(summary.code, cancelledFirst || timing === 'settlement' ? 'TASK_CANCELLED' : 'INVALID_PLAN_ENVELOPE')
+  assert.equal(summary.planParseCause, cancelledFirst ? 'NOT_OBSERVED' : 'UNKNOWN')
+  assert.equal(reads, ['before-result', 'late-after-seal'].includes(timing) ? 0 : 1)
+  if (timing === 'inside-getter') assert.equal(summary.failureCause, 'TASK_CANCELLED')
+  if (timing === 'settlement') { assert.equal(summary.failureStage, 'SUPERVISOR_PLAN'); assert.equal(summary.failureCause, 'UNKNOWN') }
+  const snapshot = JSON.stringify(production), settled = commits
+  if (timing === 'late-after-seal') { release(); await finished; await new Promise<void>(resolve => setImmediate(resolve)) }
+  f.signal(); f.bootstrap.cancel(); f.input.emit('close')
+  const later = await f.bootstrap.query()
+  assert.equal(JSON.stringify(production), snapshot); assert.equal(JSON.stringify(historical), history)
+  assert.equal(later!.run!.observation.planParseCause, production.result!.observation!.planParseCause)
+  assert.deepEqual(later!.run!.observation.failure, production.result!.observation!.failure)
+  if (timing === 'late-after-seal') {
+    assert.equal(later!.run!.observation.accounting, 'BUDGET_SETTLEMENT_COMPLETED')
+    assert.equal(reads, 0)
+  }
+  assert.ok(!snapshot.includes('OFFLINE_DIAGNOSTIC_PRIVATE')); assert.ok(!snapshot.includes('OFFLINE_BOOTSTRAP_KEY'))
+  assert.equal(commits, settled); assert.equal(f.sends(), 1)
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
+})

@@ -70,7 +70,7 @@ export async function runLiveAProductionCli(args: readonly string[], start: Star
     // A bare BLOCKED return carries no transport snapshot; keep its outcome unknown.
     const blocked = status === 'BLOCKED' && nativeFetchInvoked === false && physicalSends === 0
     const exitCode = completed ? 0 : blocked ? 2 : 1
-    return Object.freeze({
+    const summary = Object.freeze({
       exitCode, classification: completed ? 'COMPLETED' : blocked ? 'SESSION_BLOCKED' : 'FAILED_OR_UNKNOWN',
       status, code: member(result.code, safeCodes),
       consentState: member(query?.authorization.state,
@@ -89,6 +89,11 @@ export async function runLiveAProductionCli(args: readonly string[], start: Star
       failureCause: member(observation?.failure?.cause,
         ['HTTP_TIMEOUT', 'TASK_CANCELLED', 'TASK_DEADLINE_EXCEEDED', 'AUTHORIZATION_REVOKED', 'TRANSPORT_FAILURE', 'UNKNOWN']),
     })
+    // Finish trusted scalar reads first; optional diagnostics cannot erase that snapshot.
+    let cause: unknown
+    try { cause = observation?.planParseCause } catch { /* No exception object crosses this boundary. */ }
+    return Object.freeze({ ...summary, planParseCause: member(cause,
+      ['MODEL_JSON_INVALID', 'ENVELOPE_SCHEMA_INVALID', 'TASKPLAN_PARSE_INVALID', 'UNKNOWN']) })
   } catch {
     // Includes unexpected result shapes/getters. Do not inspect the thrown value.
     return Object.freeze({ exitCode: 1, classification: 'CLI_EXCEPTION', code: 'CLI_EXECUTION_FAILED',
