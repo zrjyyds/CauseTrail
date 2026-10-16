@@ -1,0 +1,75 @@
+import process from 'node:process'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { LiveAProductionResult } from './live-a-production-bootstrap.js'
+
+type Start = (mode: 'LIVE_A_ONE_SHOT') => Promise<LiveAProductionResult>
+const missing = 'NOT_OBSERVED' as const
+const usage = 'npm run live-a:production -- LIVE_A_ONE_SHOT'
+
+function member<const T extends readonly string[]>(value: unknown, allowed: T): T[number] | typeof missing {
+  return typeof value === 'string' && allowed.includes(value) ? value : missing
+}
+const flag = (value: unknown) => typeof value === 'boolean' ? value : missing
+const count = (value: unknown) => value === 0 || value === 1 ? value : missing
+
+// code is an open string in the core contract. Never echo unrecognized text.
+const safeCodes = ['NETWORK_DISABLED', 'LIVE_A_PRODUCTION_BLOCKED', 'LIVE_A_PROTOCOL_AND_PLAN_ACCEPTED',
+  'LIVE_A_CREDENTIAL_UNAVAILABLE', 'LIVE_A_FAILED', 'ACCOUNTING_EXCEEDED', 'HTTP_TIMEOUT',
+  'TASK_CANCELLED', 'TASK_DEADLINE_EXCEEDED', 'AUTHORIZATION_REVOKED', 'SIZE_LIMIT_EXCEEDED'] as const
+
+const startProduction: Start = async mode => {
+  const { startLiveAProduction } = await import('./live-a-production-entry.js')
+  return startLiveAProduction(mode)
+}
+
+/** No terminal ownership, environment lookup, approval input or retry belongs here. */
+export async function runLiveAProductionCli(args: readonly string[], start: Start = startProduction) {
+  if (args.length !== 1 || args[0] !== 'LIVE_A_ONE_SHOT') {
+    return Object.freeze({ exitCode: 64, classification: args.length ? 'CLI_ARGUMENT_REJECTED' : 'CLI_USAGE', usage })
+  }
+  try {
+    const result = await start('LIVE_A_ONE_SHOT')
+    const query = result.observation
+    const observation = result.result?.observation
+    const status = member(result.status, ['PREFLIGHT_ONLY', 'BLOCKED', 'COMPLETED', 'FAILED'])
+    const nativeFetchInvoked = flag(query?.transport.nativeFetchInvoked)
+    const physicalSends = count(observation?.physicalSends)
+    const planningValidated = flag(result.result?.planningValidated)
+    const completed = status === 'COMPLETED' && planningValidated === true
+    // A bare BLOCKED return carries no transport snapshot; keep its outcome unknown.
+    const blocked = status === 'BLOCKED' && nativeFetchInvoked === false && physicalSends === 0
+    const exitCode = completed ? 0 : blocked ? 2 : 1
+    return Object.freeze({
+      exitCode, classification: completed ? 'COMPLETED' : blocked ? 'SESSION_BLOCKED' : 'FAILED_OR_UNKNOWN',
+      status, code: member(result.code, safeCodes),
+      consentState: member(query?.authorization.state,
+        ['PREPARED', 'DISPLAYED', 'APPROVED', 'CONSUMED', 'CANCELLED', 'EXPIRED', 'REVOKED']),
+      approvalConsumed: flag(query?.authorization.consumed),
+      licenseState: member(query?.run?.license.state, ['UNUSED', 'CONSUMED', 'REVOKED', 'EXPIRED']),
+      controlledCalls: count(query?.transport.controlledCalls), nativeFetchInvoked, physicalSends, planningValidated,
+      responseBody: member(observation?.transport.responseBody, ['NOT_STARTED', 'PENDING', 'SUCCEEDED', 'FAILED']),
+      underlyingFetch: member(observation?.transport.underlyingFetch,
+        ['NOT_CALLED', 'PENDING', 'FULFILLED', 'REJECTED', 'THREW_SYNCHRONOUSLY']),
+      remote: member(observation?.transport.remote, ['REMOTE_COMPLETION_UNKNOWN']),
+      accounting: member(observation?.accounting, ['BUDGET_SETTLEMENT_COMPLETED', 'ACCOUNTING_UNCERTAIN']),
+    })
+  } catch {
+    // Includes unexpected result shapes/getters. Do not inspect the thrown value.
+    return Object.freeze({ exitCode: 1, classification: 'CLI_EXCEPTION', code: 'CLI_EXECUTION_FAILED',
+      remote: 'UNKNOWN', nativeFetchInvoked: missing })
+  }
+}
+
+// Import is inert. Only executing this file as the foreground entry runs the CLI.
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const summary = await runLiveAProductionCli(process.argv.slice(2))
+    process.exitCode = summary.exitCode
+    process.stdout.once('error', () => { process.exitCode = 1 })
+    process.stdout.write(`${JSON.stringify(summary)}\n`)
+  } catch {
+    // Output failure must not cause a second write, raw error report or production retry.
+    process.exitCode = 1
+  }
+}

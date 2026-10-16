@@ -8,6 +8,7 @@
   },
   "scripts": {
     "dev": "tsx src/index.ts",
+    "live-a:production": "tsx src/multi-agent/live-a-production-cli.ts",
     "check": "tsc --noEmit",
     "check:tests": "tsc --project tsconfig.test.json",
     "lint": "eslint src scripts test",
