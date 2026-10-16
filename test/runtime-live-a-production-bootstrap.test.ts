@@ -5,6 +5,8 @@ import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { createLiveAProductionBootstrap, type LiveAProductionDependencies, type LiveAProductionMode } from '../src/multi-agent/live-a-production-bootstrap.js'
 import { BudgetManager } from '../src/runtime/budget/budget-manager.js'
+import { createBudgetUsage } from '../src/runtime/budget/index.js'
+import { StaticTaskBudgetAllocation } from '../src/multi-agent/static-task-budget-allocation.js'
 import { createTrustedLiveAHost } from '../src/multi-agent/live-a-transport-admission.js'
 import { ProviderRegistry } from '../src/runtime/provider/provider-registry.js'
 import { SupervisorPlanningService } from '../src/multi-agent/supervisor-planning-service.js'
@@ -86,6 +88,9 @@ test('bootstrap: frozen disclosure goes through real Authority/runtime/budget/gu
   assert.equal(q.run!.observation.ledger.consumed.provider_attempts, 1)
   assert.equal(q.run!.observation.ledger.reservations.find(r => r.operation.kind === 'MODEL_REQUEST')!.accounting_quality, 'ACTUAL')
   assert.deepEqual(providers, ['live-a-supervisor-responses'])
+  const system = JSON.parse(String(f.calls[0].init!.body)).input[0].content as string
+  const example = system.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line)).find(value => value.ackExample)?.ackExample
+  assert.deepEqual(example.step.successCriteria, []); assert.deepEqual(example.stepResources, [{ stepId: 'ack', resourceIds: [] }])
   assert.equal(f.reads(), 1); assert.equal(f.sends(), 1); assert.equal(f.entropy(), 1)
   assert.equal(f.rawRestores(), 1); assert.equal(f.unsubscribes(), 1)
   assert.deepEqual(f.input.eventNames(), []); assert.deepEqual(f.output.eventNames(), [])
@@ -682,6 +687,39 @@ for (const [name, text, cause] of [
   const summary = await cliSnapshot(await f.bootstrap.run('LIVE_A_ONE_SHOT'))
   assertOneOfflineAttempt(f, summary); assert.equal(summary.code, 'INVALID_PLAN_ENVELOPE')
   assert.equal(summary.planParseCause, cause); assert.equal(summary.failureStage, 'SUPERVISOR_PLAN')
+})
+
+const ackTargetFaults: [string, EnvelopeMutation][] = [
+  ['global ACK copied to step', e => { e.plan.steps[0].successCriteria = structuredClone(e.plan.successCriteria) }],
+  ...['file_exists', 'file_not_exists', 'text_contains', 'text_not_contains'].flatMap(type => [false, true].map(withTarget => [
+    type + (withTarget ? ' with target' : ' without target'),
+    (e: Record<string, any>) => { e.plan.steps[0].successCriteria = [{ id: 'c', type, expected: 'ACK', ...(withTarget ? { target: 'ACK' } : {}) }] },
+  ] as [string, EnvelopeMutation])),
+]
+for (const [name, mutate] of ackTargetFaults) test('semantic ACK Bootstrap: ' + name, async context => {
+  const original = StaticTaskBudgetAllocation.create
+  let allocations = 0
+  context.mock.method(StaticTaskBudgetAllocation, 'create', function (this: typeof StaticTaskBudgetAllocation, ...args: Parameters<typeof original>) {
+    allocations++; assert.deepEqual(args[0].executorAllocation, createBudgetUsage())
+    return original.apply(this, args)
+  })
+  const f = fixture({ source: async (_url, init) => {
+    const raw = await response(init).json(), envelope = JSON.parse(raw.output[0].content[0].text)
+    mutate(envelope); raw.output[0].content[0].text = JSON.stringify(envelope)
+    return new Response(JSON.stringify(raw))
+  } })
+  const production = await f.bootstrap.run('LIVE_A_ONE_SHOT'), summary = await cliSnapshot(production)
+  assertOneOfflineAttempt(f, summary)
+  assert.equal(summary.code, 'RESOURCE_TARGET_MISMATCH'); assert.equal(summary.failureStage, 'SUPERVISOR_PLAN')
+  assert.equal(summary.planParseCause, 'NOT_OBSERVED'); assert.equal(summary.httpStatus, 200)
+  assert.equal(summary.responseBody, 'SUCCEEDED'); assert.equal(summary.underlyingFetch, 'FULFILLED')
+  const ledger = production.result!.observation!.ledger
+  assert.equal(ledger.consumed.provider_attempts, 1); assert.equal(ledger.consumed.tool_calls, 0)
+  assert.equal(ledger.reservations.filter(item => item.operation.kind === 'MODEL_REQUEST').length, 1)
+  assert.ok(ledger.reservations.every(item => item.state === 'COMMITTED'))
+  assert.equal(allocations, 1)
+  assert.equal((await f.bootstrap.run('LIVE_A_ONE_SHOT')).status, 'BLOCKED')
+  assert.equal(f.sends(), 1); assert.equal(allocations, 1)
 })
 
 const bindingFaults: [string, EnvelopeMutation, string][] = [

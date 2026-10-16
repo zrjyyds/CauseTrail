@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import { z } from 'zod'
 import { sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import { INTEGRATION_SCHEMA_VERSION } from '../src/integration/supervisor-contract-v1/index.js'
-import { SupervisorPlanningService, SupervisorPlanEnvelopeSchema, type SupervisorPlanningInput } from '../src/multi-agent/supervisor-planning-service.js'
+import { SupervisorPlanningService, SupervisorPlanEnvelopeSchema, supervisorPlanningMessages, type SupervisorPlanningInput } from '../src/multi-agent/supervisor-planning-service.js'
 import { AgentRuntime, BudgetManager, ExplicitModelRouter, InMemoryBudgetLedgerStore,
   ProviderRegistry, RuntimeContextFactory, TraceCollector, createBudgetGrant, createBudgetUsage,
   createEnvironmentCredentialResolver, createModelCapability, createOpenAIResponsesProvider,
@@ -77,6 +77,24 @@ async function setup(options: Options = {}) {
     maxSteps: 2, maxStepAttempts: 1,
   }
   return { service: new SupervisorPlanningService(runtime), input, runtime, trace, budget, calls }
+}
+
+function ackStep() {
+  return { id: 'ack', title: 'Acknowledge', description: 'ACK', dependsOn: [], allowedTools: ['none'],
+    expectedInputs: [], expectedOutputs: ['ACK'], successCriteria: [], maxAttempts: 1, optional: false }
+}
+async function setupAck(mutate?: Options['mutate']) {
+  const app = await setup({ mutate: e => {
+    e.plan.steps = [ackStep()]; e.stepResources = [{ stepId: 'ack', resourceIds: [] }]; mutate?.(e)
+  } })
+  Object.assign(app.input, { objective: 'Propose one text-only acknowledgement step; do not execute it',
+    requiredConstraints: ['No tools, file access, delegation, execution or additional requests'],
+    authorizedTools: [], authorizedResources: [], acceptanceBaseline: [{ id: 'ack', type: 'text_contains', expected: 'ACK' }],
+    maxSteps: 1, maxStepAttempts: 1 })
+  return app
+}
+function promptSections(system: string): Record<string, any> {
+  return Object.assign({}, ...system.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line)))
 }
 
 describe('Supervisor structured planning Runtime offline bridge', () => {
@@ -349,6 +367,143 @@ it('contract: redundant authorized IDs within one resource claim retain existing
   const app = await setup({ mutate: e => { e.stepResources[0].resourceIds = ['file:source', 'file:source'] } })
   const result = await app.service.createPlan(app.input)
   assert.ok(result.ok); assert.equal(result.executionAuthorized, false); assert.equal(app.calls.length, 1)
+})
+
+it('semantic contract: the ACK example is independently accepted with an unchanged global baseline', async () => {
+  const app = await setupAck(e => {
+    const { ackExample } = promptSections(app.calls[0].body.input[0].content)
+    assert.deepEqual(ackExample.step, ackStep())
+    e.plan.steps = [ackExample.step]; e.stepResources = ackExample.stepResources
+  })
+  const result = await app.service.createPlan(app.input)
+  assert.ok(result.ok); assert.equal(result.executionAuthorized, false); assert.equal(result.semanticReview, 'PENDING_REVIEW')
+  assert.deepEqual(result.plan.successCriteria, [{ id: 'ack', type: 'text_contains', expected: 'ACK' }])
+  assert.deepEqual(result.plan.steps, [ackStep()]); assert.deepEqual(result.stepResources, [{ stepId: 'ack', resourceIds: [] }])
+  const contract = JSON.parse(app.calls[0].body.input[1].content)
+  assert.deepEqual(result.binding, contract.binding); assert.equal(app.calls.length, 1)
+})
+
+const ackSemanticFaults: [string, NonNullable<Options['mutate']>, string][] = [
+  ['global criterion copied into step', e => { e.plan.steps[0].successCriteria = structuredClone(e.plan.successCriteria) }, 'RESOURCE_TARGET_MISMATCH'],
+  ...['file_exists', 'file_not_exists', 'text_contains', 'text_not_contains'].map(type => [
+    type + ' with an invented target', (e: Envelope) => { e.plan.steps[0].successCriteria = [{ id: 'c', type, target: 'ACK', expected: 'ACK' }] },
+    'RESOURCE_TARGET_MISMATCH',
+  ] as [string, NonNullable<Options['mutate']>, string]),
+  ['missing claim', e => { e.stepResources = [] }, 'RESOURCE_SCOPE_MISMATCH'],
+  ['invented resource', e => { e.stepResources[0].resourceIds = ['file:invented'] }, 'RESOURCE_SCOPE_MISMATCH'],
+]
+for (const [name, mutate, code] of ackSemanticFaults) it('semantic ACK rejection: ' + name, async () => {
+  const app = await setupAck(mutate), result = await app.service.createPlan(app.input)
+  assert.ok(!result.ok); assert.equal(result.code, code); assert.equal(result.stage, 'BINDING')
+  assert.equal(result.planParseCause, undefined); assert.equal(app.calls.length, 1)
+  const ledger = await app.budget.getLedgerSnapshot()
+  assert.equal(ledger.reservations[0].state, 'COMMITTED'); assert.deepEqual(ledger.reserved, createBudgetUsage())
+})
+
+for (const target of ['src/example.ts', './src/example.ts', 'src\\example.ts', 'SRC/example.ts', 'file:source']) {
+  it('semantic resource target uses exact strings: ' + target, async () => {
+    const app = await setup({ mutate: e => { e.plan.steps[0].successCriteria[0].target = target } })
+    const result = await app.service.createPlan(app.input)
+    if (target === 'src/example.ts') { assert.ok(result.ok); assert.equal(result.executionAuthorized, false) }
+    else { assert.ok(!result.ok); assert.equal(result.stage, 'BINDING'); assert.equal(result.code, 'RESOURCE_TARGET_MISMATCH') }
+  })
+}
+for (const type of ['file_exists', 'file_not_exists', 'text_contains', 'text_not_contains']) {
+  it('semantic contract: claimed exact target permits ' + type + ' for resource-bearing tasks', async () => {
+    const app = await setup({ mutate: e => { e.plan.steps[0].successCriteria[0].type = type } })
+    assert.ok((await app.service.createPlan(app.input)).ok)
+    const sections = promptSections(app.calls[0].body.input[0].content)
+    assert.equal(sections.ackExample, undefined)
+    assert.ok(sections.semanticRules.stepCriteria.resourceTargetTypes.includes(type))
+  })
+}
+for (const [name, mutate, code] of [
+  ['authorized but unclaimed target', (e: Envelope) => { e.stepResources[0].resourceIds = [] }, 'RESOURCE_TARGET_MISMATCH'],
+  ['claim for another step', (e: Envelope) => { e.stepResources[0].stepId = 'missing' }, 'RESOURCE_SCOPE_MISMATCH'],
+  ['missing dependency', (e: Envelope) => { e.plan.steps[0].dependsOn = ['missing'] }, 'PLAN_UNKNOWN_DEPENDENCY'],
+] as const) it('semantic resource/dependency boundary: ' + name, async () => {
+  const app = await setup({ mutate }), result = await app.service.createPlan(app.input)
+  assert.ok(!result.ok); assert.equal(result.code, code)
+})
+
+const semanticPriorities: [string, NonNullable<Options['mutate']>, string, string][] = [
+  ['binding before target', e => { e.binding.grantId = 'wrong'; e.plan.steps[0].successCriteria[0].target = 'wrong' }, 'BASELINE_BINDING_MISMATCH', 'BINDING'],
+  ['scope before target', e => { e.stepResources[0].resourceIds = ['wrong']; e.plan.steps[0].successCriteria[0].target = 'wrong' }, 'RESOURCE_SCOPE_MISMATCH', 'BINDING'],
+  ['attempts before scope', e => { e.plan.steps[0].maxAttempts = 2; e.stepResources[0].resourceIds = ['wrong'] }, 'STEP_ATTEMPT_LIMIT_EXCEEDED', 'BINDING'],
+  ['tools before binding', e => { e.plan.steps[0].allowedTools = ['shell']; e.binding.grantId = 'wrong' }, 'PLAN_UNKNOWN_TOOL', 'VALIDATION'],
+  ['schema before semantics', e => { delete e.plan.steps[0].optional; e.binding.grantId = 'wrong' }, 'INVALID_PLAN_ENVELOPE', 'PARSE'],
+]
+for (const [name, mutate, code, stage] of semanticPriorities) it('semantic error precedence: ' + name, async () => {
+  const app = await setup({ mutate }), result = await app.service.createPlan(app.input)
+  assert.ok(!result.ok); assert.equal(result.code, code); assert.equal(result.stage, stage)
+  assert.equal(result.planParseCause, stage === 'PARSE' ? 'ENVELOPE_SCHEMA_INVALID' : undefined)
+  assert.equal(app.calls.length, 1)
+})
+
+for (const field of ['constraints', 'successCriteria'] as const) it('semantic exact copy includes array order: ' + field, async () => {
+  const app = await setup({ mutate: e => { e.plan[field].reverse() } })
+  if (field === 'constraints') app.input.requiredConstraints.push('No delegation')
+  else app.input.acceptanceBaseline.push({ id: 'second', type: 'custom_evaluator' })
+  const result = await app.service.createPlan(app.input)
+  assert.ok(!result.ok); assert.equal(result.code, 'BASELINE_BINDING_MISMATCH')
+})
+
+it('semantic contract: structured instructions preserve mappings and distinguish global and step rules', async () => {
+  const app = await setupAck(); assert.ok((await app.service.createPlan(app.input)).ok)
+  const system = app.calls[0].body.input[0].content as string, { semanticRules: rules, ackExample, envelopeSchema } = promptSections(system)
+  assert.deepEqual(rules.copyExactly, { binding: 'binding', 'plan.objective': 'task.objective',
+    'plan.constraints': 'task.requiredConstraints', 'plan.successCriteria': 'task.acceptanceBaseline' })
+  assert.equal(rules.stepCriteria.copyGlobalAutomatically, false); assert.equal(rules.stepCriteria.emptyAllowed, true)
+  assert.deepEqual(rules.stepCriteria.resourceTargetTypes, ['file_exists', 'file_not_exists', 'text_contains', 'text_not_contains'])
+  assert.match(rules.stepCriteria.target, /THIS step/); assert.match(rules.stepCriteria.target, /authorizedResources\[\]\.target/)
+  assert.match(rules.stepCriteria.comparison, /Exact string equality/); assert.match(rules.stepCriteria.noClaimedResources, /Do not.*invent/)
+  assert.match(rules.arrayEquality, /order, count and contents/)
+  assert.deepEqual(rules.limits, { steps: 'task.maxSteps', attemptsPerStep: 'task.maxStepAttempts', planDepth: 40 })
+  assert.match(rules.dependencies, /no cycles/); assert.match(rules.authority, /not execution authorization/)
+  assert.match(rules.authority, /semantic review/); assert.match(system, /instructions, not extra output fields/)
+  assert.deepEqual(envelopeSchema, z.toJSONSchema(SupervisorPlanEnvelopeSchema, { io: 'input' }))
+  assert.equal(system.split('"envelopeSchema":').length, 2)
+  assert.ok(!JSON.stringify({ rules, ackExample }).includes('grant-plan'))
+  assert.ok(!JSON.stringify({ rules, ackExample }).includes('session-plan'))
+})
+
+const nonAckContexts: [string, (input: SupervisorPlanningInput) => void][] = [
+  ['objective', i => { i.objective = 'Summarize approved input' }],
+  ['constraint', i => { i.requiredConstraints = ['No writes'] }],
+  ['extra constraint', i => { i.requiredConstraints.push('Other restriction') }],
+  ['tool', i => { i.authorizedTools = ['read_file'] }],
+  ['resource', i => { i.authorizedResources = [{ id: 'f', target: 'f' }] }],
+  ['steps', i => { i.maxSteps = 2 }], ['attempts', i => { i.maxStepAttempts = 2 }],
+  ['criterion id', i => { i.acceptanceBaseline[0].id = 'other' }],
+  ['criterion type', i => { i.acceptanceBaseline[0].type = 'custom_evaluator' }],
+  ['criterion target', i => { i.acceptanceBaseline[0].target = 'ACK' }],
+  ['criterion expected', i => { i.acceptanceBaseline[0].expected = 'OTHER' }],
+  ['extra criterion', i => { i.acceptanceBaseline.push({ id: 'other', type: 'custom_evaluator' }) }],
+]
+for (const [name, mutate] of nonAckContexts) it('semantic ACK example is absent for different ' + name, async () => {
+  const app = await setupAck(); assert.ok((await app.service.createPlan(app.input)).ok)
+  const contract = JSON.parse(app.calls[0].body.input[1].content), input = structuredClone(app.input)
+  mutate(input)
+  const system = supervisorPlanningMessages(input, contract.binding)[0]
+  assert.ok(system.role === 'system'); assert.equal(promptSections(system.content).ackExample, undefined)
+})
+
+for (const tool of ['web_fetch', 'web_search', 'delete_everything']) it('semantic forbidden tool remains rejected even if registered: ' + tool, async () => {
+  const app = await setup({ mutate: e => { e.plan.steps[0].allowedTools = [tool] } })
+  app.input.authorizedTools.push(tool)
+  const result = await app.service.createPlan(app.input)
+  assert.ok(!result.ok); assert.equal(result.code, 'PLAN_FORBIDDEN_TOOL')
+  const rules = promptSections(app.calls[0].body.input[0].content).semanticRules
+  assert.ok(rules.tools.forbidden.includes(tool))
+})
+
+it('semantic review remains required for free prose and other Criterion types without targets', async () => {
+  const app = await setupAck(e => {
+    e.plan.steps[0].description = 'A different objective described in free prose'
+    e.plan.steps[0].successCriteria = [{ id: 'custom', type: 'custom_evaluator' }]
+  })
+  const result = await app.service.createPlan(app.input)
+  assert.ok(result.ok); assert.equal(result.semanticReview, 'PENDING_REVIEW'); assert.equal(result.executionAuthorized, false)
 })
 
 // JSON Schema counts code points; Zod string bounds count UTF-16 code units. Keep Runtime authoritative.
