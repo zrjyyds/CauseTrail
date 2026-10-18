@@ -21,7 +21,7 @@ import { SupervisorSemanticReviewService } from './supervisor-semantic-review-se
 import { SemanticReviewControlAdoptionBridge, type TrustedHumanConfirmationLookup,
   type SemanticReviewAdoptionRequest } from './semantic-review-control-adoption-bridge.js'
 import { CheckpointControlDecisionBridge } from './checkpoint-control-decision-bridge.js'
-import type { TrustedAuthorizationLookup } from './trusted-authorization-lookup.js'
+import { prepareTrustedAuthorization, type TrustedAuthorizationLookup } from './trusted-authorization-lookup.js'
 import { ResponseGuardError as RunnerStop, requireResponse as requireCondition, abortable,
   cancelWithoutWaiting, readLimitedBody, strictUsage, validateSupervisorRaw } from './response-body-guard.js'
 
@@ -135,8 +135,9 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     }
     let deadlineTerminated = false, explicitlyCancelled = false, cancellation: Promise<void> | undefined
     const activeControllers = new Set<AbortController>()
-    const authorityAvailable = () => !deadlineTerminated && Number.isFinite(clock().getTime())
-      && clock().getTime() < Date.parse(deadline)
+    // Deadline sampling belongs to checkDeadline/prepareCurrent. Final pure reads
+    // only observe committed state so they cannot revoke another checked source.
+    const authorityAvailable = () => !deadlineTerminated && !explicitlyCancelled
       && (!domain || !['BLOCKED', 'CANCELLED', 'FAILED', 'COMPLETED'].includes(domain.status))
     const terminateAtDeadline = () => {
       deadlineTerminated = true
@@ -165,7 +166,8 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
         const value = await lookup(ref)
         checkDeadline()
         return authorityAvailable() ? value : undefined
-      }, { readCurrent: (ref: string) => authorityAvailable() ? lookup.readCurrent?.(ref) : undefined })
+      }, { prepareCurrent: (ref: string) => { checkDeadline(); prepareTrustedAuthorization(lookup, ref); checkDeadline() },
+        readCurrent: (ref: string) => authorityAvailable() ? lookup.readCurrent?.(ref) : undefined })
     const control = injectedControl && Object.freeze({ ...injectedControl,
       approvals: scopedLookup(injectedControl.approvals), humans: scopedLookup(injectedControl.humans) })
     const bounded = async <T>(operation: () => Promise<T>): Promise<T> => {
@@ -350,7 +352,10 @@ export async function runStagedReadonlyE2E(rawInput: ReadonlyE2EInput): Promise<
     domain = owner.registry.getByHandoffId(candidate.handoff.handoff_id)
     requireCondition(domain, 'DOMAIN_MISSING')
     const executionDomain = domain, authorizeDispatch = authorization.createExecutionAuthorizationGuard(candidate, approvalRef, domain)
-    toolGuard = () => { checkDeadline(); executionDomain.assertExecutionAllowed('pinned descriptor read'); authorizeDispatch() }
+    toolGuard = () => {
+      authorizeDispatch.prepareCurrent()
+      checkDeadline(); executionDomain.assertExecutionAllowed('pinned descriptor read'); authorizeDispatch()
+    }
     await bounded(async () => { await control.onDomain?.(executionDomain) })
     checkDeadline()
     const result = await bounded(() => new ExecutorSingleStepBridge(authorization, router, { maxModelRounds: 2, maxToolCalls: 1 }).execute({ domain: executionDomain,

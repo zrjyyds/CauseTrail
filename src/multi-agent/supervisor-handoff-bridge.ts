@@ -85,6 +85,7 @@ export type HandoffAdmissionResult = HandoffBridgeFailure | Readonly<{
   semanticReview: 'APPROVED_BY_CONTROL'
   executorStarted: false
 }>
+export type ExecutionAuthorizationGuard = (() => void) & Readonly<{ prepareCurrent: () => void }>
 
 class BridgeRejection extends Error {
   constructor(readonly stage: HandoffBridgeFailure['stage'], readonly code: string) { super(code) }
@@ -123,7 +124,7 @@ export class SupervisorHandoffBridge {
     })
   }
 
-  private assertAuthority(): void {
+  private assertAuthority(now = (this.control.clock ?? (() => new Date()))().getTime()): void {
     const c = this.control
     const policies = c.checkpointReviewPolicy ?? []
     if (new Set(policies.map(item => item.checkpointId)).size !== policies.length
@@ -145,7 +146,6 @@ export class SupervisorHandoffBridge {
       reject('AUTHORITY', 'PARENT_BUDGET_BINDING_MISMATCH')
     }
     if (validateDerivedBudgetGrant(parent, child).length) reject('AUTHORITY', 'EXECUTOR_BUDGET_LINEAGE_INVALID')
-    const now = (c.clock ?? (() => new Date()))().getTime()
     if (!Number.isFinite(now) || [parent, child].some(grant => grant.deadline && Date.parse(grant.deadline) <= now)) {
       reject('AUTHORITY', 'BUDGET_AUTHORITY_EXPIRED')
     }
@@ -287,21 +287,27 @@ export class SupervisorHandoffBridge {
     const lease = this.captureApproval(candidate, approvalRef)
     const approval = await this.control.lookupApproval(approvalRef)
     if (!approval) reject('APPROVAL', 'APPROVAL_UNAVAILABLE_OR_REVOKED')
+    lease.prepareCurrent()
     lease.assertCurrent(approval)
     this.validateApproval(candidate, approvalRef, approval)
   }
 
   private captureApproval(candidate: CandidateHandoff, approvalRef: string) {
-    if (this.control.lookupApproval.readCurrent && !this.control.lookupApproval.readCurrent(approvalRef)) throw new AuthorizationConsistencyError('APPROVAL_UNAVAILABLE_OR_REVOKED')
-    const lease = captureTrustedAuthorization(this.control.lookupApproval, approvalRef)
+    let lease: ReturnType<typeof captureTrustedAuthorization<NonNullable<Awaited<ReturnType<TrustedExecutionApprovalLookup>>>>>
+    try { lease = captureTrustedAuthorization(this.control.lookupApproval, approvalRef) }
+    catch (error) {
+      if (error instanceof AuthorizationConsistencyError && error.code === 'AUTHORIZATION_UNAVAILABLE_OR_REVOKED')
+        throw new AuthorizationConsistencyError('APPROVAL_UNAVAILABLE_OR_REVOKED')
+      throw error
+    }
     this.validateApproval(candidate, approvalRef, lease.value)
     return lease
   }
 
-  private validateApproval(candidate: CandidateHandoff, approvalRef: string, approval: NonNullable<Awaited<ReturnType<TrustedExecutionApprovalLookup>>>): void {
+  private validateApproval(candidate: CandidateHandoff, approvalRef: string, approval: NonNullable<Awaited<ReturnType<TrustedExecutionApprovalLookup>>>,
+    now = (this.control.clock ?? (() => new Date()))().getTime()): void {
     const decision = ReviewDecisionSchema.parse(approval.decision)
-    const now = (this.control.clock ?? (() => new Date()))().getTime()
-    if (!Number.isFinite(Date.parse(approval.expiresAt)) || Date.parse(approval.expiresAt) <= now
+    if (!Number.isFinite(now) || !Number.isFinite(Date.parse(approval.expiresAt)) || Date.parse(approval.expiresAt) <= now
       || Date.parse(decision.decided_at) > now) reject('APPROVAL', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE')
     const stage = candidate.planRevision === 0 ? 'EXECUTION_REVIEW' : 'REVISION_REVIEW'
     if (decision.review_id !== approvalRef || decision.decision !== 'APPROVED'
@@ -313,22 +319,37 @@ export class SupervisorHandoffBridge {
     }
   }
 
-  /** Capture an owner-backed generation; synchronous checks are safe immediately before commit.
-   * No async lookup here: sources without local authoritative state fail closed. */
-  createExecutionAuthorizationGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain): () => void {
-    if (!this.issued.has(candidate)) reject('APPROVAL', 'CANDIDATE_NOT_ISSUED_BY_CONTROL')
-    const lease = this.captureApproval(candidate, approvalRef)
-    const check = () => {
-      lease.assertCurrent()
-      this.validateApproval(candidate, approvalRef, lease.value)
-      this.assertAuthority()
-      this.assertAdmissionBinding(candidate, domain)
-    }
-    check()
-    return check
+  /** Prepare may synchronously notify/cancel. The callable guard only validates the
+   * captured generation, so multiple authorities can all prepare before final checks. */
+  createExecutionAuthorizationGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain): ExecutionAuthorizationGuard {
+    return this.createAuthorizationGuard(candidate, approvalRef, domain, false)
   }
 
-  private assertAdmissionBinding(candidate: CandidateHandoff, domain: ExecutionDomain): void {
+  private createAuthorizationGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain,
+    allowTerminalResult: boolean): ExecutionAuthorizationGuard {
+    if (!this.issued.has(candidate)) reject('APPROVAL', 'CANDIDATE_NOT_ISSUED_BY_CONTROL')
+    const lease = this.captureApproval(candidate, approvalRef)
+    let preparedNow = NaN
+    const prepareCurrent = () => {
+      preparedNow = NaN
+      lease.prepareCurrent()
+      const now = (this.control.clock ?? (() => new Date()))().getTime()
+      if (!Number.isFinite(now)) reject('APPROVAL', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE')
+      preparedNow = now
+    }
+    const check = () => {
+      if (!Number.isFinite(preparedNow)) reject('APPROVAL', 'AUTHORIZATION_NOT_PREPARED')
+      lease.assertCurrent()
+      this.validateApproval(candidate, approvalRef, lease.value, preparedNow)
+      this.assertAuthority(preparedNow)
+      this.assertAdmissionBinding(candidate, domain, allowTerminalResult)
+    }
+    prepareCurrent()
+    check()
+    return Object.freeze(Object.assign(check, { prepareCurrent }))
+  }
+
+  private assertAdmissionBinding(candidate: CandidateHandoff, domain: ExecutionDomain, allowTerminalResult = false): void {
     const registered = this.control.registry.getByHandoffId(candidate.handoff.handoff_id)
     const current = this.control.registry.getCurrent(candidate.handoff.assignment_id, candidate.handoff.task_id)
     if (registered !== domain || current?.contract_digest !== candidate.handoff.contract_digest
@@ -337,12 +358,32 @@ export class SupervisorHandoffBridge {
       || domain.context.run.task_id !== candidate.handoff.task_id || sha256Canonical(candidate.plan) !== candidate.planDigest
       || candidate.plan.revision !== candidate.planRevision) reject('ADMISSION', 'EXECUTION_ADMISSION_BINDING_MISMATCH')
     domain.assertCurrentHandoff()
+    // Terminal readback may reuse an existing result only after these bindings
+    // pass. Execution admission and dispatch guards still reject this state.
+    if (!allowTerminalResult && ['CANCELLED', 'FAILED', 'BLOCKED', 'COMPLETED'].includes(domain.status)) reject('ADMISSION', 'EXECUTION_DOMAIN_TERMINATED')
   }
 
   /** Read the pinned control-owned baseline for an actually issued candidate. */
   getApprovedPlanningBaseline(candidate: CandidateHandoff): SupervisorPlanningInput {
     if (!this.issued.has(candidate)) reject('APPROVAL', 'CANDIDATE_NOT_ISSUED_BY_CONTROL')
     return this.control.baseline
+  }
+
+  /** Final synchronous check after awaited preflight or before result readback.
+   * The execution guard still rejects terminal domains after all pure bindings. */
+  validateExecutionAdmissionCurrent(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain):
+    HandoffBridgeFailure | Readonly<{ ok: true }> {
+    try {
+      this.createAuthorizationGuard(candidate, approvalRef, domain, true)
+      // Only successful completion of every live check can classify readback.
+      if (['CANCELLED', 'FAILED', 'BLOCKED', 'COMPLETED'].includes(domain.status))
+        return Object.freeze({ ok: false, stage: 'ADMISSION', code: 'EXECUTION_DOMAIN_TERMINATED' })
+      return Object.freeze({ ok: true })
+    } catch (error) {
+      const rejected = failure(error, 'ADMISSION')
+      return rejected.code === 'EXECUTION_DOMAIN_TERMINATED'
+        ? Object.freeze({ ok: false, stage: 'ADMISSION', code: 'HANDOFF_BRIDGE_INVALID_INPUT' }) : rejected
+    }
   }
 
   /** Recheck live control authority without admitting again or starting execution. */
@@ -355,8 +396,14 @@ export class SupervisorHandoffBridge {
       if (!approvalRef) reject('APPROVAL', 'INDEPENDENT_APPROVAL_REQUIRED')
       await this.assertApproval(candidate, approvalRef)
       this.assertAuthority()
-      this.assertAdmissionBinding(candidate, domain)
+      this.assertAdmissionBinding(candidate, domain, true)
+      if (['CANCELLED', 'FAILED', 'BLOCKED', 'COMPLETED'].includes(domain.status))
+        return Object.freeze({ ok: false, stage: 'ADMISSION', code: 'EXECUTION_DOMAIN_TERMINATED' })
       return Object.freeze({ ok: true })
-    } catch (error) { return failure(error, 'ADMISSION') }
+    } catch (error) {
+      const rejected = failure(error, 'ADMISSION')
+      return rejected.code === 'EXECUTION_DOMAIN_TERMINATED'
+        ? Object.freeze({ ok: false, stage: 'ADMISSION', code: 'HANDOFF_BRIDGE_INVALID_INPUT' }) : rejected
+    }
   }
 }

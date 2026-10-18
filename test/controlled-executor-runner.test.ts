@@ -8,6 +8,7 @@ import { INTEGRATION_SCHEMA_VERSION, createReviewIdempotencyKey, ReviewDecisionS
 import type { CandidateHandoff } from '../src/multi-agent/supervisor-handoff-bridge.js'
 import { sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import { trustedLookup } from './trusted-authorization-fixture.js'
+import type { TrustedAuthorizationLookup } from '../src/multi-agent/trusted-authorization-lookup.js'
 import type { LiveANodeTerminalIO } from '../src/multi-agent/live-a-node-terminal.js'
 
 const usage = { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 }
@@ -27,6 +28,7 @@ type Options = {
   credential?: boolean
   terminalIO?: LiveANodeTerminalIO
   baseTime?: number
+  configureAuthorization?: (lookups: Pick<ControlledExecutorDependencies, 'reviews' | 'consents'>, state: State) => void
 }
 type State = { sends: number; credentials: number; bodies: Record<string, unknown>[]; target: string;
   reviews: Map<string, { decision: ReviewDecision; expiresAt: string }>; consents: Map<string, ExecutorConsent>;
@@ -35,8 +37,10 @@ function fixture(options: Options = {}): State {
   const reviews = new Map<string, { decision: ReviewDecision; expiresAt: string }>(), consents = new Map<string, ExecutorConsent>()
   // Each fixture owns its clock; formal BudgetManager still uses system time.
   const state: State = { sends: 0, credentials: 0, bodies: [], target: '', reviews, consents, time: options.baseTime ?? Date.now(), runner: undefined! }
+  const lookups = { reviews: trustedLookup(reviews), consents: trustedLookup(consents) }
+  options.configureAuthorization?.(lookups, state)
   const dependencies: ControlledExecutorDependencies = { workspaceRoot: process.cwd(), clock: () => new Date(state.time),
-    reviews: trustedLookup(reviews), consents: trustedLookup(consents), memorySource: options.memorySource,
+    ...lookups, memorySource: options.memorySource,
     requestReview: async candidate => {
       const ref = `review-${randomUUID()}`
       const raw: ReviewDecision = { schema_version: INTEGRATION_SCHEMA_VERSION, review_id: ref,
@@ -194,6 +198,107 @@ describe('P2 per-fixture time and P3 owned terminal lifecycle regressions', () =
     assert.equal(r.code, 'EXECUTOR_FETCH_ABORTED'); assert.equal(app.sends, 1); assert.equal(r.toolCalls, 0)
     assert.equal(r.remote, 'REMOTE_COMPLETION_UNKNOWN')
     assert.ok(Object.values(r.budget!.reserved).every(value => value === 0))
+  })
+})
+
+describe('Controlled Executor coordinated authorization boundaries', () => {
+  it('rechecks review after consent preparation synchronously revokes it', async () => {
+    let consentCaptured = false, revocations = 0
+    const app = fixture({ configureAuthorization: (lookups, state) => {
+      const readConsent = lookups.consents.readCurrent!
+      lookups.consents.readCurrent = ref => {
+        const value = readConsent(ref)
+        if (value) consentCaptured = true
+        return value
+      }
+      lookups.consents.prepareCurrent = () => {
+        if (consentCaptured && !revocations) { revocations++; state.reviews.clear() }
+      }
+    } })
+    const result = await app.runner.run()
+    assert.equal(revocations, 1); assert.equal(consentCaptured, true)
+    assert.equal(result.status, 'BLOCKED'); assert.equal(app.credentials, 0)
+    assert.equal(result.physicalSends, 0); assert.equal(result.providerAttempts, 0); assert.equal(result.toolCalls, 0)
+    assert.equal(app.reviews.size, 0); assert.equal(app.consents.size, 1)
+    assert.ok(Object.values(result.budget!.reserved).every(value => value === 0))
+    assert.equal(result.checkpointApproved, false); assert.equal(result.finalTaskApproved, false)
+    assert.strictEqual(await app.runner.run(), result)
+  })
+  for (const boundary of ['before-send', 'after-response', 'after-tool'] as const) {
+    it(`synchronous preparation cancellation ${boundary} cannot continue the original stack`, async () => {
+      let consentCaptured = false, armed = false, cancellations = 0
+      const sends = boundary === 'before-send' ? 0 : 1, tools = boundary === 'after-tool' ? 1 : 0
+      const app = fixture({
+        configureAuthorization: (lookups, state) => {
+          const readConsent = lookups.consents.readCurrent!
+          lookups.consents.readCurrent = ref => {
+            const value = readConsent(ref)
+            if (value) consentCaptured = true
+            return value
+          }
+          lookups.reviews.prepareCurrent = () => {
+            if (!cancellations && (boundary === 'before-send' ? consentCaptured : armed)) {
+              cancellations++; state.runner.cancel(); state.runner.cancel()
+            }
+          }
+        },
+        response: (_ordinal, data) => { if (boundary === 'after-response') armed = true; return data },
+        memorySource: async () => { if (boundary === 'after-tool') armed = true; return 'MEMORY_VALUE_42' },
+      })
+      const result = await app.runner.run()
+      assert.equal(cancellations, 1); assert.equal(consentCaptured, true)
+      assert.equal(result.code, 'EXECUTOR_CANCELLED'); assert.equal(result.domainStatus, 'CANCELLED')
+      assert.equal(app.sends, sends); assert.equal(result.physicalSends, sends)
+      assert.equal(result.providerAttempts, sends); assert.equal(result.toolCalls, tools)
+      assert.equal(result.budget!.consumed.provider_attempts, sends); assert.equal(result.budget!.consumed.tool_calls, tools)
+      assert.deepEqual(result.budget!.accountingExceeded, [])
+      assert.ok(Object.values(result.budget!.reserved).every(value => value === 0))
+      assert.equal(result.checkpointApproved, false); assert.equal(result.finalTaskApproved, false)
+      assert.strictEqual(await app.runner.run(), result); assert.equal(app.sends, sends)
+    })
+  }
+  it('separates repeated coordination from pure reads without changing normal budget or Checkpoint authority', async () => {
+    let prepares = 0, reads = 0, reading = false
+    let probePureReads!: () => void
+    const app = fixture({ configureAuthorization: (lookups, state) => {
+      const observe = <T>(lookup: TrustedAuthorizationLookup<T>) => {
+        const read = lookup.readCurrent!
+        lookup.prepareCurrent = () => { assert.equal(reading, false); prepares++ }
+        lookup.readCurrent = ref => {
+          const before = prepares
+          reading = true
+          try {
+            const value = read(ref)
+            assert.equal(prepares, before); reads++
+            return value
+          } finally { reading = false }
+        }
+      }
+      observe(lookups.reviews); observe(lookups.consents)
+      probePureReads = () => {
+        const before = prepares
+        for (let i = 0; i < 5; i++) {
+          for (const ref of state.reviews.keys()) assert.ok(lookups.reviews.readCurrent!(ref))
+          for (const ref of state.consents.keys()) assert.ok(lookups.consents.readCurrent!(ref))
+        }
+        assert.equal(prepares, before, 'repeated pure reads must never coordinate')
+      }
+    } })
+    try {
+      const result = await app.runner.run()
+      assert.ok(prepares > 2)
+      assert.ok(reads > 2)
+      probePureReads()
+      assert.equal(result.contentValidation, 'PASS'); assert.equal(result.provenanceVerified, true)
+      assert.equal(result.physicalSends, 2); assert.equal(result.providerAttempts, 2); assert.equal(result.toolCalls, 1)
+      assert.equal(result.budget!.consumed.turns, 1); assert.equal(result.budget!.consumed.provider_attempts, 2)
+      assert.equal(result.budget!.consumed.tool_calls, 1)
+      assert.ok(Object.values(result.budget!.reserved).every(value => value === 0))
+      assert.equal(result.status, 'WAITING_FOR_CHECKPOINT'); assert.equal(result.checkpointStatus, 'VALIDATING')
+      assert.equal(result.checkpointApproved, false); assert.equal(result.finalTaskApproved, false)
+      assert.equal(result.supervisorApproval, 'NOT_PERFORMED')
+      assert.equal((await app.runner.verifyEvidence(app.runner.evidence()!)).status, 'PASS')
+    } finally { app.runner.cancel() }
   })
 })
 

@@ -58,7 +58,10 @@ export type SingleStepResult = Readonly<{
   evidence?: SingleStepEvidence
   checkpoints: readonly Readonly<{ id: string; status: string; validation?: ValidationResult }>[]
 }>
-type Attempt = { fingerprint: string; promise: Promise<SingleStepResult> }
+type Attempt = Readonly<{
+  authorization: SupervisorHandoffBridge; candidate: CandidateHandoff
+  fingerprint: string; promise: Promise<SingleStepResult>
+}>
 // Shared across bridge instances for the same live domain, not a durable exactly-once ledger.
 const attempts = new WeakMap<ExecutionDomain, Attempt>()
 function frozen<T>(value: T): T {
@@ -83,7 +86,7 @@ export class ExecutorSingleStepBridge {
     const request = Object.freeze({ ...raw })
     try {
       const authorized = await this.authorization.validateExecutionAdmission(request.candidate, request.approvalRef, request.domain)
-      if (!authorized.ok) return rejected(authorized.code)
+      if (!authorized.ok && authorized.code !== 'EXECUTION_DOMAIN_TERMINATED') return rejected(authorized.code)
       const { domain, candidate } = request
       assertRuntimeIdentifier('attemptId', request.attemptId)
       if (request.executorId !== domain.context.identity.agent_id
@@ -92,10 +95,24 @@ export class ExecutorSingleStepBridge {
       const step = candidate.plan.steps.find(item => item.id === request.stepId)
       if (!step) return rejected('STEP_NOT_IN_APPROVED_PLAN')
       const fingerprint = sha256Canonical({ attemptId: request.attemptId, stepId: step.id,
-        handoff: candidate.handoff.contract_digest, plan: candidate.planDigest,
+        approvalRef: request.approvalRef, executorId: request.executorId,
+        budgetGrantId: request.budgetGrantId, budgetGrantDigest: request.budgetGrantDigest,
+        domainId: domain.record.execution_domain_id, domainAttemptId: domain.record.execution_attempt_id,
+        taskId: domain.context.run.task_id, runId: domain.context.run.run_id,
+        handoff: candidate.handoff.contract_digest, handoffRevision: candidate.handoff.handoff_revision,
+        plan: candidate.planDigest, planRevision: candidate.planRevision,
         maxModelRounds: this.limits.maxModelRounds, maxToolCalls: this.limits.maxToolCalls })
+      const replay = (attempt: Attempt) => {
+        if (attempt.authorization !== this.authorization || attempt.candidate !== candidate
+          || attempt.fingerprint !== fingerprint) return rejected('DOMAIN_STEP_ATTEMPT_CONFLICT')
+        const current = this.authorization.validateExecutionAdmissionCurrent(candidate, request.approvalRef, domain)
+        return current.ok || current.code === 'EXECUTION_DOMAIN_TERMINATED' ? attempt.promise : rejected(current.code)
+      }
       const previous = attempts.get(domain)
-      if (previous) return previous.fingerprint === fingerprint ? previous.promise : rejected('DOMAIN_STEP_ATTEMPT_CONFLICT')
+      // A terminal domain may expose its exact existing outcome after live authority
+      // and binding checks, but must never acquire another execution slot.
+      if (previous) return replay(previous)
+      if (!authorized.ok) return rejected(authorized.code)
       if (domain.status !== 'ADMITTED') return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
       domain.assertExecutionAllowed('single-step admission', true)
       // This first bridge accepts entry steps only; no caller-provided completion strings are trusted.
@@ -108,9 +125,13 @@ export class ExecutorSingleStepBridge {
         || (step.allowedTools.some(tool => tool !== 'none') && (remaining.tool_calls ?? Infinity) < 1)) return rejected('STEP_BUDGET_INSUFFICIENT')
       // Recheck after asynchronous preflight, then synchronously claim this domain's one-step slot.
       const current = attempts.get(domain)
-      if (current) return current.fingerprint === fingerprint ? current.promise : rejected('DOMAIN_STEP_ATTEMPT_CONFLICT')
+      if (current) return replay(current)
+      const currentAdmission = this.authorization.validateExecutionAdmissionCurrent(candidate, request.approvalRef, domain)
+      if (!currentAdmission.ok) return rejected(currentAdmission.code)
+      if (domain.status !== 'ADMITTED') return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
+      domain.assertExecutionAllowed('single-step admission', true)
       const promise = this.run(request).catch(() => rejected('STEP_OUTCOME_UNKNOWN_DO_NOT_REPLAY'))
-      attempts.set(domain, { fingerprint, promise })
+      attempts.set(domain, { authorization: this.authorization, candidate, fingerprint, promise })
       return promise
     } catch { return rejected('SINGLE_STEP_PREFLIGHT_REJECTED') }
   }
@@ -135,7 +156,8 @@ export class ExecutorSingleStepBridge {
     }
     try {
       await authorize(true)
-      const authorizeDispatch = this.authorization.createExecutionAuthorizationGuard(candidate, request.approvalRef, domain)
+      const authorizationGuard = this.authorization.createExecutionAuthorizationGuard(candidate, request.approvalRef, domain)
+      const authorizeDispatch = () => { authorizationGuard.prepareCurrent(); authorizationGuard() }
       const files = []
       for (const target of candidate.stepResourceTargets[step.id] ?? []) {
         if (!domain.resource_scope) throw new Error('STEP_RESOURCE_SCOPE_MISSING')

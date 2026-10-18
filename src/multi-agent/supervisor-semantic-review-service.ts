@@ -10,7 +10,7 @@ import { ScopedToolRegistry, createPermissionContext } from '../runtime/permissi
 import { ToolRegistry } from '../tool.js'
 import { CheckpointControlBindingSchema, CheckpointControlDecisionBridge, type CheckpointControlRequest } from './checkpoint-control-decision-bridge.js'
 import { getSingleStepCheckpoint } from './executor-single-step-bridge.js'
-import { SupervisorHandoffBridge } from './supervisor-handoff-bridge.js'
+import { SupervisorHandoffBridge, type ExecutionAuthorizationGuard } from './supervisor-handoff-bridge.js'
 import type { SupervisorPlanningInput } from './supervisor-planning-service.js'
 
 const text = z.string().min(1).max(4096)
@@ -49,7 +49,7 @@ function check(condition: unknown, code: string): asserts condition { if (!condi
 export class SupervisorSemanticReviewService {
   private busy = false
   private readonly issued = new WeakMap<SupervisorSemanticReviewResult, {
-    input: SupervisorSemanticReviewInput; digest: string; revoked: boolean; assertAuthorization: () => void
+    input: SupervisorSemanticReviewInput; digest: string; revoked: boolean; assertAuthorization: ExecutionAuthorizationGuard
   }>()
   private readonly projection: CheckpointControlDecisionBridge
   constructor(private readonly runtime: AgentRuntime, private readonly authorization: SupervisorHandoffBridge,
@@ -69,11 +69,19 @@ export class SupervisorSemanticReviewService {
     const snapshot = Object.freeze({ ...input, supervisorIdentity: freeze(structuredClone(input.supervisorIdentity)),
       callBudget: freeze(structuredClone(input.callBudget)) })
     try {
-      let assertAuthorization: (() => void) | undefined
+      let assertAuthorization: ExecutionAuthorizationGuard | undefined
       const result = await this.run(snapshot, reviewId, operationId, guard => { assertAuthorization = guard })
       if (result.reviewOpinionProduced && result.opinion && assertAuthorization) this.issued.set(result, { input: snapshot, digest: sha256Canonical(result), revoked: false, assertAuthorization })
       return result
     } finally { this.busy = false }
+  }
+
+  /** Coordination is separate from the pure provenance check used at commit. */
+  prepareVerifiedReviewCurrent(result: SupervisorSemanticReviewResult, context: Omit<CheckpointControlRequest, 'decisionRef'>): void {
+    const issued = this.issued.get(result)
+    check(issued && !issued.revoked && issued.input.domain === context.domain && issued.input.candidate === context.candidate
+      && issued.input.approvalRef === context.approvalRef, 'REVIEW_NOT_ISSUED_OR_REVOKED')
+    issued.assertAuthorization.prepareCurrent()
   }
 
   /** Owner-held provenance and revocation checks with no await; used at control commit. */
@@ -100,6 +108,7 @@ export class SupervisorSemanticReviewService {
     try {
       const current = await this.authorization.validateExecutionAdmission(context.candidate, context.approvalRef, context.domain)
       check(current.ok, 'REVIEW_AUTHORIZATION_REVOKED')
+      this.prepareVerifiedReviewCurrent(result, context)
       this.assertVerifiedReviewCurrent(result, context)
       const checkpoint = getSingleStepCheckpoint(context.result, context.domain, context.checkpointId)
       check(checkpoint?.currentValidationResult && !context.domain.trace.health().incomplete, 'STALE_REVIEW_PACKET')
@@ -145,7 +154,7 @@ export class SupervisorSemanticReviewService {
     }))
   }
 
-  private async run(rawInput: SupervisorSemanticReviewInput, reviewId: string, operationId: string, onAuthorization: (guard: () => void) => void): Promise<SupervisorSemanticReviewResult> {
+  private async run(rawInput: SupervisorSemanticReviewInput, reviewId: string, operationId: string, onAuthorization: (guard: ExecutionAuthorizationGuard) => void): Promise<SupervisorSemanticReviewResult> {
     // Capture caller fields before awaits; domain/candidate/result remain actual control-owned references.
     const input = { ...rawInput, supervisorIdentity: structuredClone(rawInput.supervisorIdentity), callBudget: structuredClone(rawInput.callBudget) }
     const initialEvents = new Set(this.runtime.trace.read().map(event => event.event_id))
@@ -224,7 +233,9 @@ export class SupervisorSemanticReviewService {
           'suggestedNextAction: CONTINUE_APPROVAL_PROCESS | REQUEST_EVIDENCE | REWORK_RECOMMENDATION | ESCALATE_RECOMMENDATION. No Markdown.',
         ].join('\n') }, { role: 'user', content: JSON.stringify({ purpose: 'CHECKPOINT_REVIEW',
           reviewTarget: { binding: packet.binding, packetDigest }, untrustedEvidencePacket: packet }) }],
-      }, { operation_id: operationId, before_model_request: assertFresh, execution_authorization: () => { try { authorizeDispatch() } catch { throw new ReviewRejection('STALE_REVIEW_PACKET') } },
+      }, { operation_id: operationId, before_model_request: assertFresh, execution_authorization: () => { try {
+        authorizeDispatch.prepareCurrent(); authorizeDispatch()
+      } catch { throw new ReviewRejection('STALE_REVIEW_PACKET') } },
         validate_model_step: step => { check(step.type !== 'tool_calls', 'SUPERVISOR_TOOL_CALL_REJECTED') } })
       // Runtime has already settled consumed usage, including rejected or stale responses.
       check(!this.runtime.trace.health().incomplete, 'REVIEW_TRACE_INCOMPLETE')

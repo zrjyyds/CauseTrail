@@ -153,6 +153,10 @@ export class CheckpointControlDecisionBridge {
       requireControl(currentAdmission.ok, currentAdmission.ok ? '' : currentAdmission.code)
       const currentRecord = await this.lookup(request.decisionRef)
       requireControl(currentRecord && sha256Canonical(currentRecord) === recordDigest, 'CONTROL_DECISION_CHANGED_OR_REVOKED')
+      // Coordination can notify subscribers and revoke another authority. Complete
+      // every preparation before validating either lease for the final commit.
+      authorizeCommit.prepareCurrent()
+      decisionLease.prepareCurrent()
       requireControl(Date.parse(record.expiresAt) > this.clock().getTime(), 'CONTROL_DECISION_EXPIRED_OR_NOT_EFFECTIVE')
       if (record.humanConfirmation) requireControl(Date.parse(record.humanConfirmation.expiresAt) > this.clock().getTime(), 'HUMAN_CONFIRMATION_EXPIRED')
       requireControl(sha256Canonical(this.binding(request)) === bindingDigest, 'CONTROL_DECISION_BINDING_CHANGED')

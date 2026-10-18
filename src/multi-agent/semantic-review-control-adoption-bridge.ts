@@ -19,7 +19,8 @@ export type SemanticReviewAdoptionResult = Readonly<{
   ok: boolean; code: string; decisionRef?: string; reviewId?: string; reviewDigest?: string
   controlDecisionAccepted: boolean; checkpointApproved: boolean; checkpointResult?: CheckpointControlResult
 }>
-type Issued = Readonly<{ request: SemanticReviewAdoptionRequest; record: TrustedCheckpointControlRecord; reviewDigest: string; assertCurrent: () => void }>
+type Issued = Readonly<{ request: SemanticReviewAdoptionRequest; record: TrustedCheckpointControlRecord; reviewDigest: string;
+  prepareCurrent: () => void; assertCurrent: () => void }>
 class AdoptionRejection extends Error {}
 function check(condition: unknown, code: string): asserts condition { if (!condition) throw new AdoptionRejection(code) }
 function freeze<T>(value: T): T {
@@ -35,10 +36,14 @@ export class SemanticReviewControlAdoptionBridge {
   constructor(private readonly authorization: SupervisorHandoffBridge, private readonly reviews: SupervisorSemanticReviewService,
     private readonly human: TrustedHumanConfirmationLookup = async () => undefined,
     private readonly clock: () => Date = () => new Date()) {
-    this.decisions = new CheckpointControlDecisionBridge(authorization, Object.assign((ref: string) => this.lookupDecision(ref), { readCurrent: (ref: string) => this.currentDecision(ref) }), clock)
+    this.decisions = new CheckpointControlDecisionBridge(authorization, Object.assign((ref: string) => this.lookupDecision(ref), {
+      prepareCurrent: (ref: string) => this.prepareDecisionCurrent(ref),
+      readCurrent: (ref: string) => this.currentDecision(ref),
+    }), clock)
   }
 
-  private async eligible(request: SemanticReviewAdoptionRequest): Promise<{ binding: CheckpointControlBinding; reviewId: string; reviewDigest: string; humanConfirmation?: TrustedHumanConfirmation; assertCurrent: () => void }> {
+  private async eligible(request: SemanticReviewAdoptionRequest): Promise<{ binding: CheckpointControlBinding; reviewId: string; reviewDigest: string;
+    humanConfirmation?: TrustedHumanConfirmation; prepareCurrent: () => void; assertCurrent: () => void }> {
     const authorizeCommit = this.authorization.createExecutionAuthorizationGuard(request.candidate, request.approvalRef, request.domain)
     const admission = await this.authorization.validateExecutionAdmission(request.candidate, request.approvalRef, request.domain)
     check(admission.ok, admission.ok ? '' : admission.code)
@@ -69,6 +74,7 @@ export class SemanticReviewControlAdoptionBridge {
       humanLease = captureTrustedAuthorization(this.human, request.humanConfirmationRef)
       const value = await this.human(request.humanConfirmationRef)
       check(value, 'PENDING_HUMAN_CONFIRMATION')
+      humanLease.prepareCurrent()
       humanLease.assertCurrent(value)
       const confirmation = HumanConfirmationSchema.parse(structuredClone(value))
       humanConfirmation = freeze(confirmation)
@@ -93,21 +99,44 @@ export class SemanticReviewControlAdoptionBridge {
         && Date.parse(humanConfirmation.expiresAt) > this.clock().getTime(), 'HUMAN_CONFIRMATION_CHANGED_OR_REVOKED')
     }
     check(sha256Canonical(this.decisions.binding(request)) === sha256Canonical(binding), 'STALE_REVIEW_PACKET')
+    let preparedNow = NaN
+    const prepareCurrent = () => {
+      preparedNow = NaN
+      authorizeCommit.prepareCurrent()
+      if (policy.semanticReview === 'REQUIRED') this.reviews.prepareVerifiedReviewCurrent(request.review!, request)
+      humanLease?.prepareCurrent()
+      const now = this.clock().getTime()
+      check(Number.isFinite(now), 'CONTROL_CLOCK_INVALID')
+      if (humanConfirmation) check(Date.parse(humanConfirmation.expiresAt) > now, 'HUMAN_CONFIRMATION_EXPIRED')
+      preparedNow = now
+    }
     const assertCurrent = () => {
+      check(Number.isFinite(preparedNow), 'AUTHORIZATION_NOT_PREPARED')
       authorizeCommit()
       check(sha256Canonical(this.decisions.binding(request)) === sha256Canonical(binding), 'STALE_REVIEW_PACKET')
       if (policy.semanticReview === 'REQUIRED') this.reviews.assertVerifiedReviewCurrent(request.review!, request)
       humanLease?.assertCurrent()
-      if (humanConfirmation) check(Date.parse(humanConfirmation.expiresAt) > this.clock().getTime(), 'HUMAN_CONFIRMATION_EXPIRED')
+      if (humanConfirmation) check(Date.parse(humanConfirmation.expiresAt) > preparedNow, 'HUMAN_CONFIRMATION_EXPIRED')
     }
+    prepareCurrent()
     assertCurrent()
-    return { binding, reviewId, reviewDigest, humanConfirmation, assertCurrent }
+    return { binding, reviewId, reviewDigest, humanConfirmation, prepareCurrent, assertCurrent }
   }
 
   /** Synchronous authority view for the existing decision bridge's final commit gate. */
+  private prepareDecisionCurrent(ref: string): void {
+    const issued = this.issued.get(ref)
+    if (!issued || this.revoked.has(ref)) return
+    try {
+      issued.prepareCurrent()
+      const now = this.clock().getTime()
+      check(Number.isFinite(now) && Date.parse(issued.record.expiresAt) > now, 'CONTROL_DECISION_EXPIRED_OR_NOT_EFFECTIVE')
+    } catch (error) { this.revoked.add(ref); throw error }
+  }
+
   private currentDecision(ref: string) {
     const issued = this.issued.get(ref)
-    if (!issued || this.revoked.has(ref) || Date.parse(issued.record.expiresAt) <= this.clock().getTime()) return undefined
+    if (!issued || this.revoked.has(ref)) return undefined
     try {
       issued.assertCurrent()
       return Object.freeze({ generation: ref, value: issued.record })
@@ -130,7 +159,8 @@ export class SemanticReviewControlAdoptionBridge {
   async prepareDecision(rawRequest: SemanticReviewAdoptionRequest): Promise<SemanticReviewAdoptionResult> {
     const request = Object.freeze({ ...rawRequest })
     try {
-      const { binding, reviewId, reviewDigest, humanConfirmation, assertCurrent } = await this.eligible(request)
+      const { binding, reviewId, reviewDigest, humanConfirmation, prepareCurrent, assertCurrent } = await this.eligible(request)
+      prepareCurrent()
       assertCurrent() // eligibility returned asynchronously; recheck before issuing control authority
       const decisionRef = `adoption-${sha256Canonical({ binding, reviewDigest, humanRef: request.humanConfirmationRef ?? null }).slice(0, 48)}`
       const checkpoint = getSingleStepCheckpoint(request.result, request.domain, request.checkpointId)!
@@ -149,7 +179,7 @@ export class SemanticReviewControlAdoptionBridge {
           ...(reviewId === 'not-required' ? {} : { semanticReview: { reviewId, reviewDigest, bindingDigest: sha256Canonical(binding),
             source: 'TRUSTED_INDEPENDENT_REVIEW', status: 'APPROVED' } }),
         })
-        this.issued.set(decisionRef, Object.freeze({ request, record, reviewDigest, assertCurrent }))
+        this.issued.set(decisionRef, Object.freeze({ request, record, reviewDigest, prepareCurrent, assertCurrent }))
         await request.domain.appendTrace({ event_type: 'VALIDATION_COMPLETED', status: 'SUCCEEDED', checkpoint_id: request.checkpointId,
           validation_id: binding.validationId, validator_identity: 'semantic-review-control-adoption-v1', decision_id: decisionRef,
           supervisor_identity: request.candidate.handoff.source_agent_id, causal_parent_ref: `review-${reviewDigest}`,

@@ -52,7 +52,7 @@ test('terminal: a split CRLF permits exactly one trailing LF, not another line',
   assert.equal(f.input.isRaw, false); assert.deepEqual(f.input.eventNames(), [])
 })
 
-for (const fault of ['input-pipe', 'output-pipe', 'input-fd', 'output-fd', 'native-not-tty', 'destroyed', 'unreadable', 'unwritable', 'raw-failure'] as const) {
+for (const fault of ['input-pipe', 'output-pipe', 'input-fd', 'output-fd', 'native-not-tty', 'destroyed', 'closed', 'unreadable', 'unwritable', 'raw-failure'] as const) {
   test(`terminal: ${fault} cannot open an interactive session`, async () => {
     const f = fixture()
     if (fault === 'input-pipe') f.input.isTTY = false
@@ -61,6 +61,7 @@ for (const fault of ['input-pipe', 'output-pipe', 'input-fd', 'output-fd', 'nati
     if (fault === 'output-fd') f.output.fd = 3
     if (fault === 'native-not-tty') Object.assign(f.io, { isatty: () => false })
     if (fault === 'destroyed') f.input.destroyed = true
+    if (fault === 'closed') Object.assign(f.output, { closed: true })
     if (fault === 'unreadable') f.input.readable = false
     if (fault === 'unwritable') f.output.writable = false
     if (fault === 'raw-failure') f.input.setRawMode = () => { throw new Error('OFFLINE_PRIVATE_RAW_FAILURE') }
@@ -293,4 +294,91 @@ for (const order of ['drain-first', 'callback-first', 'synchronous'] as const) t
   assert.equal(f.output.listenerCount('error'), 1) // Only the active UI listener remains.
   assert.equal(f.output.listenerCount('close'), 1); assert.equal(f.output.listenerCount('drain'), 0)
   f.terminal.close(); assert.deepEqual(f.output.eventNames(), [])
+})
+
+test('terminal: active output admission rejects another input before raw or UI changes', async () => {
+  const owner = fixture(), other = fixture(), external = () => {}
+  let rawChanges = 0, resumes = 0, pauses = 0
+  other.input.setRawMode = value => { rawChanges++; other.input.isRaw = value }
+  other.input.resume = () => { resumes++ }; other.input.pause = () => { pauses++ }
+  other.input.on('data', external); owner.output.on('error', external)
+  assert.equal(await owner.terminal.open(owner.signal.signal), 'INTERACTIVE')
+  const contender = createLiveANodeTerminal({ ...other.io, output: owner.output }, () => { throw Error('UNEXPECTED_TERMINATION') })
+  assert.equal(await contender.open(other.signal.signal), 'NON_INTERACTIVE')
+  assert.equal((await contender.present('must not write', other.signal.signal)).kind, 'FAILED')
+  contender.close(); contender.close()
+  assert.deepEqual({ rawChanges, resumes, pauses }, { rawChanges: 0, resumes: 0, pauses: 0 })
+  assert.deepEqual(other.input.listeners('data'), [external])
+  assert.equal(owner.output.listenerCount('error'), 2)
+  assert.equal(owner.output.listenerCount('close'), 1)
+  assert.equal((await owner.terminal.present('owner remains usable', owner.signal.signal)).kind, 'DISPLAYED')
+  owner.terminal.close()
+  assert.deepEqual(owner.output.listeners('error'), [external])
+  const next = createLiveANodeTerminal({ ...other.io, output: owner.output }, () => {})
+  assert.equal(await next.open(other.signal.signal), 'INTERACTIVE')
+  next.close(); assert.equal(other.input.isRaw, false)
+  assert.deepEqual(other.input.listeners('data'), [external])
+})
+
+for (const completion of ['callback-drain', 'drain-callback', 'callback-error', 'error-callback',
+  'callback-native-close', 'native-close-callback', 'callback-generic-close-drain'] as const) {
+  test(`terminal: pending output admission waits for ${completion} completion evidence`, async () => {
+    const f = fixture(), outsider = () => {}, other = fixture()
+    let callback!: (failure?: Error | null) => void, writes = 0
+    const successfulWrite = f.output.write
+    f.output.write = (_text, done) => { callback = done; writes++; return false }
+    for (const event of ['error', 'close', 'drain']) f.output.on(event, outsider)
+    assert.equal(await f.terminal.open(f.signal.signal), 'INTERACTIVE')
+    const pending = f.terminal.present('cancelled disclosure', f.signal.signal)
+    f.signal.abort(); f.terminal.close(); f.terminal.close()
+    assert.equal((await pending).kind, 'FAILED')
+    const assertBlocked = async () => {
+      const before = other.input.isRaw
+      const contender = createLiveANodeTerminal({ ...other.io, output: f.output }, () => {})
+      assert.equal(await contender.open(other.signal.signal), 'NON_INTERACTIVE')
+      contender.close(); contender.close()
+      assert.equal(other.input.isRaw, before); assert.deepEqual(other.input.eventNames(), [])
+      assert.equal(writes, 1)
+      for (const event of ['error', 'close', 'drain']) assert.equal(f.output.listenerCount(event), 2)
+    }
+    await assertBlocked()
+    if (completion.startsWith('callback-')) callback(completion === 'callback-error' ? Error('OFFLINE_LATE_ERROR') : undefined)
+    else if (completion === 'drain-callback') f.output.emit('drain')
+    else if (completion === 'error-callback') f.output.emit('error', Error('OFFLINE_LATE_ERROR'))
+    else { Object.assign(f.output, { closed: true }); f.output.emit('close') }
+    await assertBlocked()
+    if (completion.endsWith('-drain')) {
+      if (completion === 'callback-generic-close-drain') { f.output.emit('close'); await assertBlocked() }
+      f.output.emit('drain')
+    } else if (completion === 'callback-error') f.output.emit('error', Error('OFFLINE_LATE_ERROR'))
+    else if (completion === 'callback-native-close') { Object.assign(f.output, { closed: true }); f.output.emit('close') }
+    else callback(completion === 'error-callback' || completion === 'native-close-callback' ? Error('OFFLINE_LATE_ERROR') : undefined)
+    for (const event of ['error', 'close', 'drain']) assert.deepEqual(f.output.listeners(event), [outsider])
+    f.output.write = successfulWrite
+    const next = createLiveANodeTerminal({ ...other.io, output: f.output }, () => {})
+    if (completion.includes('native-close')) {
+      assert.equal(await next.open(other.signal.signal), 'NON_INTERACTIVE')
+      assert.equal((await next.present('closed output', other.signal.signal)).kind, 'FAILED')
+    } else {
+      assert.equal(await next.open(other.signal.signal), 'INTERACTIVE')
+      assert.equal((await next.present('next disclosure', other.signal.signal)).kind, 'DISPLAYED')
+    }
+    next.close(); next.close()
+    assert.deepEqual(other.input.eventNames(), []); assert.equal(other.input.isRaw, false)
+    for (const event of ['error', 'close', 'drain']) assert.deepEqual(f.output.listeners(event), [outsider])
+  })
+}
+
+test('terminal: synchronous rejected write releases output admission for a fresh terminal', async () => {
+  const f = fixture(), other = fixture(), write = f.output.write
+  f.output.write = () => { throw Error('OFFLINE_SYNCHRONOUS_WRITE_VALIDATION') }
+  await f.terminal.open(f.signal.signal)
+  assert.equal((await f.terminal.present('reject', f.signal.signal)).kind, 'FAILED')
+  f.terminal.close(); f.terminal.close()
+  assert.deepEqual(f.output.eventNames(), [])
+  f.output.write = write
+  const next = createLiveANodeTerminal({ ...other.io, output: f.output }, () => {})
+  assert.equal(await next.open(other.signal.signal), 'INTERACTIVE')
+  assert.equal((await next.present('accepted', other.signal.signal)).kind, 'DISPLAYED')
+  next.close(); assert.deepEqual(f.output.eventNames(), [])
 })

@@ -461,6 +461,84 @@ async function harness(stage: ReadonlyE2EStage, run: (input: ReadonlyE2EInput, c
   } finally { await rm(directory, { recursive: true, force: true }) }
 }
 
+for (const mode of ['normal', 'clock-human-revoke', 'human-prepare-revoke', 'approval-prepare-revoke',
+  'human-reissue', 'approval-reissue', 'clock-throw', 'clock-nan', 'clock-cancel'] as const) {
+  test(`staged authorization purity and final Checkpoint coordination: ${mode}`, async context => {
+    await harness('LIVE-C', async (input, calls) => {
+      const base = Date.now() + 1000, controller = new AbortController()
+      let finalQueryReturned = false, triggered = false, decisionQueries = 0, clocksInPureReads = 0
+      let humanCurrent = true, approvalCurrent = true, humanGeneration = 0, approvalGeneration = 0
+      let checkpoint: NonNullable<ReturnType<typeof getSingleStepCheckpoint>> | undefined
+      type DecisionLookup = { lookupDecision: (ref: string) => Promise<unknown> }
+      const prototype = SemanticReviewControlAdoptionBridge.prototype as unknown as DecisionLookup
+      const lookupDecision = prototype.lookupDecision
+      context.mock.method(prototype, 'lookupDecision', async function (this: DecisionLookup, ref: string) {
+        const record = await lookupDecision.call(this, ref)
+        if (record && ++decisionQueries === 2) finalQueryReturned = true
+        return record
+      })
+      const changeAuthority = () => {
+        if (!finalQueryReturned || triggered || mode === 'normal') return
+        triggered = true
+        if (mode === 'clock-human-revoke' || mode === 'human-prepare-revoke') humanCurrent = false
+        if (mode === 'approval-prepare-revoke') approvalCurrent = false
+        if (mode === 'human-reissue') humanGeneration++
+        if (mode === 'approval-reissue') approvalGeneration++
+        if (mode === 'clock-cancel') controller.abort()
+      }
+      const decorate = <T>(lookup: TrustedAuthorizationLookup<T>, kind: 'approval' | 'human'): TrustedAuthorizationLookup<T> => {
+        const available = () => kind === 'approval' ? approvalCurrent : humanCurrent
+        return Object.assign(async (ref: string) => available() ? lookup(ref) : undefined, {
+          prepareCurrent(ref: string) {
+            lookup.prepareCurrent?.(ref)
+            if ((kind === 'approval' && ['human-prepare-revoke', 'human-reissue', 'approval-reissue'].includes(mode))
+              || (kind === 'human' && mode === 'approval-prepare-revoke')) changeAuthority()
+          },
+          readCurrent(ref: string) {
+            const record = available() ? lookup.readCurrent!(ref) : undefined
+            const generation = kind === 'approval' ? approvalGeneration : humanGeneration
+            return record && { generation: `${record.generation}:${generation}`, value: record.value }
+          },
+        })
+      }
+      const control = input.control!
+      const result = await runStagedReadonlyE2E({ ...input, signal: controller.signal,
+        control: { ...control, approvals: decorate(control.approvals, 'approval'), humans: decorate(control.humans, 'human'),
+          confirm: async (...args) => {
+            checkpoint = getSingleStepCheckpoint(args[0].result, args[0].domain, args[0].checkpointId)
+            return control.confirm(...args)
+          } },
+        clock: () => {
+          const stack = new Error().stack ?? ''
+          if (stack.includes('readCurrent')) clocksInPureReads++
+          if (mode.startsWith('clock-') && stack.includes('prepareCurrent')) changeAuthority()
+          if (triggered && mode === 'clock-throw') throw new Error('OFFLINE_COORDINATION_CLOCK_FAILURE')
+          return new Date(triggered && mode === 'clock-nan' ? NaN : base)
+        },
+      })
+      assert.equal(clocksInPureReads, 0, 'formal pure reads must never invoke the injected clock')
+      assert.ok(checkpoint)
+      assert.deepEqual(result.modelRequests, { supervisor: 2, executor: 2 })
+      assert.equal(calls.length, 4); assert.equal(result.toolCalls, 1)
+      assert.equal(result.budget!.consumed.provider_attempts, 4)
+      assert.equal(result.budget!.consumed.tool_calls, 1)
+      for (const ledger of [result.budget!.supervisor, result.budget!.executor]) {
+        assert.ok(ledger)
+        assert.ok(Object.values(ledger.reserved).every(value => value === 0))
+      }
+      if (mode === 'normal') {
+        assert.equal(result.status, 'COMPLETED', result.code)
+        assert.equal(result.checkpointApproved, true); assert.equal(checkpoint.status, 'APPROVED')
+      } else {
+        assert.equal(triggered, true, 'fault must run after the final asynchronous decision query')
+        assert.notEqual(result.status, 'COMPLETED')
+        assert.equal(result.checkpointApproved, false, 'revoked or changed authority must prevent Checkpoint approval')
+        assert.notEqual(checkpoint.status, 'APPROVED'); assert.equal(checkpoint.barrier.active, true)
+      }
+    })
+  })
+}
+
 for (const stage of ['LIVE-A', 'LIVE-B', 'LIVE-C'] as const) test(`${stage}: actual production modules complete only the selected offline stage`, async () => {
   await harness(stage, async (input, calls) => {
     const result = await runStagedReadonlyE2E(input)

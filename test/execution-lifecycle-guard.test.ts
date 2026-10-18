@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { setup, NOW } from './executor-single-step-fixture.js'
 import { ExecutorSingleStepBridge, getSingleStepCheckpoint } from '../src/multi-agent/executor-single-step-bridge.js'
+import { SupervisorHandoffBridge, type SupervisorHandoffBridgeOptions } from '../src/multi-agent/supervisor-handoff-bridge.js'
+import { AuthorizationConsistencyError } from '../src/multi-agent/trusted-authorization-lookup.js'
 import { CheckpointControlDecisionBridge } from '../src/multi-agent/checkpoint-control-decision-bridge.js'
 import { sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import { createScopedModelSession, FileResourceScope, createCheckpointDecision, ProviderRegistry,
@@ -15,6 +17,18 @@ function deferred() {
   return { promise, resolve }
 }
 type App = Awaited<ReturnType<typeof setup>>
+async function executionFacts(app: App) {
+  return { ledger: await app.domain.budget.getLedgerSnapshot(), trace: app.domain.trace.read(),
+    providerCalls: app.provider.calls(), tools: { ...app.calls }, status: app.domain.status }
+}
+async function boundBridge(app: App, options: Partial<SupervisorHandoffBridgeOptions> = {}) {
+  const authorization = new SupervisorHandoffBridge({ ...app.handoffOptions, ...options })
+  const candidate = await authorization.createCandidate(app.proposal, { handoffId: app.candidate.handoff.handoff_id,
+    assignmentId: app.candidate.handoff.assignment_id })
+  assert.ok(candidate.ok)
+  return { authorization, bridge: new ExecutorSingleStepBridge(authorization, app.router),
+    request: { ...app.request, candidate: candidate.candidate } }
+}
 function runDomain(app: App, maxSteps = 2, router = app.router) {
   const session = createScopedModelSession(app.domain.tools, tools => router.createModelAdapter(
     router.routeForAgent('executor'), app.domain.runtime.invocationIdentity, tools))
@@ -67,6 +81,9 @@ describe('ExecutionDomain lifecycle dispatch guards', () => {
       assert.equal(result.evidence?.requests[0].logical_request_id, 'logical-offline-1')
       assert.equal(app.domain.trace.read().some(event => event.event_type === 'RUN_COMPLETED' && event.status === 'SUCCEEDED'), false)
       assert.strictEqual(await app.bridge.execute(app.request), result)
+      const facts = await executionFacts(app)
+      assert.strictEqual(await new ExecutorSingleStepBridge(app.handoffBridge, app.router).execute(app.request), result)
+      assert.deepEqual(await executionFacts(app), facts)
       assert.equal(app.provider.calls().length, 1)
     })
   }
@@ -235,6 +252,10 @@ describe('ExecutionDomain lifecycle dispatch guards', () => {
     assert.equal(ledger.consumed.tool_calls, 1); assert.equal(ledger.consumed.input_tokens, 3)
     assert.equal(ledger.reservations.every(item => item.state === 'COMMITTED'), true)
     assert.strictEqual(await bridge.execute(app.request), result); assert.equal(app.calls.read, 1)
+    const facts = await executionFacts(app)
+    assert.strictEqual(await new ExecutorSingleStepBridge(app.handoffBridge, app.router,
+      { maxModelRounds: 1, maxToolCalls: 1 }).execute(app.request), result)
+    assert.deepEqual(await executionFacts(app), facts)
     assert.equal(app.domain.trace.read().some(event => event.event_type === 'TOOL_COMPLETED'), true)
   })
   it('rejects a follow-up model call when cancellation occurs during the post-response hook', async () => {
@@ -293,4 +314,254 @@ describe('ExecutionDomain lifecycle dispatch guards', () => {
       assert.equal(app.provider.calls().length, 2); assert.equal(app.calls.read, 1); assert.equal(app.calls.list, 0)
     })
   }
+
+  for (const mode of ['success', 'tool-failure', 'model-failure', 'ambiguous-failure', 'claim'] as const) {
+    it(`retains the exact ${mode} outcome and budget facts across terminal readback`, async () => {
+      const app = await setup(mode === 'success' ? {} : mode === 'ambiguous-failure'
+        ? { ambiguousModelFailure: true } : { mode })
+      const result = await app.bridge.execute(app.request)
+      assert.equal(result.ok, mode === 'success')
+      const checkpoint = getSingleStepCheckpoint(result, app.domain, 'checkpoint-step-final')
+      await app.domain.cancel()
+      const facts = await executionFacts(app)
+      assert.strictEqual(await app.bridge.execute(app.request), result)
+      assert.strictEqual(await new ExecutorSingleStepBridge(app.handoffBridge, app.router).execute(app.request), result)
+      assert.strictEqual(getSingleStepCheckpoint(result, app.domain, 'checkpoint-step-final'), checkpoint)
+      assert.deepEqual(await executionFacts(app), facts)
+      assert.equal(result.checkpointApproved, false)
+      if (checkpoint) { assert.equal(checkpoint.barrier.active, true); assert.equal(checkpoint.decision, undefined) }
+    })
+  }
+  for (const transition of ['cancel', 'block', 'fail', 'complete'] as const) {
+    it(`rejects ${transition} without an existing attempt instead of claiming a cache slot`, async () => {
+      const app = await setup({ noCheckpoint: true })
+      if (transition === 'complete') await app.domain.start()
+      await app.domain[transition]()
+      const facts = await executionFacts(app)
+      const result = await app.bridge.execute(app.request)
+      assert.equal(result.ok, false); assert.equal(result.code, 'EXECUTION_DOMAIN_TERMINATED')
+      assert.equal(result.evidence, undefined)
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  it('retains a cancelled outcome before the tool body without repeating released reservations', async () => {
+    const app = await setup(), entered = deferred(), release = deferred()
+    const reserve = app.domain.budget.reserve.bind(app.domain.budget)
+    app.domain.budget.reserve = async (...args) => {
+      const receipt = await reserve(...args)
+      if (args[0].kind === 'TOOL_CALL') { entered.resolve(); await release.promise }
+      return receipt
+    }
+    const execution = app.bridge.execute(app.request)
+    await entered.promise; await app.domain.cancel(); release.resolve()
+    const result = await execution
+    assert.equal(result.stepExecuted, false); assert.equal(app.calls.read, 0)
+    const facts = await executionFacts(app)
+    assert.equal(facts.ledger.reservations.find(item => item.operation.kind === 'TOOL_CALL')?.state, 'RELEASED')
+    assert.strictEqual(await app.bridge.execute(app.request), result)
+    assert.deepEqual(await executionFacts(app), facts)
+  })
+  it('reads back a completed domain without rescheduling work or changing historical approval facts', async () => {
+    const app = await setup(), result = await app.bridge.execute(app.request)
+    assert.ok(result.ok); assert.equal((await approve(app, result)).checkpointApproved, true)
+    await app.domain.complete()
+    const facts = await executionFacts(app)
+    assert.strictEqual(await app.bridge.execute(app.request), result)
+    assert.equal(result.checkpointApproved, false); assert.equal(app.domain.status, 'COMPLETED')
+    assert.deepEqual(await executionFacts(app), facts)
+  })
+  it('retains a tool fact when cancellation prevents the follow-up model send', async () => {
+    const app: App = await setup({ toolRun: async () => {
+      await app.domain.cancel(); return { ok: true, output: 'SETTLED_BEFORE_FOLLOWUP' }
+    } })
+    const result = await app.bridge.execute(app.request)
+    assert.equal(result.stepExecuted, true); assert.equal(result.evidence?.tools[0].output, 'SETTLED_BEFORE_FOLLOWUP')
+    assert.equal(app.calls.read, 1); assert.equal(app.provider.calls().length, 1)
+    const facts = await executionFacts(app)
+    assert.strictEqual(await app.bridge.execute(app.request), result)
+    assert.deepEqual(await executionFacts(app), facts)
+  })
+  it('rejects terminal readback with mismatched request, owner, candidate or limits', async () => {
+    const app = await setup()
+    const alternate = await boundBridge(app)
+    const result = await app.bridge.execute(app.request)
+    assert.ok(result.ok); await app.domain.cancel()
+    const facts = await executionFacts(app)
+    const requests = [
+      { ...app.request, attemptId: 'different-terminal-attempt' },
+      { ...app.request, stepId: 'B' },
+      { ...app.request, executorId: 'other-executor' },
+      { ...app.request, budgetGrantId: 'other-budget' },
+      { ...app.request, budgetGrantDigest: '0'.repeat(64) },
+      { ...app.request, approvalRef: '' },
+      { ...app.request, candidate: { ...app.candidate } },
+    ]
+    for (const request of requests) {
+      const replay = await app.bridge.execute(request)
+      assert.equal(replay.ok, false); assert.equal(replay.evidence, undefined)
+    }
+    const otherOwner = await alternate.bridge.execute(alternate.request)
+    assert.equal(otherOwner.code, 'DOMAIN_STEP_ATTEMPT_CONFLICT'); assert.equal(otherOwner.evidence, undefined)
+    for (const limits of [{ maxModelRounds: 1, maxToolCalls: 1 }, { maxModelRounds: 2, maxToolCalls: 2 }]) {
+      const replay = await new ExecutorSingleStepBridge(app.handoffBridge, app.router, limits).execute(app.request)
+      assert.equal(replay.code, 'DOMAIN_STEP_ATTEMPT_CONFLICT'); assert.equal(replay.evidence, undefined)
+    }
+    assert.deepEqual(await executionFacts(app), facts)
+  })
+  it('pins approvalRef even when another live approval is bound to the same candidate', async () => {
+    const app = await setup()
+    const approval = app.approvals.get(app.request.approvalRef)!
+    app.approvals.set('other-review-ref', { ...approval, decision: { ...approval.decision, review_id: 'other-review-ref' } })
+    const result = await app.bridge.execute(app.request); assert.ok(result.ok); await app.domain.cancel()
+    const facts = await executionFacts(app)
+    const replay = await app.bridge.execute({ ...app.request, approvalRef: 'other-review-ref' })
+    assert.equal(replay.code, 'DOMAIN_STEP_ATTEMPT_CONFLICT'); assert.equal(replay.evidence, undefined)
+    assert.deepEqual(await executionFacts(app), facts)
+  })
+  for (const denial of ['revoked', 'expired', 'stale', 'query-failure'] as const) {
+    it(`rejects a ${denial} authority during terminal readback without falling back to cached approval`, async t => {
+      const app = await setup()
+      let queryFailed = false
+      const bound = await boundBridge(app, { lookupApproval: trustedLookup(app.approvals, async ref => {
+        if (queryFailed) throw Error('OFFLINE_QUERY_FAILURE')
+        return app.approvals.get(ref)
+      }) })
+      const result = await bound.bridge.execute(bound.request); assert.ok(result.ok); await app.domain.cancel()
+      if (denial === 'revoked') app.approvals.clear()
+      if (denial === 'expired') app.approvals.get(app.request.approvalRef)!.expiresAt = NOW
+      if (denial === 'query-failure') queryFailed = true
+      if (denial === 'stale') {
+        const current = app.registry.getCurrent.bind(app.registry)
+        t.mock.method(app.registry, 'getCurrent', (...args: Parameters<typeof current>) => ({ ...current(...args)!, contract_digest: '0'.repeat(64) }))
+      }
+      const facts = await executionFacts(app)
+      const replay = await bound.bridge.execute(bound.request)
+      assert.equal(replay.ok, false); assert.equal(replay.evidence, undefined); assert.notStrictEqual(replay, result)
+      if (denial === 'stale') assert.equal(replay.code, 'EXECUTION_ADMISSION_BINDING_MISMATCH')
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  for (const fault of ['revoke', 'replace-equal', 'throw', 'nan'] as const) {
+    it(`rejects ${fault} from the final synchronous clock before returning a terminal cache`, async () => {
+      const app = await setup()
+      let active = false, triggered = false, finalCheck = false
+      const bound = await boundBridge(app, { clock: () => {
+        if (active && finalCheck && !triggered) {
+          triggered = true
+          if (fault === 'revoke') app.approvals.clear()
+          if (fault === 'replace-equal') app.approvals.set(app.request.approvalRef, { ...app.approvals.get(app.request.approvalRef)! })
+          if (fault === 'throw') throw Error('OFFLINE_FINAL_CLOCK')
+          if (fault === 'nan') return new Date(NaN)
+        }
+        return new Date(NOW)
+      } })
+      const result = await bound.bridge.execute(bound.request); assert.ok(result.ok); await app.domain.cancel()
+      const check = bound.authorization.validateExecutionAdmissionCurrent.bind(bound.authorization)
+      bound.authorization.validateExecutionAdmissionCurrent = (...args) => {
+        finalCheck = true
+        try { return check(...args) } finally { finalCheck = false }
+      }
+      active = true
+      const facts = await executionFacts(app)
+      const replay = await bound.bridge.execute(bound.request)
+      assert.equal(triggered, true); assert.equal(replay.ok, false); assert.equal(replay.evidence, undefined)
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  for (const source of ['prepare', 'read'] as const) for (const errorKind of ['same-code', 'old-terminal-error'] as const) {
+    it(`rejects ${source} throwing ${errorKind} instead of treating a check failure as terminal readback`, async () => {
+      const app = await setup()
+      const lookup = trustedLookup(app.approvals)
+      let active = false, finalCheck = false, injected: unknown, injectionHits = 0
+      const readCurrent = lookup.readCurrent!
+      lookup.readCurrent = ref => {
+        if (active && finalCheck && source === 'read') { injectionHits++; throw injected }
+        return readCurrent(ref)
+      }
+      lookup.prepareCurrent = () => { if (active && finalCheck && source === 'prepare') { injectionHits++; throw injected } }
+      const bound = await boundBridge(app, { lookupApproval: lookup })
+      const result = await bound.bridge.execute(bound.request); assert.ok(result.ok); await app.domain.cancel()
+      if (errorKind === 'same-code') injected = new AuthorizationConsistencyError('EXECUTION_DOMAIN_TERMINATED')
+      else {
+        assert.throws(() => bound.authorization.createExecutionAuthorizationGuard(bound.request.candidate,
+          bound.request.approvalRef, app.domain), error => {
+          assert.ok(error instanceof Error && 'code' in error && error.code === 'EXECUTION_DOMAIN_TERMINATED')
+          injected = error; return true
+        })
+        assert.ok(injected)
+      }
+      const check = bound.authorization.validateExecutionAdmissionCurrent.bind(bound.authorization)
+      bound.authorization.validateExecutionAdmissionCurrent = (...args) => {
+        finalCheck = true
+        try { return check(...args) } finally { finalCheck = false }
+      }
+      active = true
+      const facts = await executionFacts(app)
+      const replay = await bound.bridge.execute(bound.request)
+      assert.ok(injectionHits >= 1)
+      assert.equal(replay.ok, false); assert.equal(replay.evidence, undefined)
+      assert.equal(replay.code, 'HANDOFF_BRIDGE_INVALID_INPUT'); assert.notStrictEqual(replay, result)
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  for (const errorKind of ['same-code', 'old-terminal-error'] as const) {
+    it(`rejects asynchronous query ${errorKind} before a healthy synchronous terminal readback`, async () => {
+      const app = await setup()
+      let active = false, injected: unknown, injectionHits = 0
+      const lookup = trustedLookup(app.approvals, async ref => {
+        if (active) { injectionHits++; throw injected }
+        return app.approvals.get(ref)
+      })
+      const bound = await boundBridge(app, { lookupApproval: lookup })
+      const result = await bound.bridge.execute(bound.request); assert.ok(result.ok); await app.domain.cancel()
+      if (errorKind === 'same-code') injected = new AuthorizationConsistencyError('EXECUTION_DOMAIN_TERMINATED')
+      else assert.throws(() => bound.authorization.createExecutionAuthorizationGuard(bound.request.candidate,
+        bound.request.approvalRef, app.domain), error => {
+        assert.ok(error instanceof Error && 'code' in error && error.code === 'EXECUTION_DOMAIN_TERMINATED')
+        injected = error; return true
+      })
+      const facts = await executionFacts(app); active = true
+      const replay = await bound.bridge.execute(bound.request)
+      assert.ok(injectionHits >= 1); assert.equal(replay.code, 'HANDOFF_BRIDGE_INVALID_INPUT')
+      assert.equal(replay.evidence, undefined); assert.notStrictEqual(replay, result)
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  for (const denial of ['revoke', 'stale', 'cancel'] as const) {
+    it(`rechecks ${denial} after remaining-budget await before a first attempt claim`, async t => {
+      const app = await setup(), entered = deferred(), release = deferred()
+      const remaining = app.domain.budget.remaining.bind(app.domain.budget)
+      app.domain.budget.remaining = async () => { const value = await remaining(); entered.resolve(); await release.promise; return value }
+      const execution = app.bridge.execute(app.request)
+      await entered.promise
+      if (denial === 'revoke') app.approvals.clear()
+      if (denial === 'cancel') await app.domain.cancel()
+      if (denial === 'stale') {
+        const current = app.registry.getCurrent.bind(app.registry)
+        t.mock.method(app.registry, 'getCurrent', (...args: Parameters<typeof current>) => ({ ...current(...args)!, contract_digest: '0'.repeat(64) }))
+      }
+      const facts = await executionFacts(app); release.resolve()
+      const result = await execution
+      assert.equal(result.ok, false); assert.equal(result.evidence, undefined)
+      assert.deepEqual(await executionFacts(app), facts)
+    })
+  }
+  it('rechecks revocation after remaining-budget await before returning a concurrently claimed cache', async () => {
+    const app = await setup(), entered = deferred(), release = deferred()
+    const remaining = app.domain.budget.remaining.bind(app.domain.budget)
+    let first = true
+    app.domain.budget.remaining = async () => {
+      const value = await remaining()
+      if (first) { first = false; entered.resolve(); await release.promise }
+      return value
+    }
+    const paused = app.bridge.execute(app.request)
+    await entered.promise
+    const result = await new ExecutorSingleStepBridge(app.handoffBridge, app.router).execute(app.request)
+    assert.ok(result.ok); app.approvals.clear()
+    const facts = await executionFacts(app); release.resolve()
+    const denied = await paused
+    assert.equal(denied.ok, false); assert.equal(denied.evidence, undefined); assert.notStrictEqual(denied, result)
+    assert.deepEqual(await executionFacts(app), facts)
+  })
 })

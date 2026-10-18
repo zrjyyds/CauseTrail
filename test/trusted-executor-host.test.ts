@@ -53,6 +53,8 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
         value: { decision, expiresAt: new Date(time + (options.expiredReview ? -1 : 60000)).toISOString() } })
       return ref
     },
+    // Explicitly simulated state owner; time/revocation scenarios update records.
+    lookupCurrent: ref => records.get(ref),
     readCurrent: ref => records.get(ref),
     subscribeInvalidation(invalidate) {
       subscriptions++; events.on('invalidate', invalidate)
@@ -464,4 +466,45 @@ it('proxy TLS setup exceptions settle once and destroy the owned tunnel without 
   const client = createExecutorHttpClient({ kind: 'EXPLICIT_PROXY', endpoint: 'http://127.0.0.1:8080', trustedNoReplay: true })
   await assert.rejects(client.fetch(policy.url, requestInit()), /EXECUTOR_HOST_HTTP_FAILED/)
   assert.equal(posts, 0); assert.equal(destroyed, 1); client.dispose()
+})
+
+for (const mode of ['legacy-read', 'legacy-lookup', 'throws', 'async', 'absent'] as const) {
+  it(`coordinated approval lookup fails closed for ${mode} without a raw-read fallback`, async t => {
+    const app = await fixture(t), source = app.optionsForHost.reviewSource!
+    let pureReads = 0, queries = 0
+    const replacement = { request: source.request, subscribeInvalidation: source.subscribeInvalidation,
+      ...(mode === 'legacy-lookup' ? {} : { readCurrent(ref: string) { pureReads++; return source.readCurrent(ref) } }),
+      ...(mode === 'legacy-read' ? {} : { lookupCurrent(ref: string) {
+        queries++
+        if (mode === 'throws') throw new Error('SIMULATED_EXPIRY_ADVANCEMENT_FAILURE')
+        if (mode === 'async') return Promise.resolve(source.lookupCurrent(ref))
+        return undefined
+      } }) }
+    const host = createOfflineTrustedExecutorHost({ ...app.optionsForHost,
+      reviewSource: replacement as unknown as IndependentExecutorReviewSource })
+    t.after(() => host.cancel()); const result = await host.run()
+    assert.notEqual(result.summary?.status, 'WAITING_FOR_CHECKPOINT')
+    assert.equal(app.sends(), 0); assert.equal(app.credentials(), 0); assert.equal(pureReads, 0)
+    assert.equal(queries > 0, mode !== 'legacy-read' && mode !== 'legacy-lookup'); app.released()
+  })
+}
+it('Host captures distinct coordinating and pure authorization capabilities', async t => {
+  const app = await fixture(t), source = app.optionsForHost.reviewSource!
+  let queries = 0, pureReads = 0, coordinating = false
+  const replacement = { request: source.request, subscribeInvalidation: source.subscribeInvalidation,
+    lookupCurrent(ref: string) {
+      assert.equal(coordinating, false); coordinating = true
+      try { queries++; return source.lookupCurrent(ref) } finally { coordinating = false }
+    },
+    readCurrent(ref: string) {
+      assert.equal(coordinating, false); pureReads++
+      return source.readCurrent(ref)
+    } }
+  const host = createOfflineTrustedExecutorHost({ ...app.optionsForHost, reviewSource: replacement })
+  t.after(() => host.cancel())
+  replacement.lookupCurrent = () => { throw new Error('LATE_SOURCE_REPLACEMENT') }
+  replacement.readCurrent = () => { throw new Error('LATE_PURE_SOURCE_REPLACEMENT') }
+  const result = await host.run(); assert.equal(result.summary?.status, 'WAITING_FOR_CHECKPOINT')
+  assert.ok(queries > 2); assert.ok(pureReads > 2)
+  assert.equal(app.sends(), 2); settled(result.summary!); app.released()
 })

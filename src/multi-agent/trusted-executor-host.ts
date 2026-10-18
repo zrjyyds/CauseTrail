@@ -16,11 +16,15 @@ export type IndependentExecutorReview = Readonly<{
   /** Issuer-side digest includes the complete Candidate, Handoff and Grant binding. */
   candidateDigest: string; generation: string; value: Approval
 }>
-/** The trusted control owner must implement a pure authoritative synchronous read.
+/** The trusted control owner must synchronously advance expiry, then read its
+ * committed authoritative state without yielding. lookupCurrent is an admission
+ * operation, not the authority's pure readCurrent inspection API.
  * Remote caches without synchronous invalidation are intentionally unsupported.
  * This interface grants no ability to sign/issue APPROVED records in the host. */
 export type IndependentExecutorReviewSource = Readonly<{
   request: (candidate: CandidateHandoff, signal: AbortSignal) => Promise<string | undefined>
+  lookupCurrent: (ref: string) => IndependentExecutorReview | undefined
+  /** Pure inspection of committed state; never advances expiry or notifies. */
   readCurrent: (ref: string) => IndependentExecutorReview | undefined
   subscribeInvalidation: (invalidate: () => void) => () => void
 }>
@@ -85,8 +89,12 @@ function assemble(options: HostOptions, dependencies: {
 }) {
   // Capture host configuration once; callers cannot alter it while awaiting approval.
   const workspaceRoot = path.resolve(options.workspaceRoot), directory = options.evidenceDirectory
-  const source = options.reviewSource ? Object.freeze({
+  const source = options.reviewSource && typeof options.reviewSource.lookupCurrent === 'function'
+    && typeof options.reviewSource.readCurrent === 'function'
+    && typeof options.reviewSource.request === 'function'
+    && typeof options.reviewSource.subscribeInvalidation === 'function' ? Object.freeze({
     request: options.reviewSource.request.bind(options.reviewSource),
+    lookupCurrent: options.reviewSource.lookupCurrent.bind(options.reviewSource),
     readCurrent: options.reviewSource.readCurrent.bind(options.reviewSource),
     subscribeInvalidation: options.reviewSource.subscribeInvalidation.bind(options.reviewSource),
   }) : undefined
@@ -111,21 +119,28 @@ function assemble(options: HostOptions, dependencies: {
       const outputDirectory = await evidenceRoot(workspaceRoot, directory)
       requireHost(!cancelled, 'EXECUTOR_HOST_CANCELLED')
       let expectedDigest: string | undefined
-      const current = (ref: string) => {
-        const record = source.readCurrent(ref)
+      const current = (record: IndependentExecutorReview | undefined) => {
         if (!record || !expectedDigest || record.candidateDigest !== expectedDigest || !record.generation) return undefined
         const decision = ReviewDecisionSchema.parse(record.value.decision) as ReviewDecision
         const value = Object.freeze({ decision: Object.freeze(decision), expiresAt: record.value.expiresAt })
         return Object.freeze({ generation: record.generation, value })
       }
-      const reviews: TrustedExecutionApprovalLookup = Object.assign(async (ref: string) => current(ref)?.value, { readCurrent: current })
+      const prepareCurrent = (ref: string): void => {
+        requireHost(current(source.lookupCurrent(ref)), 'EXECUTOR_HOST_APPROVAL_UNAVAILABLE')
+      }
+      const readCurrent = (ref: string) => current(source.readCurrent(ref))
+      const reviews: TrustedExecutionApprovalLookup = Object.assign(async (ref: string) => {
+        prepareCurrent(ref)
+        return readCurrent(ref)?.value
+      }, { prepareCurrent, readCurrent })
       runner = createControlledExecutorTerminalRunner({ workspaceRoot, reviews, terminalIO: dependencies.terminalIO,
         clock: dependencies.clock,
         requestReview: async candidate => {
           expectedDigest = sha256Canonical(candidate)
           const ref = await source.request(candidate, abort.signal)
-          if (cancelled || abort.signal.aborted || !ref || !current(ref)) return undefined
-          return ref
+          if (cancelled || abort.signal.aborted || !ref) return undefined
+          prepareCurrent(ref)
+          return cancelled || abort.signal.aborted ? undefined : ref
         },
         transport: { kind: dependencies.mode, fetch: dependencies.fetch, readCredential: () => {
           requireHost(!cancelled, 'EXECUTOR_HOST_CANCELLED')

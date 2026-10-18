@@ -10,17 +10,23 @@ export type LiveANodeTerminalIO = Readonly<{
   isatty: (fd: number) => boolean
 }>
 
+// UI ownership ends at close; an unfinished native write continues to reserve
+// its output until late callback/error/backpressure evidence retires its guard.
+const outputOwners = new WeakMap<LiveANodeTerminalIO['output'], object>()
+const pendingWrites = new WeakMap<LiveANodeTerminalIO['output'], object>()
+
 /** Trusted injected handles, never a caller-supplied isTTY assertion. No ambient I/O. */
 export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: () => void): LiveATerminalPort {
   let opened = false, closed = false, presented = false, presenting = false, readUsed = false
   let previousRaw = false, rawChanged = false, line = '', trailingLF = false
   let finishRead: ((event: { kind: 'LINE'; line: string } | { kind: 'EOF' | 'CANCEL' }) => void) | undefined
+  const outputLease = {}
   const pending = new AbortController()
   const removers: (() => void)[] = []
   const error = () => new Error('LIVE_A_TERMINAL_UNAVAILABLE')
   const interactive = () => io.input.fd === 0 && io.output.fd === 1 && io.isatty(0) && io.isatty(1)
     && io.input.isTTY === true && io.output.isTTY === true && !io.input.destroyed && !io.output.destroyed
-    && io.input.readable !== false && io.output.writable !== false
+    && io.input.readable !== false && io.output.writable !== false && io.output.closed !== true
   const listen = (port: Events, event: string, listener: Listener) => {
     port.on(event, listener); removers.push(() => { port.off(event, listener) })
   }
@@ -33,6 +39,7 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
     if (rawChanged) { try { io.input.setRawMode(previousRaw) } catch { /* Never expose terminal errors. */ } }
     try { if (opened) io.input.pause() } catch { /* Local termination does not wait for the device. */ }
     line = ''
+    if (outputOwners.get(io.output) === outputLease) outputOwners.delete(io.output)
   }
   const terminate = (kind: 'EOF' | 'CANCEL' = 'CANCEL') => {
     if (closed) return
@@ -65,6 +72,7 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
     }
   }
   const write = (text: string, signal: AbortSignal): Promise<void> => new Promise((resolve, reject) => {
+    const writeLease = {}
     let settled = false, callbackDone = false, callbackFailed = false, drained = false
     let errorSeen = false, closeSeen = false, protectedWrite = false, accepted: boolean | undefined
     const cleanup = () => {
@@ -79,7 +87,12 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
     const release = () => {
       if (!protectedWrite) return
       protectedWrite = false
-      io.output.off('error', writeError); io.output.off('close', writeClose); io.output.off('drain', drain)
+      let removed = true
+      for (const [event, listener] of [['error', writeError], ['close', writeClose], ['drain', drain]] as const) {
+        try { io.output.off(event, listener) } catch { removed = false }
+      }
+      // A failed owned cleanup keeps admission closed instead of growing guards.
+      if (removed && pendingWrites.get(io.output) === writeLease) pendingWrites.delete(io.output)
     }
     const retire = () => {
       // Node invokes callback(error) BEFORE emitting error: that callback is not a
@@ -98,12 +111,14 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
     if (signal.aborted || pending.signal.aborted) { abort(); return }
     // These three listeners belong to the outstanding write, not the local UI.
     // close() removes UI listeners immediately but never strands this write.
-    // A noncooperative pending callback/error/drain may retain ONE bounded guard;
-    // no timer guesses completion, no new Promise is created by repeated close.
+    // Pending output admission excludes later sessions, so a noncooperative
+    // write retains at most one guard for this output, even across UI closes.
+    if (pendingWrites.has(io.output)) { abort(); return }
+    pendingWrites.set(io.output, writeLease)
     protectedWrite = true
-    io.output.on('error', writeError); io.output.on('close', writeClose); io.output.on('drain', drain)
-    if (signal.aborted || pending.signal.aborted) { release(); abort(); return }
     try {
+      io.output.on('error', writeError); io.output.on('close', writeClose); io.output.on('drain', drain)
+      if (signal.aborted || pending.signal.aborted) { release(); abort(); return }
       accepted = io.output.write(text, failure => {
         if (callbackDone) return
         callbackDone = true; callbackFailed = !!failure
@@ -111,13 +126,15 @@ export function createLiveANodeTerminal(io: LiveANodeTerminalIO, onTerminate: ()
       })
       retire(); done()
     } catch {
-      // A native Writable synchronous validation throw did not enqueue a write.
+      // Listener setup or native synchronous validation did not enqueue a write.
       release(); done(true)
     }
   })
   return Object.freeze({
     async open(signal: AbortSignal) {
       if (opened || closed || signal.aborted) return 'NON_INTERACTIVE' as const
+      if (outputOwners.has(io.output) || pendingWrites.has(io.output)) return 'NON_INTERACTIVE' as const
+      outputOwners.set(io.output, outputLease)
       opened = true
       try {
         if (!interactive()) { close(); return 'NON_INTERACTIVE' as const }

@@ -87,6 +87,7 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
   const id = randomUUID(), taskId = `executor-task-${id}`, runId = `executor-run-${id}`
   const controller = new AbortController()
   let domain: ExecutionDomain | undefined, owner: StaticTaskBudgetAllocation | undefined
+  let executionAuthorization: ReturnType<SupervisorHandoffBridge['createExecutionAuthorizationGuard']> | undefined
   let candidate: CandidateHandoff | undefined, bridge: SupervisorHandoffBridge | undefined, approvalRef: string | undefined
   let review: ReturnType<typeof captureTrustedAuthorization<Readonly<{ decision: ReviewDecision; expiresAt: string }>>> | undefined
   let consent: ReturnType<typeof captureTrustedAuthorization<ExecutorConsent>> | undefined
@@ -105,7 +106,7 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
     controller.abort(new ResponseGuardError(code))
     if (domain && ['ADMITTED', 'RUNNING', 'WAITING_FOR_CHECKPOINT'].includes(domain.status)) void domain.cancel().catch(() => undefined)
   }
-  const assertCurrent = () => {
+  const assertPrepared = () => {
     controller.signal.throwIfAborted()
     const now = clock().getTime()
     requireCondition(Number.isFinite(now) && now < deadline && performance.now() < elapsedDeadline, 'EXECUTOR_DEADLINE_EXCEEDED')
@@ -113,6 +114,11 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
     if (review) requireCondition(Date.parse(review.value.expiresAt) > now, 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE')
     if (consent) requireCondition(Date.parse(consent.value.expiresAt) > now, 'EXECUTOR_CONSENT_EXPIRED')
     if (domain) requireCondition(!['CANCELLED', 'FAILED', 'BLOCKED', 'COMPLETED'].includes(domain.status), 'EXECUTOR_DOMAIN_TERMINATED')
+  }
+  const assertCurrent = () => {
+    review?.prepareCurrent(); executionAuthorization?.prepareCurrent(); consent?.prepareCurrent()
+    // Coordination may synchronously cancel or revoke another authority.
+    assertPrepared()
   }
   const identity = () => {
     requireCondition(domain && candidate && owner, 'EXECUTOR_CONTEXT_MISSING')
@@ -123,8 +129,8 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
   }
   const authorize = () => {
     assertCurrent()
-    requireCondition(consumed && !sealed && domain && bridge && candidate && approvalRef, 'EXECUTOR_LICENSE_REQUIRED')
-    bridge.createExecutionAuthorizationGuard(candidate, approvalRef, domain)()
+    requireCondition(consumed && !sealed && executionAuthorization, 'EXECUTOR_LICENSE_REQUIRED')
+    executionAuthorization()
   }
   const sendAdmission = createExecutorSendAdmission(authorize)
   const verifyEvidence = async (result: SingleStepResult): Promise<ValidationResult> => {
@@ -279,7 +285,9 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
       const admitted = await bridge.admitCandidate(candidate, approvalRef)
       requireCondition(admitted.ok, admitted.ok ? '' : admitted.code)
       domain = owner.registry.getByHandoffId(candidate.handoff.handoff_id)
-      requireCondition(domain, 'EXECUTOR_DOMAIN_MISSING'); assertCurrent()
+      requireCondition(domain, 'EXECUTOR_DOMAIN_MISSING')
+      executionAuthorization = bridge.createExecutionAuthorizationGuard(candidate, approvalRef, domain)
+      assertCurrent()
       const fields = { id: `executor-intent-${id}`, taskId, runId, domainId: domain.record.execution_domain_id,
         stepId: 'memory', attemptId, candidate, reviewRef: approvalRef, reviewDigest: sha256Canonical(review.value),
         grantId: owner.executorGrant.grant_id, grantDigest: budgetGrantDigest(owner.executorGrant), policy: EXECUTOR_TRIAL_POLICY,
