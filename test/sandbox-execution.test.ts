@@ -202,7 +202,8 @@ describe('command executor selection', () => {
     assert.equal(result.backend, 'host')
     assert.equal(result.errorCode, 'COMMAND_FAILED')
     assert.equal(result.exitCode, null)
-    assert.match(result.stderr, /ENOENT|not recognized|spawn/i)
+    assert.equal(result.stderr, '')
+    assert.match(result.diagnostic ?? '', /ENOENT|not recognized|spawn/i)
   })
 
   it('does not include failed command argv in fallback host diagnostics', async () => {
@@ -214,6 +215,7 @@ describe('command executor selection', () => {
     })
     assert.equal(result.errorCode, 'COMMAND_FAILED')
     assert.doesNotMatch(result.stderr, new RegExp(sentinel))
+    assert.doesNotMatch(result.diagnostic ?? '', new RegExp(sentinel))
   })
 })
 

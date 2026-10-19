@@ -137,18 +137,21 @@ export class HostCommandExecutor implements CommandExecutor {
         killed?: boolean
       }
       const stdout = limitOutput(err.stdout ?? '', maxOutputBytes)
-      const stderrSource = err.stderr && Buffer.byteLength(err.stderr) > 0
-        ? err.stderr
-        : safeChildProcessErrorMessage(err)
-      const stderr = limitOutput(stderrSource, maxOutputBytes)
+      const stderr = limitOutput(err.stderr ?? '', maxOutputBytes)
+      // execFile can cut the overflowing stream to maxBuffer before limitOutput
+      // receives it. Equal retained length does not prove that capture completed.
+      const nativeOverflow = err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+      const overflowStream = err.message.startsWith('stdout ') ? 'stdout'
+        : err.message.startsWith('stderr ') ? 'stderr' : undefined
       return {
         backend: this.backend,
         exitCode: typeof err.code === 'number' ? err.code : null,
         signal: err.signal,
         stdout: stdout.text,
         stderr: stderr.text,
-        stdoutTruncated: stdout.truncated,
-        stderrTruncated: stderr.truncated,
+        diagnostic: safeChildProcessErrorMessage(err) || undefined,
+        stdoutTruncated: stdout.truncated || (nativeOverflow && overflowStream !== 'stderr'),
+        stderrTruncated: stderr.truncated || (nativeOverflow && overflowStream !== 'stdout'),
         stdoutBytes: stdout.totalObservedBytes,
         stderrBytes: stderr.totalObservedBytes,
         timedOut: Boolean(err.killed),

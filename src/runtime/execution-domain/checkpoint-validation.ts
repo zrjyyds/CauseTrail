@@ -450,6 +450,8 @@ export type CheckpointRuntimeOptions = Readonly<{
   control_authority_id?: string
   current_artifact_refs?: readonly ArtifactRef[]
   current_handoff?: () => CurrentHandoffReference
+  /** Owner-installed synchronous product-version check at approval and completion. */
+  assert_approval_current?: () => void
 }>
 
 type UnknownRecord = Record<string, unknown>
@@ -1373,6 +1375,7 @@ export class CheckpointRuntime {
   private readonly domain?: ExecutionDomain
   private readonly handoff?: HandoffContract
   private readonly currentHandoff?: () => CurrentHandoffReference
+  private readonly assertApprovalCurrent?: () => void
 
   constructor(options: CheckpointRuntimeOptions) {
     this.contract = normalizeCheckpointContract(options.contract)
@@ -1380,6 +1383,7 @@ export class CheckpointRuntime {
     this.trace = options.execution_domain?.trace ?? options.trace
     this.handoff = options.handoff ?? this.domain?.handoff
     this.currentHandoff = options.current_handoff
+    this.assertApprovalCurrent = options.assert_approval_current
     this.controlAuthorityId = identifier('control_authority_id', options.control_authority_id ?? this.contract.created_by)
     this.currentArtifactRefsValue = normalizeArtifactRefs(options.current_artifact_refs ?? [])
     if (this.handoff !== undefined) assertCheckpointHandoffBinding(this.contract, this.handoff)
@@ -1403,6 +1407,7 @@ export class CheckpointRuntime {
       assert: operation => this.assertProtectedContinuationAllowed(operation),
       active: () => this.controlledBarrier.active,
       approved: () => this.statusValue === 'APPROVED',
+      assertCompletionCurrent: this.assertApprovalCurrent,
     })
     void this.emitTrace({
       event_type: 'CHECKPOINT_CREATED',
@@ -1660,6 +1665,8 @@ export class CheckpointRuntime {
         next = 'CANCELLED'
         break
     }
+    // No await or caller callback follows this check before the state commit.
+    if (next === 'APPROVED') this.assertApprovalCurrent?.()
     if (next !== this.statusValue) this.transition(next)
     if (next === 'WAITING_FOR_EVIDENCE') {
       this.previousEvidenceIds = new Set(this.evidenceById.keys())

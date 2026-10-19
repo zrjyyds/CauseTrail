@@ -4,6 +4,7 @@ import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics
 import { createCheckpointDecision, CheckpointValidationError, type CheckpointDecision, type CheckpointRuntime, type ExecutionDomain } from '../runtime/execution-domain/index.js'
 import { createRuntimeErrorMetadata } from '../runtime/trace/runtime-event.js'
 import { getSingleStepCheckpoint, type SingleStepResult } from './executor-single-step-bridge.js'
+import { CodingArtifactVersionError } from './coding-execution-evidence.js'
 import { SupervisorHandoffBridge, type CandidateHandoff } from './supervisor-handoff-bridge.js'
 
 const BindingSchema = z.object({
@@ -175,7 +176,7 @@ export class CheckpointControlDecisionBridge {
         decisionSource: record.source, semanticReviewSource: record.semanticReview?.source, bindingDigest })
     } catch (error) {
       const code = error instanceof AuthorizationConsistencyError ? error.code : error instanceof ControlRejection ? error.message
-        : error instanceof CheckpointValidationError ? error.code
+        : error instanceof CheckpointValidationError || error instanceof CodingArtifactVersionError ? error.code
           : error instanceof z.ZodError ? 'CONTROL_DECISION_SCHEMA_INVALID' : 'CHECKPOINT_CONTROL_DECISION_REJECTED'
       return this.rejected(request, code)
     }

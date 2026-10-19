@@ -18,12 +18,20 @@ import { assertRuntimeIdentifier } from '../runtime/identity.js'
 import { ToolRegistry, type ToolResult } from '../tool.js'
 import type { AgentStep, ProviderRequestTelemetry } from '../types.js'
 import { SupervisorHandoffBridge, type CandidateHandoff, type ExecutionAuthorizationGuard } from './supervisor-handoff-bridge.js'
+import {
+  assertCodingValidationCurrent, createCodingValidationIdentity,
+  evaluateCodingCriterion, isCodingEvidenceAuthority, isTrustedCodingArtifact, withCodingBinding,
+  type CodingArtifact, type CodingBinding, type CodingEvidenceIntegration, type CodingValidationIdentity,
+} from './coding-execution-evidence.js'
 
 // Control-side provenance: model-shaped copies cannot expose a runtime Checkpoint.
 const issuedCheckpoints = new WeakMap<SingleStepResult, Readonly<{ domain: ExecutionDomain; checkpoints: ReadonlyMap<string, CheckpointRuntime> }>>()
 export function getSingleStepCheckpoint(result: SingleStepResult, domain: ExecutionDomain, checkpointId: string): CheckpointRuntime | undefined {
   const issued = issuedCheckpoints.get(result)
   return issued?.domain === domain ? issued.checkpoints.get(checkpointId) : undefined
+}
+export function getSingleStepCodingEvidence(result: SingleStepResult, domain: ExecutionDomain): readonly CodingArtifact[] {
+  return issuedCheckpoints.get(result)?.domain === domain ? result.evidence?.codingArtifacts ?? [] : []
 }
 
 export type SingleStepRequest = Readonly<{
@@ -60,6 +68,8 @@ export type SingleStepEvidence = Readonly<{
   dependencyCompletionIds?: readonly string[]
   completionDigests?: readonly string[]
   captureStatus?: 'PARTIAL'
+  codingArtifacts?: readonly CodingArtifact[]
+  codingValidationIdentity?: CodingValidationIdentity
 }>
 export type SingleStepResult = Readonly<{
   ok: boolean
@@ -79,14 +89,16 @@ export type SingleStepResult = Readonly<{
 }>
 type Attempt = Readonly<{
   authorization: SupervisorHandoffBridge; candidate: CandidateHandoff
+  codingAuthority?: CodingEvidenceIntegration['authority']
   fingerprint: string; promise: Promise<SingleStepResult>
 }>
 // Shared across bridge instances for the same live domain, not a durable exactly-once ledger.
 const attempts = new WeakMap<ExecutionDomain, Attempt>()
 type WorkflowState = {
   authorization: SupervisorHandoffBridge; candidate: CandidateHandoff; approvalRef: string
+  codingAuthority?: CodingEvidenceIntegration['authority']; codingPolicyDigest?: string
   guard: ExecutionAuthorizationGuard; attempts: Map<string, Attempt>
-  completions: Map<string, TrustedStepCompletion>; final?: Promise<SingleStepResult>
+  completions: Map<string, TrustedStepCompletion>; final?: Promise<SingleStepResult>; finalSettled?: boolean
 }
 const workflows = new WeakMap<ExecutionDomain, WorkflowState>()
 const completionOwners = new WeakMap<TrustedStepCompletion, { state: WorkflowState; result: SingleStepResult }>()
@@ -107,6 +119,7 @@ function rejected(code: string): SingleStepResult {
 type ObservedTool = { -readonly [K in keyof SingleStepEvidence['tools'][number]]: SingleStepEvidence['tools'][number][K] }
 type AttemptProgress = {
   observed: ObservedTool[]; responses: ProviderRequestTelemetry[]; evidence?: SingleStepEvidence
+  codingArtifacts: CodingArtifact[]
   initialEvents?: Set<string>; initialLedger?: Awaited<ReturnType<ExecutionDomain['budget']['getLedgerSnapshot']>>
   workflow?: boolean; runtimeCompleted?: boolean
 }
@@ -122,24 +135,36 @@ export function summarizeToolExecutionFacts(tools: SingleStepEvidence['tools']) 
 /** Executes only one caller-selected ready step; never traverses the rest of the plan. */
 export class ExecutorSingleStepBridge {
   constructor(private readonly authorization: SupervisorHandoffBridge, private readonly router: ModelRouter,
-    private readonly limits: Readonly<{ maxModelRounds: number; maxToolCalls: number }> = { maxModelRounds: 2, maxToolCalls: 1 }) {
+    private readonly limits: Readonly<{ maxModelRounds: number; maxToolCalls: number }> = { maxModelRounds: 2, maxToolCalls: 1 },
+    private readonly coding?: CodingEvidenceIntegration) {
     if (!Number.isInteger(limits.maxModelRounds) || limits.maxModelRounds < 1 || limits.maxModelRounds > 4
       || !Number.isInteger(limits.maxToolCalls) || limits.maxToolCalls < 1 || limits.maxToolCalls > 8) throw new TypeError('Invalid single-step limits')
     this.limits = Object.freeze({ ...limits })
+    if (coding) {
+      if (!isCodingEvidenceAuthority(coding.authority)) throw new TypeError('Trusted coding evidence authority required')
+      this.coding = Object.freeze({ authority: coding.authority, policy: frozen(structuredClone(coding.policy)) })
+    }
   }
 
-  private workflow(request: WorkflowExecutionRequest): WorkflowState | undefined {
+  private workflow(request: WorkflowExecutionRequest, historical = false): WorkflowState | undefined {
     if (!this.authorization.getApprovedWorkflow(request.candidate)) return undefined
+    requireWorkflow(request.executorId === request.domain.context.identity.agent_id
+      && request.budgetGrantId === request.domain.budget.grant.grant_id
+      && request.budgetGrantDigest === budgetGrantDigest(request.domain.budget.grant), 'EXECUTOR_CONTEXT_MISMATCH')
     let state = workflows.get(request.domain)
     if (!state) {
       requireWorkflow(!attempts.has(request.domain), 'DOMAIN_STEP_ATTEMPT_CONFLICT')
       state = { authorization: this.authorization, candidate: request.candidate, approvalRef: request.approvalRef,
+        codingAuthority: this.coding?.authority, codingPolicyDigest: this.coding ? sha256Canonical(this.coding.policy) : undefined,
         guard: this.authorization.createExecutionAuthorizationGuard(request.candidate, request.approvalRef, request.domain),
         attempts: new Map(), completions: new Map() }
       workflows.set(request.domain, state)
     }
     requireWorkflow(state.authorization === this.authorization && state.candidate === request.candidate
       && state.approvalRef === request.approvalRef, 'WORKFLOW_CONTEXT_CONFLICT')
+    requireWorkflow(state.codingAuthority === this.coding?.authority
+      && state.codingPolicyDigest === (this.coding ? sha256Canonical(this.coding.policy) : undefined), 'WORKFLOW_CODING_CONTEXT_CONFLICT')
+    if (historical) { state.guard.assertResultCurrent(); return state }
     state.guard.prepareCurrent()
     state.guard()
     return state
@@ -201,13 +226,14 @@ export class ExecutorSingleStepBridge {
     const request = Object.freeze({ ...raw })
     const completions = Object.freeze([...rawCompletions])
     try {
-      const state = this.workflow(request)
+      const state = this.workflow(request, workflows.get(request.domain)?.finalSettled === true)
       requireWorkflow(state, 'APPROVED_WORKFLOW_REQUIRED')
       requireWorkflow(completions.length === request.candidate.plan.steps.length && state.completions.size === completions.length
         && new Set(completions.map(record => record.stepId)).size === completions.length
         && completions.every(record => state.completions.get(record.stepId) === record
           && completionOwners.get(record)?.state === state), 'WORKFLOW_COMPLETIONS_INCOMPLETE')
       if (!state.final) state.final = Promise.resolve().then(() => this.runWorkflowFinal(request, completions))
+        .finally(() => { state.finalSettled = true })
       return state.final
     } catch (error) { return rejected(error instanceof WorkflowRejection ? error.message : 'WORKFLOW_FINAL_REJECTED') }
   }
@@ -224,6 +250,12 @@ export class ExecutorSingleStepBridge {
       traceEventIds: [...new Set(sources.flatMap(evidence => evidence.traceEventIds))],
       reservationIds: [...new Set(sources.flatMap(evidence => evidence.reservationIds))],
       budgetReservations: sources.flatMap(evidence => evidence.budgetReservations) }
+    if (sources.some(evidence => evidence.codingArtifacts)) Object.assign(core, {
+      codingArtifacts: sources.flatMap(evidence => evidence.codingArtifacts ?? []),
+    })
+    if (this.coding) Object.assign(core, {
+      codingValidationIdentity: createCodingValidationIdentity(sources.flatMap(evidence => evidence.codingArtifacts ?? []), this.coding),
+    })
     const evidence = frozen({ ...core, evidenceDigest: sha256Canonical(core) })
     state.guard.prepareCurrent()
     state.guard()
@@ -251,9 +283,11 @@ export class ExecutorSingleStepBridge {
         handoff: candidate.handoff.contract_digest, handoffRevision: candidate.handoff.handoff_revision,
         plan: candidate.planDigest, planRevision: candidate.planRevision,
         maxModelRounds: this.limits.maxModelRounds, maxToolCalls: this.limits.maxToolCalls,
+        ...(this.coding ? { codingPolicy: this.coding.policy } : {}),
         ...(workflowPolicy ? { dependencies: request.dependencyCompletions ?? [] } : {}) })
       const replay = (attempt: Attempt, state?: WorkflowState) => {
         if (attempt.authorization !== this.authorization || attempt.candidate !== candidate
+          || attempt.codingAuthority !== this.coding?.authority
           || attempt.fingerprint !== fingerprint) return rejected('DOMAIN_STEP_ATTEMPT_CONFLICT')
         if (state) {
           requireWorkflow(state.authorization === this.authorization && state.candidate === candidate
@@ -298,9 +332,9 @@ export class ExecutorSingleStepBridge {
       if (workflow) { this.workflow(request); this.dependencies(request, workflow) }
       if (!ready()) return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
       domain.assertExecutionAllowed('single-step admission', true)
-       const progress: AttemptProgress = { observed: [], responses: [] }
+       const progress: AttemptProgress = { observed: [], responses: [], codingArtifacts: [] }
        const promise = this.run(request, progress).catch(() => this.unknownResult(request, progress))
-      const attempt = { authorization: this.authorization, candidate, fingerprint, promise }
+      const attempt = { authorization: this.authorization, candidate, fingerprint, promise, codingAuthority: this.coding?.authority }
       if (workflow) workflow.attempts.set(step.id, attempt)
       else attempts.set(domain, attempt)
       return promise
@@ -321,6 +355,7 @@ export class ExecutorSingleStepBridge {
       ledgerId: ledger.ledger_id,
       reservationIds: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)).map(item => item.reservation_id),
       budgetReservations: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)),
+      ...(progress.codingArtifacts.length ? { codingArtifacts: [...progress.codingArtifacts] } : {}),
       ...(progress.workflow ? { validationScope: 'STEP_LOCAL' as const,
         dependencyCompletionIds: (request.dependencyCompletions ?? []).map(record => record.completionId) } : {}),
       ...(partial ? { captureStatus: 'PARTIAL' as const } : {}) }
@@ -403,10 +438,24 @@ export class ExecutorSingleStepBridge {
             output: 'TOOL_OUTCOME_UNKNOWN', outputDigest: sha256Canonical('TOOL_OUTCOME_UNKNOWN'),
             executionFact: 'UNKNOWN', executionOutcome: 'UNKNOWN' }
           observed.push(tool)
-          const outcome = await withRuntimeExecutionDispatchGuard(authorizeDispatch,
+          const binding = this.codingBinding(request)
+          const dispatch = () => withRuntimeExecutionDispatchGuard(authorizeDispatch,
             () => domain.tools.executeWithFacts(definition.name, delegated, context))
+          const outcome = await (this.coding ? withCodingBinding(binding, dispatch) : dispatch())
           tool.executionFact = outcome.execution.fact
           tool.executionOutcome = outcome.execution.outcome
+          if (outcome.returned && outcome.result.codingEvidence?.length) {
+            if (!this.coding || !outcome.result.codingEvidence.every(artifact =>
+              isTrustedCodingArtifact(artifact, this.coding!.authority)
+              && sha256Canonical(artifact.binding) === sha256Canonical(binding))) {
+              tool.executionOutcome = 'UNKNOWN'
+              throw new Error('CODING_EVIDENCE_NOT_TRUSTED')
+            }
+            progress.codingArtifacts.push(...outcome.result.codingEvidence)
+            if (outcome.result.codingEvidence.some(artifact => artifact.executionOutcome === 'UNKNOWN')) {
+              tool.executionOutcome = 'UNKNOWN'
+            }
+          }
           const rejectionCode = outcome.execution.fact === 'NOT_EXECUTED' ? outcome.execution.rejectionCode : undefined
           const output = rejectionCode ?? (outcome.returned ? outcome.result.output
             : outcome.error instanceof Error ? outcome.error.message : 'TOOL_DISPATCH_REJECTED')
@@ -516,10 +565,18 @@ export class ExecutorSingleStepBridge {
       const stepCriterionIds = [`${prefix}-evidence`, ...localCriteria.map((_, index) => `${prefix}-criterion-${index}`)]
       const baselineCriteria = scope === 'STEP_LOCAL' ? [] : candidate.plan.successCriteria
       const criterionIds = [...stepCriterionIds, ...baselineCriteria.map(item => item.id)]
+      const codingChecks = new Map<string, boolean | undefined>()
+      for (const criterion of [...localCriteria, ...baselineCriteria]) {
+        if (criterion.type === 'custom_evaluator' && criterion.target?.startsWith('coding:')) {
+          codingChecks.set(criterion.target, this.coding ? await evaluateCodingCriterion(criterion.target,
+            evidence.codingArtifacts ?? [], this.coding, this.codingBinding(request), scope === 'TASK_FINAL') : undefined)
+        }
+      }
       const evaluate = (criterion: typeof step.successCriteria[number]): boolean | undefined =>
         criterion.type === 'tool_called' ? observed.some(tool => tool.name === criterion.target && tool.ok
           && tool.executionFact === 'EXECUTED' && tool.executionOutcome === 'RETURNED')
-          : criterion.type === 'tool_not_called' ? !observed.some(tool => tool.name === criterion.target && tool.executionFact !== 'NOT_EXECUTED') : undefined
+          : criterion.type === 'tool_not_called' ? !observed.some(tool => tool.name === criterion.target && tool.executionFact !== 'NOT_EXECUTED')
+            : criterion.type === 'custom_evaluator' && criterion.target ? codingChecks.get(criterion.target) : undefined
       const checks: (boolean | undefined)[] = [runtimeCompleted && evidenceComplete && facts.executionFact === 'EXECUTED'
         && facts.executionOutcome === 'RETURNED' && observed.every(tool => tool.ok),
         ...localCriteria.map(evaluate), ...baselineCriteria.map(evaluate)]
@@ -530,6 +587,10 @@ export class ExecutorSingleStepBridge {
       ]
       for (const checkpointId of checkpointIds) {
         const checkpoint = new CheckpointRuntime({ execution_domain: domain, handoff: domain.handoff,
+          ...(scope === 'TASK_FINAL' && this.coding ? { assert_approval_current: () => {
+            if (!evidence.codingValidationIdentity) throw new Error('CODING_VALIDATION_IDENTITY_REQUIRED')
+            assertCodingValidationCurrent(evidence.codingArtifacts ?? [], this.coding!, evidence.codingValidationIdentity)
+          } } : {}),
           control_authority_id: candidate.handoff.source_agent_id,
           contract: createCheckpointContract({ checkpoint_id: checkpointId, checkpoint_type: 'MANDATORY',
             execution_domain_id: domain.record.execution_domain_id, handoff_id: domain.handoff.handoff_id,
@@ -578,5 +639,12 @@ export class ExecutorSingleStepBridge {
       supervisorApproval: 'NOT_PERFORMED', checkpointApproved: false, evidence, checkpoints })
     issuedCheckpoints.set(result, { domain, checkpoints: runtimes })
     return result
+  }
+
+  private codingBinding(request: SingleStepRequest): CodingBinding {
+    return { taskId: request.domain.context.run.task_id, runId: request.domain.context.run.run_id,
+      domainAttemptId: request.domain.record.execution_attempt_id, planDigest: request.candidate.planDigest,
+      planRevision: request.candidate.planRevision, handoffDigest: request.domain.handoff.contract_digest,
+      stepId: request.stepId, attemptId: request.attemptId, approvalRef: request.approvalRef }
   }
 }

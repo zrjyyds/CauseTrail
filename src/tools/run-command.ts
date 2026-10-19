@@ -4,6 +4,7 @@ import { registerBackgroundShellTask } from '../background-tasks.js'
 import { createCommandExecutor } from '../execution/index.js'
 import type { ToolDefinition } from '../tool.js'
 import { resolveToolPath } from '../workspace.js'
+import { assertRuntimeExecutionDispatch } from '../runtime/context/runtime-invocation-lifecycle.js'
 
 // Claude Code separates "read-only shell commands" from mutating/runtime commands.
 // We keep the same shape here so safe observability commands are easy to extend.
@@ -260,17 +261,20 @@ export const runCommandTool: ToolDefinition<Input> = {
       }
     }
 
-    const executor = createCommandExecutor()
+    const executor = createCommandExecutor({ name: context.command_options?.backend })
+    assertRuntimeExecutionDispatch()
     const result = await executor.execute({
       command,
       args,
       workingDirectory: effectiveCwd,
-      environment: process.env,
-      maxOutputBytes: 1024 * 1024,
+      environment: context.command_options?.environment ?? process.env,
+      timeoutMs: context.command_options?.timeoutMs,
+      maxOutputBytes: context.command_options?.maxOutputBytes ?? 1024 * 1024,
       useShell,
       trace: context.observer,
       turnIndex: context.turnIndex,
     })
+    context.observe_command_result?.(Object.freeze({ ...result }))
 
     if (result.errorCode) {
       return {
@@ -281,6 +285,7 @@ export const runCommandTool: ToolDefinition<Input> = {
           result.signal ? `signal=${result.signal}` : '',
           `timedOut=${result.timedOut}`,
           result.stderr || result.stdout,
+          result.diagnostic ?? '',
           `backend=${result.backend}`,
           result.containerName ? `container=${result.containerName}` : '',
           `cleanup=${result.cleanupStatus}`,

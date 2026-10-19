@@ -8,6 +8,8 @@ import type { LeaseToken } from './runtime/durable-state/workflow-state-store.js
 import type { DurableSideEffectStore } from './runtime/durable-state/workspace-side-effects.js'
 import type { DurableWorkflowStateStore } from './runtime/durable-state/workflow-state-store.js'
 import type { WorkloadAdmissionGuard } from './runtime/durable-state/process-lifecycle.js'
+import type { CommandExecutionResult } from './execution/types.js'
+import type { CodingArtifact } from './multi-agent/coding-execution-evidence.js'
 
 export type ExactWriteMutationContext = Readonly<{
   store: DurableSideEffectStore
@@ -26,10 +28,18 @@ export type ExactWriteMutationContext = Readonly<{
 
 export type ToolContext = {
   cwd: string
-  permissions?: PermissionManager
+  permissions?: Pick<PermissionManager, 'ensurePathAccess' | 'ensureEdit' | 'ensureCommand'>
   observer?: AgentLoopObserver
   turnIndex?: number
   side_effects?: ExactWriteMutationContext
+  /** Trusted host configuration; never exposed in a model tool schema. */
+  command_options?: Readonly<{
+    backend: 'host'
+    timeoutMs: number
+    maxOutputBytes: number
+    environment: Readonly<Record<string, string>>
+  }>
+  observe_command_result?: (result: Readonly<CommandExecutionResult>) => void
 }
 
 export type BackgroundTaskResult = {
@@ -46,6 +56,7 @@ export type ToolResult = {
   output: string
   backgroundTask?: BackgroundTaskResult
   awaitUser?: boolean
+  codingEvidence?: readonly CodingArtifact[]
 }
 
 export type ToolResourcePolicy = 'read_existing_file'

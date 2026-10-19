@@ -9,7 +9,7 @@ import { ProviderError } from '../runtime/provider/provider-errors.js'
 import { ScopedToolRegistry, createPermissionContext } from '../runtime/permission/index.js'
 import { ToolRegistry } from '../tool.js'
 import { CheckpointControlBindingSchema, CheckpointControlDecisionBridge, type CheckpointControlRequest } from './checkpoint-control-decision-bridge.js'
-import { getSingleStepCheckpoint } from './executor-single-step-bridge.js'
+import { getSingleStepCheckpoint, getSingleStepCodingEvidence } from './executor-single-step-bridge.js'
 import { SupervisorHandoffBridge, type ExecutionAuthorizationGuard } from './supervisor-handoff-bridge.js'
 import type { SupervisorPlanningInput } from './supervisor-planning-service.js'
 
@@ -135,6 +135,9 @@ export class SupervisorSemanticReviewService {
     const evidence = input.result.evidence!
     check(input.result.evidenceComplete && !input.domain.trace.health().incomplete, 'INSUFFICIENT_RUNTIME_EVIDENCE')
     const step = input.candidate.plan.steps.find(item => item.id === binding.stepId)!
+    const codingEvidence = getSingleStepCodingEvidence(input.result, input.domain)
+    const fileChanges = codingEvidence.filter(artifact => artifact.kind === 'FILE_CHANGE')
+    const testCommands = codingEvidence.filter(artifact => artifact.kind === 'TEST_COMMAND')
     return freeze(structuredClone({ purpose: 'CHECKPOINT_REVIEW' as const, capturedAt, binding,
       originalTask: { objective: baseline.objective, requiredConstraints: baseline.requiredConstraints,
         acceptanceBaseline: baseline.acceptanceBaseline, baselineRevision: baseline.baselineRevision,
@@ -150,7 +153,20 @@ export class SupervisorSemanticReviewService {
       evidenceRefs: checkpoint.evidence,
       supplementalEvidence: { artifactRefs: checkpoint.currentArtifactRefs,
         artifacts: checkpoint.currentArtifactRefs.length ? 'REFERENCES_ONLY_CONTENT_NOT_LOADED' : 'UNAVAILABLE',
-        sourceDiff: 'UNAVAILABLE', testLogs: 'UNAVAILABLE', executorSummary: 'NOT_USED' },
+        codingEvidence,
+        sourceDiff: fileChanges.length ? fileChanges.map(artifact => ({ evidenceId: artifact.evidenceId,
+          path: artifact.path, beforeSha256: artifact.before.sha256, afterSha256: artifact.after?.sha256,
+          diff: artifact.diff, executionOutcome: artifact.executionOutcome })) : 'UNAVAILABLE',
+        sourceFiles: fileChanges.length ? fileChanges.map(artifact => ({ evidenceId: artifact.evidenceId,
+          path: artifact.path, before: artifact.before, after: artifact.after })) : 'UNAVAILABLE',
+        testLogs: testCommands.length ? testCommands.map(artifact => ({ evidenceId: artifact.evidenceId,
+          command: artifact.command, args: artifact.args, cwd: artifact.cwd, exitCode: artifact.exitCode,
+          signal: artifact.signal,
+          stdout: artifact.stdout, stderr: artifact.stderr, stdoutSha256: artifact.stdoutSha256,
+          stderrSha256: artifact.stderrSha256, stdoutTruncated: artifact.stdoutTruncated,
+          stderrTruncated: artifact.stderrTruncated, filesBefore: artifact.filesBefore, filesAfter: artifact.filesAfter,
+          startedAt: artifact.startedAt, endedAt: artifact.endedAt, timedOut: artifact.timedOut,
+          executionOutcome: artifact.executionOutcome })) : 'UNAVAILABLE', executorSummary: 'NOT_USED' },
     }))
   }
 

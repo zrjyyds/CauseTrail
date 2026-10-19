@@ -24,6 +24,8 @@ export type CommandExecutionResult = {
   signal?: NodeJS.Signals | string | null
   stdout: string
   stderr: string
+  /** Executor failure metadata, separate from the child's captured stderr. */
+  diagnostic?: string
   stdoutTruncated: boolean
   stderrTruncated: boolean
   stdoutBytes: number
