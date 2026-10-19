@@ -22,6 +22,8 @@ type AdapterOptions = {
   sleep?: (ms: number) => Promise<void>
   /** Opt-in Runtime Supervisor contract; legacy tool-capable adapters retain their behavior. */
   responsesTextOnly?: boolean
+  /** Strict completed output and allowlisted tool proposals for the controlled Runtime binding. */
+  responsesControlledTools?: boolean
   responsesOutputValidator?: (value: unknown) => boolean
 }
 
@@ -640,7 +642,7 @@ function responsesEndpoint(baseUrl: string): string {
 }
 
 function responsesContractError(code: string): never {
-  throw new ProviderError('Responses output did not satisfy the text-only contract', {
+  throw new ProviderError('Responses output did not satisfy the configured contract', {
     classification: 'INVALID_REQUEST', retryable: false,
   }, code)
 }
@@ -694,6 +696,47 @@ function completeResponsesUsage(usage: unknown): ProviderUsage | undefined {
   return { inputTokens: input, outputTokens: output, totalTokens: total, source: 'openai-responses' }
 }
 
+function validateControlledResponses(data: unknown, tools: ToolRegistry): void {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+  const record = data as JsonObject
+  if (record.status !== 'completed' || record.error != null || record.incomplete_details != null) {
+    responsesContractError('RESPONSES_NOT_COMPLETED')
+  }
+  if (!Array.isArray(record.output)) responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+  const names = new Set(tools.list().map(tool => tool.name))
+  const callIds = new Set<string>()
+  let content = false
+  for (const item of record.output as unknown[]) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+    const value = item as JsonObject
+    if (value.type === 'reasoning') continue
+    if (value.type === 'function_call') {
+      if (typeof value.call_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value.call_id)
+        || callIds.has(value.call_id) || typeof value.name !== 'string' || !names.has(value.name)
+        || typeof value.arguments !== 'string' || (value.status !== undefined && value.status !== 'completed')) {
+        throw new InvalidToolCallError('Controlled Responses returned an invalid or unavailable tool proposal')
+      }
+      let parsed: unknown
+      try { parsed = JSON.parse(value.arguments) } catch { throw new InvalidToolCallError('Controlled Responses tool arguments must be JSON') }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new InvalidToolCallError('Controlled Responses tool arguments must be an object')
+      callIds.add(value.call_id)
+      content = true
+      continue
+    }
+    if (value.type !== 'message' || !Array.isArray(value.content)
+      || (value.role !== undefined && value.role !== 'assistant')
+      || (value.status !== undefined && value.status !== 'completed')) responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+    for (const part of value.content as unknown[]) {
+      if (!part || typeof part !== 'object' || Array.isArray(part)
+        || (part as JsonObject).type !== 'output_text' || typeof (part as JsonObject).text !== 'string') {
+        responsesContractError('RESPONSES_MALFORMED_RESPONSE')
+      }
+      if (((part as JsonObject).text as string).trim()) content = true
+    }
+  }
+  if (!content) responsesContractError('RESPONSES_EMPTY_RESPONSE')
+}
+
 export class OpenAIResponsesRealAdapter implements ModelAdapter {
   private readonly fetchImpl: FetchLike
   private readonly sleepImpl: (ms: number) => Promise<void>
@@ -723,6 +766,7 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
       sleepImpl: this.sleepImpl,
     })
     if (!response.ok) throw providerHttpError(response.data, response.status)
+    if (this.options.responsesControlledTools) validateControlledResponses(response.data, this.options.tools)
     if (this.options.responsesTextOnly) {
       const text = validateResponsesText(response.data)
       if (this.options.responsesOutputValidator) {

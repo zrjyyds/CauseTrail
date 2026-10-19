@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
-import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics.js'
+import { admitBudgetGrant, createEmptyBudgetAllocationLedger, sha256Canonical } from '../integration/supervisor-contract-v1/semantics.js'
 import { AgentRuntime } from '../runtime/agent-runtime.js'
-import { createBudgetOperationId } from '../runtime/budget/index.js'
+import { budgetGrantDigest, createBudgetOperationId, type BudgetGrant } from '../runtime/budget/index.js'
 import { assertRuntimeInvocationIdentityMatchesAgentContext } from '../runtime/context/index.js'
 import { OpenAIResponsesProvider } from '../runtime/provider/openai-responses-provider.js'
 import { ProviderError } from '../runtime/provider/provider-errors.js'
@@ -245,19 +245,21 @@ export class SupervisorPlanningService {
     return this.createPlanningOperation(rawInput, 'INITIAL_PLAN')
   }
 
-  async createRepairPlan(rawInput: SupervisorPlanningInput, rawContext: RepairPlanningContext): Promise<SupervisorPlanningResult> {
-    return this.createPlanningOperation(rawInput, 'REPAIR_REPLAN', rawContext)
+  async createRepairPlan(rawInput: SupervisorPlanningInput, rawContext: RepairPlanningContext,
+    allocation?: Readonly<{ budgetLineage: readonly BudgetGrant[] }>): Promise<SupervisorPlanningResult> {
+    return this.createPlanningOperation(rawInput, 'REPAIR_REPLAN', rawContext, allocation)
   }
 
   private async createPlanningOperation(rawInput: SupervisorPlanningInput,
-    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext): Promise<SupervisorPlanningResult> {
+    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext,
+    allocation?: Readonly<{ budgetLineage: readonly BudgetGrant[] }>): Promise<SupervisorPlanningResult> {
     const operationId = `${purpose === 'INITIAL_PLAN' ? 'initial' : 'repair'}-plan-${randomUUID()}`
     const emptyEvidence: SupervisorPlanningEvidence = freeze({ purpose, operationId,
       traceEventIds: [], reservationIds: [], validation: 'NOT_RUN' as const })
     if (this.busy) return freeze({ ok: false, stage: 'INPUT', code: 'PLANNING_ALREADY_IN_PROGRESS', evidence: emptyEvidence })
     this.busy = true
     try {
-      return await this.createPlanOnce(rawInput, operationId, purpose, rawContext)
+      return await this.createPlanOnce(rawInput, operationId, purpose, rawContext, allocation)
     } catch {
       // A damaged ledger or trace must not escape as an untyped planning success.
       return freeze({ ok: false, stage: 'RUNTIME', code: 'PLANNING_INFRASTRUCTURE_FAILED', evidence: emptyEvidence })
@@ -265,7 +267,9 @@ export class SupervisorPlanningService {
   }
 
   private async createPlanOnce(rawInput: SupervisorPlanningInput, operationId: string,
-    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext): Promise<SupervisorPlanningResult> {
+    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext,
+    allocation?: Readonly<{ budgetLineage: readonly BudgetGrant[] }>): Promise<SupervisorPlanningResult> {
+    const allocationLineage = allocation ? structuredClone(allocation.budgetLineage) : undefined
     const initialEvents = new Set(this.runtime.trace.read().map(event => event.event_id))
     const modelOperationId = createBudgetOperationId({ run_id: this.runtime.context.run.run_id,
       agent_id: this.runtime.context.identity.agent_id, kind: 'MODEL_REQUEST',
@@ -308,7 +312,24 @@ export class SupervisorPlanningService {
     } catch { return fail('INPUT', 'IDENTITY_MISMATCH') }
     if (!this.runtime.budget) return fail('INPUT', 'BUDGET_REQUIRED')
     const ledger = await this.runtime.budget.getLedgerSnapshot()
-    if (input.callBudget.grantId !== ledger.grant_id || input.callBudget.grantDigest !== ledger.grant_digest) {
+    if (allocationLineage) {
+      // Request charging remains on the original control ledger. Only the
+      // execution-allocation binding advances along the already admitted lineage.
+      const grants = allocationLineage
+      if (purpose !== 'REPAIR_REPLAN' || grants.length < 2
+        || budgetGrantDigest(grants[0]) !== ledger.grant_digest) return fail('INPUT', 'REPAIR_ALLOCATION_LINEAGE_INVALID')
+      let state = createEmptyBudgetAllocationLedger()
+      for (const grant of grants) {
+        const admission = admitBudgetGrant(state, grant)
+        if (admission.kind !== 'ACCEPTED' || grant.task_id !== input.identity.task_id
+          || grant.run_id !== input.identity.run_id) return fail('INPUT', 'REPAIR_ALLOCATION_LINEAGE_INVALID')
+        state = admission.state
+      }
+      const parent = grants.at(-1)!
+      if (input.callBudget.grantId !== parent.grant_id || input.callBudget.grantDigest !== budgetGrantDigest(parent)) {
+        return fail('INPUT', 'REPAIR_ALLOCATION_BINDING_MISMATCH')
+      }
+    } else if (input.callBudget.grantId !== ledger.grant_id || input.callBudget.grantDigest !== ledger.grant_digest) {
       return fail('INPUT', 'BUDGET_GRANT_MISMATCH')
     }
     if (new Set(input.authorizedResources.map(resource => resource.id)).size !== input.authorizedResources.length

@@ -15,6 +15,8 @@ import { mapProviderError, ProviderConfigurationError, ProviderError } from './p
 import { observeProviderRequest } from './provider-request-telemetry.js'
 
 export type OpenAIResponsesProviderOptions = Readonly<{
+  /** Explicit tool proposal binding; execution still requires a scoped Runtime and independent authorization. */
+  binding?: 'SUPERVISOR_TEXT_ONLY' | 'CONTROLLED_EXECUTION'
   credentialResolver?: ProviderCredentialResolver
   fetchImpl?: typeof fetch
   sleep?: (milliseconds: number) => Promise<void>
@@ -23,20 +25,26 @@ export type OpenAIResponsesProviderOptions = Readonly<{
   outputSchema?: ZodType
 }>
 
-/** Non-streaming, tool-free Supervisor binding over the existing Responses adapter. */
+/** Non-streaming Responses binding; Supervisor text-only is the default contract. */
 export class OpenAIResponsesProvider extends BaseModelProvider {
   private readonly legacy: LegacyModelAdapterProvider
+  private readonly controlledExecution: boolean
   private disposed = false
 
   constructor(configuration: ProviderConfiguration, options: OpenAIResponsesProviderOptions = {}) {
     super()
+    if (options.binding !== undefined && !['SUPERVISOR_TEXT_ONLY', 'CONTROLLED_EXECUTION'].includes(options.binding)) {
+      throw new ProviderConfigurationError('Unknown Responses binding')
+    }
+    this.controlledExecution = options.binding === 'CONTROLLED_EXECUTION'
     const normalized = createProviderConfiguration(configuration)
     const url = new URL(normalized.base_url)
     if (normalized.type !== 'openai-responses'
       || normalized.auth_reference !== 'env:MINICODE_SUPERVISOR_API_KEY'
       || url.username || url.password || url.search || url.hash
       || normalized.options?.stream || normalized.options?.response_format
-      || normalized.models.some(model => model.capabilities.tool_calling || model.capabilities.stream)) {
+      || normalized.models.some(model => (!this.controlledExecution && model.capabilities.tool_calling) || model.capabilities.stream)
+      || (this.controlledExecution && options.outputSchema !== undefined)) {
       throw new ProviderConfigurationError('Responses Supervisor requires its independent credential reference and text-only non-streaming configuration')
     }
     const resolver = options.credentialResolver ?? createEnvironmentCredentialResolver()
@@ -59,7 +67,8 @@ export class OpenAIResponsesProvider extends BaseModelProvider {
               maxOutputTokens: settings.max_output_tokens ?? 512, maxRetries: settings.max_retries ?? 0,
               stream: false, streamIncludeUsage: false, mcpServers: {}, sourcePath: 'runtime-responses-binding',
             },
-            tools, fetchImpl, sleep, responsesTextOnly: true,
+            tools, fetchImpl, sleep, responsesTextOnly: !this.controlledExecution,
+            responsesControlledTools: this.controlledExecution,
             ...(options.outputSchema === undefined ? {} : {
               responsesOutputValidator: (value: unknown) => options.outputSchema!.safeParse(value).success,
             }),
@@ -74,8 +83,8 @@ export class OpenAIResponsesProvider extends BaseModelProvider {
 
   async request(request: ProviderModelRequest): Promise<AgentStep> {
     if (this.disposed) throw new ProviderConfigurationError('Responses Provider is disposed')
-    if (request.tools.length || request.stream || request.options !== undefined
-      || request.messages.some(message => message.role === 'assistant_tool_call' || message.role === 'tool_result')) {
+    if ((!this.controlledExecution && request.tools.length) || request.stream || request.options !== undefined
+      || (!this.controlledExecution && request.messages.some(message => message.role === 'assistant_tool_call' || message.role === 'tool_result'))) {
       throw new RuntimeInvocationPreDispatchError(request.invocation_identity, 'Responses Supervisor only supports tool-free configured text requests')
     }
     try {
