@@ -39,6 +39,15 @@ const inputSchema = z.object({
 
 export type SupervisorPlanningInput = z.infer<typeof inputSchema>
 export { inputSchema as SupervisorPlanningInputSchema }
+export const RepairPlanningContextSchema = z.object({
+  taskId: text, runId: text, previousPlanDigest: digest,
+  previousPlanRevision: z.number().int().nonnegative(),
+  failedAttemptIds: z.array(text).min(1).max(128),
+  failureEvidenceDigests: z.array(digest).min(1).max(256),
+  traceEventIds: z.array(text).max(4096), remainingBudgetDigest: digest,
+  classification: z.enum(['CODING_TEST_FAILED', 'VALIDATOR_FAILED', 'SEMANTIC_REWORK', 'EXECUTION_EXCEPTION']),
+}).strict()
+export type RepairPlanningContext = z.infer<typeof RepairPlanningContextSchema>
 const bindingSchema = z.object({
   identity, baselineRevision: z.number().int().nonnegative(), baselineDigest: digest,
   authorityDigest: digest, grantId: text, grantDigest: digest,
@@ -86,7 +95,8 @@ export type PlanParseCause = 'MODEL_JSON_INVALID' | 'ENVELOPE_SCHEMA_INVALID' | 
 
 export type SupervisorPlanBinding = z.infer<typeof bindingSchema>
 /** Shared prompt construction lets a trusted host pin the complete request before admission. */
-export function supervisorPlanningMessages(input: SupervisorPlanningInput, binding: SupervisorPlanBinding): ChatMessage[] {
+export function supervisorPlanningMessages(input: SupervisorPlanningInput, binding: SupervisorPlanBinding,
+  repairContext?: RepairPlanningContext): ChatMessage[] {
   // This example applies only to the current ACK contract, never to arbitrary resource-free tasks.
   const ack = input.objective === 'Propose one text-only acknowledgement step; do not execute it'
     && input.requiredConstraints.length === 1
@@ -108,10 +118,13 @@ export function supervisorPlanningMessages(input: SupervisorPlanningInput, bindi
     modelSemanticRules,
     ...ackExample,
     modelEnvelopeSchema,
-  ].join('\n') }, { role: 'user', content: JSON.stringify({ purpose: 'INITIAL_PLAN', binding, task: input }) }]
+  ].join('\n') }, { role: 'user', content: JSON.stringify({ purpose: repairContext ? 'REPAIR_REPLAN' : 'INITIAL_PLAN',
+    binding, task: input, ...(repairContext ? { repairContext,
+      requiredPlanRevision: repairContext.previousPlanRevision + 1 } : {}) }) }]
 }
 export type SupervisorPlanningEvidence = Readonly<{
-  purpose: 'INITIAL_PLAN'
+  purpose: 'INITIAL_PLAN' | 'REPAIR_REPLAN'
+  repairContext?: RepairPlanningContext
   operationId: string
   traceEventIds: readonly string[]
   ledgerId?: string
@@ -134,31 +147,131 @@ function freeze<T>(value: T): T {
   return value
 }
 
+function planningBinding(input: SupervisorPlanningInput): SupervisorPlanBinding {
+  return freeze({ identity: input.identity, baselineRevision: input.baselineRevision,
+    baselineDigest: sha256Canonical({ objective: input.objective, constraints: input.requiredConstraints,
+      acceptance: input.acceptanceBaseline, revision: input.baselineRevision }),
+    authorityDigest: sha256Canonical({ tools: input.authorizedTools, resources: input.authorizedResources,
+      maxSteps: input.maxSteps, maxStepAttempts: input.maxStepAttempts }),
+    grantId: input.callBudget.grantId, grantDigest: input.callBudget.grantDigest })
+}
+
+function contextMatches(input: SupervisorPlanningInput, context: RepairPlanningContext): boolean {
+  return context.taskId === input.identity.task_id && context.runId === input.identity.run_id
+    && new Set(context.failedAttemptIds).size === context.failedAttemptIds.length
+}
+
+type ProposalRejection = { stage: 'VALIDATION' | 'BINDING'; code: string }
+function validateProposal(input: SupervisorPlanningInput, binding: SupervisorPlanBinding,
+  envelope: z.infer<typeof envelopeSchema>, plan: TaskPlan, repairContext?: RepairPlanningContext): ProposalRejection | undefined {
+  const errors = new PlanValidator({ registeredTools: input.authorizedTools, maxSteps: input.maxSteps }).validate(plan)
+  if (errors.length) return { stage: 'VALIDATION', code: errors[0].split(':')[0] }
+  if (sha256Canonical(envelope.binding) !== sha256Canonical(binding)
+    || envelope.plan.objective !== input.objective
+    || sha256Canonical(envelope.plan.constraints) !== sha256Canonical(input.requiredConstraints)
+    || sha256Canonical(envelope.plan.successCriteria) !== sha256Canonical(input.acceptanceBaseline)) {
+    return { stage: 'BINDING', code: 'BASELINE_BINDING_MISMATCH' }
+  }
+  if (repairContext && plan.revision !== repairContext.previousPlanRevision + 1) {
+    return { stage: 'BINDING', code: 'REPAIR_PLAN_REVISION_MISMATCH' }
+  }
+  if (envelope.plan.steps.some(step => step.maxAttempts > input.maxStepAttempts)) {
+    return { stage: 'BINDING', code: 'STEP_ATTEMPT_LIMIT_EXCEEDED' }
+  }
+  const claims = new Map(envelope.stepResources.map(claim => [claim.stepId, claim.resourceIds]))
+  const resources = new Map(input.authorizedResources.map(resource => [resource.id, resource.target]))
+  if (claims.size !== envelope.stepResources.length || claims.size !== envelope.plan.steps.length
+    || envelope.plan.steps.some(step => !claims.has(step.id))
+    || envelope.stepResources.some(claim => claim.resourceIds.some(id => !resources.has(id)))) {
+    return { stage: 'BINDING', code: 'RESOURCE_SCOPE_MISMATCH' }
+  }
+  for (const step of envelope.plan.steps) {
+    const targets = new Set(claims.get(step.id)!.map(id => resources.get(id)))
+    for (const item of step.successCriteria) {
+      if (resourceTargetCriterionTypes.includes(item.type)
+        && (!item.target || !targets.has(item.target))) return { stage: 'BINDING', code: 'RESOURCE_TARGET_MISMATCH' }
+    }
+  }
+}
+
+/** Trusted control's tool-free Mock proposal path uses the same strict parser and
+ * validation rules as Runtime planning. A proposal never authorizes execution. */
+export function validateRepairPlanProposal(rawInput: SupervisorPlanningInput, rawEnvelope: unknown,
+  rawContext: RepairPlanningContext): SupervisorPlanningResult {
+  const parsedInput = inputSchema.safeParse(rawInput), parsedContext = RepairPlanningContextSchema.safeParse(rawContext)
+  const repairContext = parsedContext.success ? freeze(structuredClone(parsedContext.data)) : undefined
+  let validation: SupervisorPlanningEvidence['validation'] = 'NOT_RUN'
+  const operationId = `repair-plan-proposal-${randomUUID()}`
+  const evidence = (): SupervisorPlanningEvidence => freeze({ purpose: 'REPAIR_REPLAN', operationId,
+    traceEventIds: [], reservationIds: [], validation, ...(repairContext ? { repairContext } : {}) })
+  const fail = (stage: Extract<SupervisorPlanningResult, { ok: false }>['stage'], code: string,
+    planParseCause?: PlanParseCause): SupervisorPlanningResult => freeze({ ok: false, stage, code,
+    ...(planParseCause ? { planParseCause } : {}), evidence: evidence() })
+  if (!parsedInput.success) return fail('INPUT', 'INVALID_PLANNING_INPUT')
+  if (!repairContext) return fail('INPUT', 'INVALID_REPAIR_CONTEXT')
+  const input = freeze(structuredClone(parsedInput.data))
+  if (!contextMatches(input, repairContext)) return fail('INPUT', 'REPAIR_CONTEXT_BINDING_MISMATCH')
+  if (new Set(input.authorizedResources.map(resource => resource.id)).size !== input.authorizedResources.length
+    || new Set(input.acceptanceBaseline.map(item => item.id)).size !== input.acceptanceBaseline.length) {
+    return fail('INPUT', 'DUPLICATE_CONTRACT_ID')
+  }
+  let json: unknown
+  try {
+    const serialized = typeof rawEnvelope === 'string' ? rawEnvelope : JSON.stringify(rawEnvelope)
+    if (typeof serialized !== 'string' || !serialized.trim()) return fail('PARSE', 'EMPTY_PLAN_RESPONSE')
+    if (Buffer.byteLength(serialized, 'utf8') > 128 * 1024) return fail('PARSE', 'PLAN_OUTPUT_TOO_LARGE')
+    json = JSON.parse(serialized)
+  } catch { return fail('PARSE', 'INVALID_PLAN_ENVELOPE', 'MODEL_JSON_INVALID') }
+  let envelope: z.infer<typeof envelopeSchema>, plan: TaskPlan
+  try { envelope = envelopeSchema.parse(json) }
+  catch { return fail('PARSE', 'INVALID_PLAN_ENVELOPE', 'ENVELOPE_SCHEMA_INVALID') }
+  try { plan = parsePlannerOutput(JSON.stringify(envelope.plan)).plan }
+  catch { return fail('PARSE', 'INVALID_PLAN_ENVELOPE', 'TASKPLAN_PARSE_INVALID') }
+  const binding = planningBinding(input)
+  validation = 'REJECTED'
+  const rejection = validateProposal(input, binding, envelope, plan, repairContext)
+  if (rejection) return fail(rejection.stage, rejection.code)
+  validation = 'PASSED'
+  return freeze({ ok: true, plan, binding, stepResources: envelope.stepResources,
+    semanticReview: 'PENDING_REVIEW', executionAuthorized: false, evidence: evidence() })
+}
+
 /** One tool-free Runtime turn. A validated proposal never grants execution authority. */
 export class SupervisorPlanningService {
   private busy = false
   constructor(private readonly runtime: AgentRuntime) {}
 
   async createPlan(rawInput: SupervisorPlanningInput): Promise<SupervisorPlanningResult> {
-    const operationId = `initial-plan-${randomUUID()}`
-    const emptyEvidence = freeze({ purpose: 'INITIAL_PLAN' as const, operationId,
+    return this.createPlanningOperation(rawInput, 'INITIAL_PLAN')
+  }
+
+  async createRepairPlan(rawInput: SupervisorPlanningInput, rawContext: RepairPlanningContext): Promise<SupervisorPlanningResult> {
+    return this.createPlanningOperation(rawInput, 'REPAIR_REPLAN', rawContext)
+  }
+
+  private async createPlanningOperation(rawInput: SupervisorPlanningInput,
+    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext): Promise<SupervisorPlanningResult> {
+    const operationId = `${purpose === 'INITIAL_PLAN' ? 'initial' : 'repair'}-plan-${randomUUID()}`
+    const emptyEvidence: SupervisorPlanningEvidence = freeze({ purpose, operationId,
       traceEventIds: [], reservationIds: [], validation: 'NOT_RUN' as const })
     if (this.busy) return freeze({ ok: false, stage: 'INPUT', code: 'PLANNING_ALREADY_IN_PROGRESS', evidence: emptyEvidence })
     this.busy = true
     try {
-      return await this.createPlanOnce(rawInput, operationId)
+      return await this.createPlanOnce(rawInput, operationId, purpose, rawContext)
     } catch {
       // A damaged ledger or trace must not escape as an untyped planning success.
       return freeze({ ok: false, stage: 'RUNTIME', code: 'PLANNING_INFRASTRUCTURE_FAILED', evidence: emptyEvidence })
     } finally { this.busy = false }
   }
 
-  private async createPlanOnce(rawInput: SupervisorPlanningInput, operationId: string): Promise<SupervisorPlanningResult> {
+  private async createPlanOnce(rawInput: SupervisorPlanningInput, operationId: string,
+    purpose: SupervisorPlanningEvidence['purpose'], rawContext?: RepairPlanningContext): Promise<SupervisorPlanningResult> {
     const initialEvents = new Set(this.runtime.trace.read().map(event => event.event_id))
     const modelOperationId = createBudgetOperationId({ run_id: this.runtime.context.run.run_id,
       agent_id: this.runtime.context.identity.agent_id, kind: 'MODEL_REQUEST',
       parent_operation_id: operationId, sequence: 1 })
     let validation: SupervisorPlanningEvidence['validation'] = 'NOT_RUN'
+    let repairContext: RepairPlanningContext | undefined
     const validationId = `validation-${operationId}`
     const emitValidation = async (event_type: 'VALIDATION_STARTED' | 'VALIDATION_COMPLETED', status: 'STARTED' | 'FAILED' | 'SUCCEEDED') => {
       await this.runtime.trace.append({ event_type, status, actor: this.runtime.context.identity,
@@ -166,7 +279,8 @@ export class SupervisorPlanningService {
     }
     const evidence = async (): Promise<SupervisorPlanningEvidence> => {
       const ledger = await this.runtime.budget?.getLedgerSnapshot()
-      return freeze({ purpose: 'INITIAL_PLAN', operationId,
+      return freeze({ purpose, operationId,
+        ...(repairContext ? { repairContext } : {}),
         traceEventIds: this.runtime.trace.read().filter(event => !initialEvents.has(event.event_id)
           && event.agent_id === this.runtime.context.identity.agent_id).map(event => event.event_id),
         ledgerId: ledger?.ledger_id,
@@ -182,6 +296,12 @@ export class SupervisorPlanningService {
     if (!parsedInput.success) return fail('INPUT', 'INVALID_PLANNING_INPUT')
     // Snapshot before any await: caller mutation must not change the pinned contract.
     const input = freeze(structuredClone(parsedInput.data))
+    if (purpose === 'REPAIR_REPLAN') {
+      const parsedContext = RepairPlanningContextSchema.safeParse(rawContext)
+      if (!parsedContext.success) return fail('INPUT', 'INVALID_REPAIR_CONTEXT')
+      repairContext = freeze(structuredClone(parsedContext.data))
+      if (!contextMatches(input, repairContext)) return fail('INPUT', 'REPAIR_CONTEXT_BINDING_MISMATCH')
+    }
     if (this.runtime.context.identity.agent_role !== 'supervisor') return fail('INPUT', 'SUPERVISOR_ROLE_REQUIRED')
     try {
       assertRuntimeInvocationIdentityMatchesAgentContext(input.identity, this.runtime.context)
@@ -195,13 +315,7 @@ export class SupervisorPlanningService {
       || new Set(input.acceptanceBaseline.map(item => item.id)).size !== input.acceptanceBaseline.length) {
       return fail('INPUT', 'DUPLICATE_CONTRACT_ID')
     }
-    const binding: SupervisorPlanBinding = freeze({ identity: input.identity,
-      baselineRevision: input.baselineRevision,
-      baselineDigest: sha256Canonical({ objective: input.objective, constraints: input.requiredConstraints,
-        acceptance: input.acceptanceBaseline, revision: input.baselineRevision }),
-      authorityDigest: sha256Canonical({ tools: input.authorizedTools, resources: input.authorizedResources,
-        maxSteps: input.maxSteps, maxStepAttempts: input.maxStepAttempts }),
-      grantId: ledger.grant_id, grantDigest: ledger.grant_digest })
+    const binding = planningBinding(input)
     try {
       const router = this.runtime.router
       if (!router) return fail('ROUTING', 'ROUTER_NOT_CONFIGURED')
@@ -218,7 +332,7 @@ export class SupervisorPlanningService {
     let rawText: string
     try {
       const messages = await this.runtime.runRoutedTurn({ tools, cwd: '.', maxSteps: 1,
-        messages: supervisorPlanningMessages(input, binding),
+        messages: supervisorPlanningMessages(input, binding, repairContext),
       }, { operation_id: operationId })
       const final = messages.at(-1)
       if (!final || final.role !== 'assistant') return fail('RUNTIME', 'FINAL_TEXT_REQUIRED')
@@ -248,33 +362,8 @@ export class SupervisorPlanningService {
     } catch { return fail('PARSE', 'INVALID_PLAN_ENVELOPE', 'TASKPLAN_PARSE_INVALID') }
     validation = 'REJECTED'
     await emitValidation('VALIDATION_STARTED', 'STARTED')
-    const validator = new PlanValidator({ registeredTools: input.authorizedTools, maxSteps: input.maxSteps })
-    const errors = validator.validate(plan)
-    if (errors.length) return fail('VALIDATION', errors[0].split(':')[0])
-    if (sha256Canonical(envelope.binding) !== sha256Canonical(binding)
-      || envelope.plan.objective !== input.objective
-      || sha256Canonical(envelope.plan.constraints) !== sha256Canonical(input.requiredConstraints)
-      || sha256Canonical(envelope.plan.successCriteria) !== sha256Canonical(input.acceptanceBaseline)) {
-      return fail('BINDING', 'BASELINE_BINDING_MISMATCH')
-    }
-    if (envelope.plan.steps.some(step => step.maxAttempts > input.maxStepAttempts)) {
-      return fail('BINDING', 'STEP_ATTEMPT_LIMIT_EXCEEDED')
-    }
-    const claims = new Map(envelope.stepResources.map(claim => [claim.stepId, claim.resourceIds]))
-    const resources = new Map(input.authorizedResources.map(resource => [resource.id, resource.target]))
-    if (claims.size !== envelope.stepResources.length || claims.size !== envelope.plan.steps.length
-      || envelope.plan.steps.some(step => !claims.has(step.id))
-      || envelope.stepResources.some(claim => claim.resourceIds.some(id => !resources.has(id)))) {
-      return fail('BINDING', 'RESOURCE_SCOPE_MISMATCH')
-    }
-    // File criteria use exact approved targets. Free-form prose still requires semantic review.
-    for (const step of envelope.plan.steps) {
-      const targets = new Set(claims.get(step.id)!.map(id => resources.get(id)))
-      for (const item of step.successCriteria) {
-        if (resourceTargetCriterionTypes.includes(item.type)
-          && (!item.target || !targets.has(item.target))) return fail('BINDING', 'RESOURCE_TARGET_MISMATCH')
-      }
-    }
+    const rejection = validateProposal(input, binding, envelope, plan, repairContext)
+    if (rejection) return fail(rejection.stage, rejection.code)
     validation = 'PASSED'
     await emitValidation('VALIDATION_COMPLETED', 'SUCCEEDED')
     return freeze({ ok: true, plan, binding, stepResources: envelope.stepResources,

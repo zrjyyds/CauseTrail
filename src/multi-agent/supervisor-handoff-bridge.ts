@@ -17,6 +17,7 @@ import { parsePlannerOutput } from './planner-output-parser.js'
 import { PlanValidator } from './plan-validator.js'
 import {
   SupervisorPlanEnvelopeSchema, SupervisorPlanningInputSchema,
+  RepairPlanningContextSchema, type RepairPlanningContext,
   type SupervisorPlanningInput, type SupervisorPlanningResult, type SupervisorPlanBinding,
 } from './supervisor-planning-service.js'
 import { captureTrustedAuthorization, AuthorizationConsistencyError, type TrustedAuthorizationLookup } from './trusted-authorization-lookup.js'
@@ -68,6 +69,8 @@ export type SupervisorHandoffBridgeOptions = Readonly<{
   mandatoryCheckpoints: readonly string[]
   checkpointReviewPolicy?: readonly CheckpointReviewPolicy[]
   workflow?: WorkflowCheckpointPolicy
+  /** Trusted failure lineage supplied by the control owner for a repair revision. */
+  repairContext?: RepairPlanningContext
   baseTools: ToolRegistry
   registry: ExecutionDomainRegistry
   lookupApproval: TrustedExecutionApprovalLookup
@@ -135,6 +138,9 @@ export class SupervisorHandoffBridge {
       mandatoryCheckpoints: Object.freeze([...options.mandatoryCheckpoints]),
       checkpointReviewPolicy: freeze(structuredClone(options.checkpointReviewPolicy ?? [])),
       ...(options.workflow === undefined ? {} : { workflow: freeze(structuredClone(options.workflow)) }),
+      ...(options.repairContext === undefined ? {} : {
+        repairContext: freeze(RepairPlanningContextSchema.parse(structuredClone(options.repairContext))),
+      }),
     })
   }
 
@@ -194,6 +200,15 @@ export class SupervisorHandoffBridge {
       const b = c.baseline
       if (!result.ok || result.executionAuthorized !== false || result.semanticReview !== 'PENDING_REVIEW') {
         reject('PLAN', 'VALIDATED_UNAUTHORIZED_PROPOSAL_REQUIRED')
+      }
+      const repair = c.repairContext
+      if (repair !== undefined || result.evidence.purpose === 'REPAIR_REPLAN' || result.evidence.repairContext !== undefined) {
+        if (!repair || result.evidence.purpose !== 'REPAIR_REPLAN' || result.evidence.validation !== 'PASSED'
+          || !result.evidence.repairContext
+          || sha256Canonical(RepairPlanningContextSchema.parse(result.evidence.repairContext)) !== sha256Canonical(repair)
+          || repair.taskId !== b.identity.task_id || repair.runId !== b.identity.run_id) {
+          reject('PLAN', 'REPAIR_CONTEXT_BINDING_MISMATCH')
+        }
       }
       const envelope = SupervisorPlanEnvelopeSchema.parse(structuredClone({
         binding: result.binding, plan: result.plan, stepResources: result.stepResources,
@@ -255,6 +270,11 @@ export class SupervisorHandoffBridge {
       const previousPlanRevision = previous?.inputs.find(input => input.name === 'plan-revision')?.value
       if (previous && (previousPlanRevision === undefined || !Number.isInteger(Number(previousPlanRevision))
         || plan.revision <= Number(previousPlanRevision))) reject('AUTHORITY', 'PLAN_REVISION_NOT_ADVANCED')
+      if (repair && (!previous || previous.inputs.find(input => input.name === 'task-plan')?.ref !== `plan-${repair.previousPlanDigest}`
+        || Number(previousPlanRevision) !== repair.previousPlanRevision
+        || plan.revision !== repair.previousPlanRevision + 1)) {
+        reject('AUTHORITY', 'REPAIR_HANDOFF_LINEAGE_MISMATCH')
+      }
       const planDigest = sha256Canonical(plan)
       const handoff = createHandoffContract({
         schema_version: 'minicode-execution-domain/v1', handoff_id: assignment.handoffId,
@@ -273,6 +293,7 @@ export class SupervisorHandoffBridge {
         context_refs: [`baseline-${envelope.binding.baselineDigest}`, `authority-${envelope.binding.authorityDigest}`,
           `checkpoint-review-${sha256Canonical(c.checkpointReviewPolicy ?? [])}`,
           `executor-budget-${budgetGrantDigest(c.executorBudgetGrant)}`,
+          ...(repair === undefined ? [] : [`repair-lineage-${sha256Canonical(repair)}`]),
           ...(c.workflow === undefined ? [] : [`workflow-checkpoints-${sha256Canonical(c.workflow)}`])],
         dependency_refs: [],
         ...(previous ? { previous_contract_digest: previous.contract_digest,
@@ -362,6 +383,33 @@ export class SupervisorHandoffBridge {
    * captured generation, so multiple authorities can all prepare before final checks. */
   createExecutionAuthorizationGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain): ExecutionAuthorizationGuard {
     return this.createAuthorizationGuard(candidate, approvalRef, domain, false)
+  }
+
+  /** Retains the failed revision's approval across admission of its successor.
+   * This is an origin-approval check, never an execution permit for the old domain. */
+  createRepairRevisionApprovalGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain):
+    Readonly<{ prepareCurrent(): void; assertCurrent(): void }> {
+    if (!this.issued.has(candidate) || this.control.registry.getByHandoffId(candidate.handoff.handoff_id) !== domain
+      || domain.handoff.contract_digest !== candidate.handoff.contract_digest
+      || !['FAILED', 'BLOCKED'].includes(domain.status)) reject('ADMISSION', 'REPAIR_FAILED_ORIGIN_REQUIRED')
+    const lease = this.captureApproval(candidate, approvalRef)
+    let preparedNow = NaN
+    const prepareCurrent = () => {
+      preparedNow = NaN
+      lease.prepareCurrent()
+      preparedNow = (this.control.clock ?? (() => new Date()))().getTime()
+    }
+    const assertCurrent = () => {
+      lease.assertCurrent()
+      this.validateApproval(candidate, approvalRef, lease.value, preparedNow)
+      this.assertAuthority(preparedNow)
+      if (this.control.registry.getByHandoffId(candidate.handoff.handoff_id) !== domain
+        || domain.handoff.contract_digest !== candidate.handoff.contract_digest
+        || !['FAILED', 'BLOCKED'].includes(domain.status)) reject('ADMISSION', 'REPAIR_FAILED_ORIGIN_REQUIRED')
+    }
+    prepareCurrent()
+    assertCurrent()
+    return Object.freeze({ prepareCurrent, assertCurrent })
   }
 
   private createAuthorizationGuard(candidate: CandidateHandoff, approvalRef: string, domain: ExecutionDomain,

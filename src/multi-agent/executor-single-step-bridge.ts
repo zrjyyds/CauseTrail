@@ -102,6 +102,8 @@ type WorkflowState = {
 }
 const workflows = new WeakMap<ExecutionDomain, WorkflowState>()
 const completionOwners = new WeakMap<TrustedStepCompletion, { state: WorkflowState; result: SingleStepResult }>()
+const codingAuthorityIdentities = new WeakMap<CodingEvidenceIntegration['authority'], object>()
+export type TrustedCodingContract = Readonly<{ policy: CodingEvidenceIntegration['policy']; authorityIdentity: object }>
 class WorkflowRejection extends Error {}
 function requireWorkflow(condition: unknown, code: string): asserts condition {
   if (!condition) throw new WorkflowRejection(code)
@@ -134,6 +136,7 @@ export function summarizeToolExecutionFacts(tools: SingleStepEvidence['tools']) 
 
 /** Executes only one caller-selected ready step; never traverses the rest of the plan. */
 export class ExecutorSingleStepBridge {
+  private readonly codingContract?: TrustedCodingContract
   constructor(private readonly authorization: SupervisorHandoffBridge, private readonly router: ModelRouter,
     private readonly limits: Readonly<{ maxModelRounds: number; maxToolCalls: number }> = { maxModelRounds: 2, maxToolCalls: 1 },
     private readonly coding?: CodingEvidenceIntegration) {
@@ -143,8 +146,17 @@ export class ExecutorSingleStepBridge {
     if (coding) {
       if (!isCodingEvidenceAuthority(coding.authority)) throw new TypeError('Trusted coding evidence authority required')
       this.coding = Object.freeze({ authority: coding.authority, policy: frozen(structuredClone(coding.policy)) })
+      let authorityIdentity = codingAuthorityIdentities.get(coding.authority)
+      if (!authorityIdentity) {
+        authorityIdentity = Object.freeze({})
+        codingAuthorityIdentities.set(coding.authority, authorityIdentity)
+      }
+      this.codingContract = Object.freeze({ policy: this.coding.policy, authorityIdentity })
     }
   }
+
+  /** Control-side projection; exposes neither the issuer capability nor model-provided identity. */
+  getTrustedCodingContract(): TrustedCodingContract | undefined { return this.codingContract }
 
   private workflow(request: WorkflowExecutionRequest, historical = false): WorkflowState | undefined {
     if (!this.authorization.getApprovedWorkflow(request.candidate)) return undefined
