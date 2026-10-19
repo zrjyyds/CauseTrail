@@ -12,11 +12,12 @@ import {
 } from '../runtime/execution-domain/index.js'
 import { FileResourceScope } from '../runtime/permission/file-resource-scope.js'
 import { ScopedToolRegistry, createPermissionContext, createScopedModelSession } from '../runtime/permission/index.js'
+import type { ToolExecutionFact, ToolExecutionObservation } from '../runtime/permission/scoped-tool-registry.js'
 import type { ModelRouter } from '../runtime/provider/model-router.js'
 import { assertRuntimeIdentifier } from '../runtime/identity.js'
 import { ToolRegistry, type ToolResult } from '../tool.js'
 import type { AgentStep, ProviderRequestTelemetry } from '../types.js'
-import { SupervisorHandoffBridge, type CandidateHandoff } from './supervisor-handoff-bridge.js'
+import { SupervisorHandoffBridge, type CandidateHandoff, type ExecutionAuthorizationGuard } from './supervisor-handoff-bridge.js'
 
 // Control-side provenance: model-shaped copies cannot expose a runtime Checkpoint.
 const issuedCheckpoints = new WeakMap<SingleStepResult, Readonly<{ domain: ExecutionDomain; checkpoints: ReadonlyMap<string, CheckpointRuntime> }>>()
@@ -34,23 +35,41 @@ export type SingleStepRequest = Readonly<{
   executorId: string
   budgetGrantId: string
   budgetGrantDigest: string
+  dependencyCompletions?: readonly TrustedStepCompletion[]
+}>
+export type WorkflowExecutionRequest = Omit<SingleStepRequest, 'stepId' | 'attemptId' | 'dependencyCompletions'>
+export type TrustedStepCompletion = Readonly<{
+  completionId: string; taskId: string; runId: string; planDigest: string; planRevision: number
+  stepId: string; attemptId: string; domainAttemptId: string; handoffDigest: string
+  approvalRef: string; evidenceDigest: string; evidenceRefIds: readonly string[]
+  validationId: string; validationDigest: string; decisionId: string; checkpointId: string
+  sequence: number; status: 'completed'
 }>
 export type SingleStepEvidence = Readonly<{
   taskId: string; runId: string; executorId: string; domainAttemptId: string
   attemptId: string; stepId: string; planDigest: string; planRevision: number
   handoffDigest: string; handoffRevision: number
-  tools: readonly Readonly<{ callId: string; name: string; ok: boolean; output: string; outputDigest: string }>[]
+  tools: readonly Readonly<{ callId: string; name: string; ok: boolean; output: string; outputDigest: string;
+    executionFact: ToolExecutionFact; executionOutcome: ToolExecutionObservation['outcome'] }>[]
   traceEventIds: readonly string[]
   requests: readonly ProviderRequestTelemetry[]
   ledgerId: string; reservationIds: readonly string[]
   budgetReservations: readonly BudgetReservationRecord[]
   evidenceDigest: string
+  validationScope?: 'STEP_LOCAL' | 'TASK_FINAL'
+  dependencyCompletionIds?: readonly string[]
+  completionDigests?: readonly string[]
+  captureStatus?: 'PARTIAL'
 }>
 export type SingleStepResult = Readonly<{
   ok: boolean
   code: string
   runtimeCompleted: boolean
+  /** Confirmation that at least one original tool body entered; false alone is
+   * not proof of nonexecution. Consult executionFact and executionOutcome. */
   stepExecuted: boolean
+  executionFact: ToolExecutionFact
+  executionOutcome: ToolExecutionObservation['outcome']
   evidenceComplete: boolean
   deterministicValidation: 'PASS' | 'FAIL' | 'INCONCLUSIVE' | 'NOT_RUN'
   supervisorApproval: 'NOT_PERFORMED'
@@ -64,13 +83,40 @@ type Attempt = Readonly<{
 }>
 // Shared across bridge instances for the same live domain, not a durable exactly-once ledger.
 const attempts = new WeakMap<ExecutionDomain, Attempt>()
+type WorkflowState = {
+  authorization: SupervisorHandoffBridge; candidate: CandidateHandoff; approvalRef: string
+  guard: ExecutionAuthorizationGuard; attempts: Map<string, Attempt>
+  completions: Map<string, TrustedStepCompletion>; final?: Promise<SingleStepResult>
+}
+const workflows = new WeakMap<ExecutionDomain, WorkflowState>()
+const completionOwners = new WeakMap<TrustedStepCompletion, { state: WorkflowState; result: SingleStepResult }>()
+class WorkflowRejection extends Error {}
+function requireWorkflow(condition: unknown, code: string): asserts condition {
+  if (!condition) throw new WorkflowRejection(code)
+}
 function frozen<T>(value: T): T {
   if (value && typeof value === 'object') { Object.values(value).forEach(frozen); Object.freeze(value) }
   return value
 }
 function rejected(code: string): SingleStepResult {
   return frozen({ ok: false, code, runtimeCompleted: false, stepExecuted: false, evidenceComplete: false,
+    executionFact: 'NOT_EXECUTED', executionOutcome: 'NOT_STARTED',
     deterministicValidation: 'NOT_RUN', supervisorApproval: 'NOT_PERFORMED', checkpointApproved: false, checkpoints: [] })
+}
+
+type ObservedTool = { -readonly [K in keyof SingleStepEvidence['tools'][number]]: SingleStepEvidence['tools'][number][K] }
+type AttemptProgress = {
+  observed: ObservedTool[]; responses: ProviderRequestTelemetry[]; evidence?: SingleStepEvidence
+  initialEvents?: Set<string>; initialLedger?: Awaited<ReturnType<ExecutionDomain['budget']['getLedgerSnapshot']>>
+  workflow?: boolean; runtimeCompleted?: boolean
+}
+export function summarizeToolExecutionFacts(tools: SingleStepEvidence['tools']) {
+  const stepExecuted = tools.some(tool => tool.executionFact === 'EXECUTED')
+  const executionFact: ToolExecutionFact = tools.some(tool => tool.executionFact === 'UNKNOWN') ? 'UNKNOWN'
+    : stepExecuted ? 'EXECUTED' : 'NOT_EXECUTED'
+  const executionOutcome: ToolExecutionObservation['outcome'] = tools.some(tool => tool.executionOutcome === 'UNKNOWN') ? 'UNKNOWN'
+    : stepExecuted ? 'RETURNED' : 'NOT_STARTED'
+  return { stepExecuted, executionFact, executionOutcome }
 }
 
 /** Executes only one caller-selected ready step; never traverses the rest of the plan. */
@@ -82,11 +128,113 @@ export class ExecutorSingleStepBridge {
     this.limits = Object.freeze({ ...limits })
   }
 
-  async execute(raw: SingleStepRequest): Promise<SingleStepResult> {
+  private workflow(request: WorkflowExecutionRequest): WorkflowState | undefined {
+    if (!this.authorization.getApprovedWorkflow(request.candidate)) return undefined
+    let state = workflows.get(request.domain)
+    if (!state) {
+      requireWorkflow(!attempts.has(request.domain), 'DOMAIN_STEP_ATTEMPT_CONFLICT')
+      state = { authorization: this.authorization, candidate: request.candidate, approvalRef: request.approvalRef,
+        guard: this.authorization.createExecutionAuthorizationGuard(request.candidate, request.approvalRef, request.domain),
+        attempts: new Map(), completions: new Map() }
+      workflows.set(request.domain, state)
+    }
+    requireWorkflow(state.authorization === this.authorization && state.candidate === request.candidate
+      && state.approvalRef === request.approvalRef, 'WORKFLOW_CONTEXT_CONFLICT')
+    state.guard.prepareCurrent()
+    state.guard()
+    return state
+  }
+
+  private dependencies(request: SingleStepRequest, state: WorkflowState): void {
+    const step = request.candidate.plan.steps.find(item => item.id === request.stepId)!
+    const supplied = request.dependencyCompletions ?? []
+    requireWorkflow(supplied.length === step.dependsOn.length, 'DEPENDENCY_COMPLETION_NOT_PROVEN')
+    for (const [index, id] of step.dependsOn.entries()) {
+      const record = supplied[index]
+      requireWorkflow(record && record.stepId === id && state.completions.get(id) === record
+        && completionOwners.get(record)?.state === state, 'DEPENDENCY_COMPLETION_NOT_PROVEN')
+      const owner = completionOwners.get(record)!
+      const checkpoint = getSingleStepCheckpoint(owner.result, request.domain, record.checkpointId)
+      requireWorkflow(checkpoint?.status === 'APPROVED' && checkpoint.currentValidationResult?.result_digest === record.validationDigest
+        && checkpoint.decision?.decision_id === record.decisionId, 'DEPENDENCY_COMPLETION_NOT_CURRENT')
+    }
+  }
+
+  /** Records a fact only after the existing Validator and independently owned
+   * Checkpoint decision have completed. JSON copies never carry this provenance. */
+  async recordWorkflowCompletion(raw: SingleStepRequest, result: SingleStepResult): Promise<TrustedStepCompletion> {
+    const request = Object.freeze({ ...raw,
+      dependencyCompletions: Object.freeze([...(raw.dependencyCompletions ?? [])]) })
+    const state = this.workflow(request)
+    requireWorkflow(state, 'APPROVED_WORKFLOW_REQUIRED')
+    const attempt = state.attempts.get(request.stepId)
+    requireWorkflow(attempt && await attempt.promise === result, 'WORKFLOW_RESULT_NOT_ISSUED')
+    this.workflow(request)
+    const evidence = result.evidence
+    requireWorkflow(result.ok && result.executionFact === 'EXECUTED' && result.executionOutcome === 'RETURNED'
+      && result.stepExecuted && result.runtimeCompleted && result.evidenceComplete && result.deterministicValidation === 'PASS'
+      && evidence?.validationScope === 'STEP_LOCAL' && evidence.stepId === request.stepId
+      && evidence.attemptId === request.attemptId, 'WORKFLOW_STEP_NOT_VERIFIED')
+    const checkpointId = this.authorization.getApprovedWorkflow(request.candidate)!.stepCheckpoints[request.stepId]
+    const checkpoint = getSingleStepCheckpoint(result, request.domain, checkpointId)
+    requireWorkflow(checkpoint?.status === 'APPROVED' && !checkpoint.barrier.active
+      && checkpoint.currentValidationResult?.status === 'PASS' && checkpoint.decision?.decision === 'APPROVE_CONTINUE',
+    'WORKFLOW_CHECKPOINT_NOT_APPROVED')
+    const existing = state.completions.get(request.stepId)
+    if (existing) return existing
+    this.dependencies(request, state)
+    const core = { taskId: evidence.taskId, runId: evidence.runId, planDigest: evidence.planDigest,
+      planRevision: evidence.planRevision, stepId: evidence.stepId, attemptId: evidence.attemptId,
+      domainAttemptId: evidence.domainAttemptId, handoffDigest: evidence.handoffDigest, approvalRef: request.approvalRef,
+      evidenceDigest: evidence.evidenceDigest, evidenceRefIds: checkpoint.evidence.map(ref => ref.evidence_id),
+      validationId: checkpoint.currentValidationResult.validation_id, validationDigest: checkpoint.currentValidationResult.result_digest,
+      decisionId: checkpoint.decision.decision_id, checkpointId, sequence: state.completions.size + 1, status: 'completed' as const }
+    state.guard.prepareCurrent()
+    state.guard()
+    const record = frozen({ ...core, completionId: `completion-${sha256Canonical(core)}` })
+    completionOwners.set(record, { state, result })
+    state.completions.set(request.stepId, record)
+    return record
+  }
+
+  async validateWorkflowFinal(raw: WorkflowExecutionRequest, rawCompletions: readonly TrustedStepCompletion[]): Promise<SingleStepResult> {
     const request = Object.freeze({ ...raw })
+    const completions = Object.freeze([...rawCompletions])
     try {
-      const authorized = await this.authorization.validateExecutionAdmission(request.candidate, request.approvalRef, request.domain)
-      if (!authorized.ok && authorized.code !== 'EXECUTION_DOMAIN_TERMINATED') return rejected(authorized.code)
+      const state = this.workflow(request)
+      requireWorkflow(state, 'APPROVED_WORKFLOW_REQUIRED')
+      requireWorkflow(completions.length === request.candidate.plan.steps.length && state.completions.size === completions.length
+        && new Set(completions.map(record => record.stepId)).size === completions.length
+        && completions.every(record => state.completions.get(record.stepId) === record
+          && completionOwners.get(record)?.state === state), 'WORKFLOW_COMPLETIONS_INCOMPLETE')
+      if (!state.final) state.final = Promise.resolve().then(() => this.runWorkflowFinal(request, completions))
+      return state.final
+    } catch (error) { return rejected(error instanceof WorkflowRejection ? error.message : 'WORKFLOW_FINAL_REJECTED') }
+  }
+
+  private async runWorkflowFinal(request: WorkflowExecutionRequest, completions: readonly TrustedStepCompletion[]): Promise<SingleStepResult> {
+    const state = this.workflow(request)!
+    const ordered = [...completions].sort((a, b) => a.sequence - b.sequence)
+    const sources = ordered.map(record => completionOwners.get(record)!.result.evidence!)
+    const last = sources.at(-1)!
+    const { evidenceDigest: _digest, ...lastCore } = last
+    const core = { ...lastCore, attemptId: `workflow-final-${sha256Canonical(ordered).slice(0, 32)}`,
+      validationScope: 'TASK_FINAL' as const, completionDigests: ordered.map(record => sha256Canonical(record)),
+      tools: sources.flatMap(evidence => evidence.tools), requests: sources.flatMap(evidence => evidence.requests),
+      traceEventIds: [...new Set(sources.flatMap(evidence => evidence.traceEventIds))],
+      reservationIds: [...new Set(sources.flatMap(evidence => evidence.reservationIds))],
+      budgetReservations: sources.flatMap(evidence => evidence.budgetReservations) }
+    const evidence = frozen({ ...core, evidenceDigest: sha256Canonical(core) })
+    state.guard.prepareCurrent()
+    state.guard()
+    return this.validateEvidence({ ...request, stepId: last.stepId, attemptId: core.attemptId }, evidence,
+      true, !request.domain.trace.health().incomplete, 'STEP_EXECUTED', 'TASK_FINAL')
+  }
+
+  async execute(raw: SingleStepRequest): Promise<SingleStepResult> {
+    const request = Object.freeze({ ...raw,
+      ...(raw.dependencyCompletions ? { dependencyCompletions: Object.freeze([...raw.dependencyCompletions]) } : {}) })
+    try {
       const { domain, candidate } = request
       assertRuntimeIdentifier('attemptId', request.attemptId)
       if (request.executorId !== domain.context.identity.agent_id
@@ -94,6 +242,7 @@ export class ExecutorSingleStepBridge {
         || request.budgetGrantDigest !== budgetGrantDigest(domain.budget.grant)) return rejected('EXECUTOR_CONTEXT_MISMATCH')
       const step = candidate.plan.steps.find(item => item.id === request.stepId)
       if (!step) return rejected('STEP_NOT_IN_APPROVED_PLAN')
+      const workflowPolicy = this.authorization.getApprovedWorkflow(candidate)
       const fingerprint = sha256Canonical({ attemptId: request.attemptId, stepId: step.id,
         approvalRef: request.approvalRef, executorId: request.executorId,
         budgetGrantId: request.budgetGrantId, budgetGrantDigest: request.budgetGrantDigest,
@@ -101,22 +250,40 @@ export class ExecutorSingleStepBridge {
         taskId: domain.context.run.task_id, runId: domain.context.run.run_id,
         handoff: candidate.handoff.contract_digest, handoffRevision: candidate.handoff.handoff_revision,
         plan: candidate.planDigest, planRevision: candidate.planRevision,
-        maxModelRounds: this.limits.maxModelRounds, maxToolCalls: this.limits.maxToolCalls })
-      const replay = (attempt: Attempt) => {
+        maxModelRounds: this.limits.maxModelRounds, maxToolCalls: this.limits.maxToolCalls,
+        ...(workflowPolicy ? { dependencies: request.dependencyCompletions ?? [] } : {}) })
+      const replay = (attempt: Attempt, state?: WorkflowState) => {
         if (attempt.authorization !== this.authorization || attempt.candidate !== candidate
           || attempt.fingerprint !== fingerprint) return rejected('DOMAIN_STEP_ATTEMPT_CONFLICT')
+        if (state) {
+          requireWorkflow(state.authorization === this.authorization && state.candidate === candidate
+            && state.approvalRef === request.approvalRef, 'WORKFLOW_CONTEXT_CONFLICT')
+          this.dependencies(request, state)
+          state.guard.assertResultCurrent()
+          return attempt.promise
+        }
         const current = this.authorization.validateExecutionAdmissionCurrent(candidate, request.approvalRef, domain)
         return current.ok || current.code === 'EXECUTION_DOMAIN_TERMINATED' ? attempt.promise : rejected(current.code)
       }
-      const previous = attempts.get(domain)
+      // Exact workflow readback uses the original lease and immutable result. It
+      // must precede preparation callbacks and execution-only terminal checks.
+      const existingWorkflow = workflows.get(domain)
+      const existingAttempt = existingWorkflow?.attempts.get(step.id)
+      if (existingAttempt) return replay(existingAttempt, existingWorkflow)
+      const authorized = await this.authorization.validateExecutionAdmission(candidate, request.approvalRef, domain)
+      if (!authorized.ok && authorized.code !== 'EXECUTION_DOMAIN_TERMINATED') return rejected(authorized.code)
+      const workflow = this.workflow(request)
+      if (workflow) this.dependencies(request, workflow)
+      const previous = workflow ? workflow.attempts.get(step.id) : attempts.get(domain)
       // A terminal domain may expose its exact existing outcome after live authority
       // and binding checks, but must never acquire another execution slot.
-      if (previous) return replay(previous)
+      if (previous) return replay(previous, workflow)
       if (!authorized.ok) return rejected(authorized.code)
-      if (domain.status !== 'ADMITTED') return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
+      const ready = () => domain.status === 'ADMITTED' || (workflow && domain.status === 'RUNNING')
+      if (!ready()) return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
       domain.assertExecutionAllowed('single-step admission', true)
       // This first bridge accepts entry steps only; no caller-provided completion strings are trusted.
-      if (step.dependsOn.length) return rejected('DEPENDENCY_COMPLETION_NOT_PROVEN')
+      if (!workflow && step.dependsOn.length) return rejected('DEPENDENCY_COMPLETION_NOT_PROVEN')
       if (step.allowedTools.some(tool => tool !== 'none'
         && (!candidate.handoff.allowed_tools.includes(tool) || !domain.tools.checkPermission(tool).allowed))) return rejected('STEP_TOOL_NOT_AUTHORIZED')
       const remaining = await domain.budget.remaining()
@@ -124,40 +291,96 @@ export class ExecutorSingleStepBridge {
         || (remaining.output_tokens ?? Infinity) < 1 || (remaining.input_tokens ?? Infinity) < 1
         || (step.allowedTools.some(tool => tool !== 'none') && (remaining.tool_calls ?? Infinity) < 1)) return rejected('STEP_BUDGET_INSUFFICIENT')
       // Recheck after asynchronous preflight, then synchronously claim this domain's one-step slot.
-      const current = attempts.get(domain)
-      if (current) return replay(current)
+      const current = workflow ? workflow.attempts.get(step.id) : attempts.get(domain)
+      if (current) return replay(current, workflow)
       const currentAdmission = this.authorization.validateExecutionAdmissionCurrent(candidate, request.approvalRef, domain)
       if (!currentAdmission.ok) return rejected(currentAdmission.code)
-      if (domain.status !== 'ADMITTED') return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
+      if (workflow) { this.workflow(request); this.dependencies(request, workflow) }
+      if (!ready()) return rejected('DOMAIN_NOT_READY_FOR_SINGLE_STEP')
       domain.assertExecutionAllowed('single-step admission', true)
-      const promise = this.run(request).catch(() => rejected('STEP_OUTCOME_UNKNOWN_DO_NOT_REPLAY'))
-      attempts.set(domain, { authorization: this.authorization, candidate, fingerprint, promise })
+       const progress: AttemptProgress = { observed: [], responses: [] }
+       const promise = this.run(request, progress).catch(() => this.unknownResult(request, progress))
+      const attempt = { authorization: this.authorization, candidate, fingerprint, promise }
+      if (workflow) workflow.attempts.set(step.id, attempt)
+      else attempts.set(domain, attempt)
       return promise
-    } catch { return rejected('SINGLE_STEP_PREFLIGHT_REJECTED') }
+    } catch (error) { return rejected(error instanceof WorkflowRejection ? error.message : 'SINGLE_STEP_PREFLIGHT_REJECTED') }
   }
 
-  private async run(request: SingleStepRequest): Promise<SingleStepResult> {
+  private evidenceSnapshot(request: SingleStepRequest, progress: AttemptProgress,
+    ledger: NonNullable<AttemptProgress['initialLedger']>, partial = false): SingleStepEvidence {
     const { domain, candidate } = request
+    const trace = domain.trace.read().filter(event => !progress.initialEvents?.has(event.event_id))
+    const initialReservations = new Set(progress.initialLedger?.reservations.map(item => item.reservation_id))
+    const core = { taskId: domain.context.run.task_id, runId: domain.context.run.run_id,
+      executorId: domain.context.identity.agent_id, domainAttemptId: domain.record.execution_attempt_id,
+      attemptId: request.attemptId, stepId: request.stepId, planDigest: candidate.planDigest, planRevision: candidate.planRevision,
+      handoffDigest: domain.handoff.contract_digest, handoffRevision: domain.handoff.handoff_revision,
+      tools: progress.observed, traceEventIds: trace.map(event => event.event_id),
+      requests: progress.responses.length ? progress.responses : trace.flatMap(event => event.provider_metadata ? [event.provider_metadata] : []),
+      ledgerId: ledger.ledger_id,
+      reservationIds: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)).map(item => item.reservation_id),
+      budgetReservations: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)),
+      ...(progress.workflow ? { validationScope: 'STEP_LOCAL' as const,
+        dependencyCompletionIds: (request.dependencyCompletions ?? []).map(record => record.completionId) } : {}),
+      ...(partial ? { captureStatus: 'PARTIAL' as const } : {}) }
+    return frozen({ ...core, evidenceDigest: sha256Canonical(core) })
+  }
+
+  private async unknownResult(request: SingleStepRequest, progress: AttemptProgress): Promise<SingleStepResult> {
+    // An infrastructure failure after dispatch cannot turn history into a new
+    // preflight rejection. Preserve all available facts and cache this outcome.
+    let evidence = progress.evidence
+    if (!evidence && progress.initialLedger) {
+      let ledger = progress.initialLedger
+      try { ledger = await request.domain.budget.getLedgerSnapshot() } catch { /* Keep the last available snapshot as partial. */ }
+      try { evidence = this.evidenceSnapshot(request, progress, ledger, true) } catch { /* No invented evidence if capture itself failed. */ }
+    }
+    if (request.domain.status === 'RUNNING') {
+      try { await request.domain.block() } catch { /* The unknown result still forbids completion and replay. */ }
+    }
+    return frozen({ ok: false, code: 'STEP_OUTCOME_UNKNOWN_DO_NOT_REPLAY', runtimeCompleted: !!progress.runtimeCompleted,
+      ...summarizeToolExecutionFacts(progress.observed), executionOutcome: 'UNKNOWN', evidenceComplete: false,
+      deterministicValidation: 'INCONCLUSIVE', supervisorApproval: 'NOT_PERFORMED', checkpointApproved: false,
+      ...(evidence ? { evidence } : {}), checkpoints: [] })
+  }
+
+  private async run(request: SingleStepRequest, progress: AttemptProgress): Promise<SingleStepResult> {
+    const { domain, candidate } = request
+    const workflow = this.workflow(request)
+    progress.workflow = !!workflow
     const step = candidate.plan.steps.find(item => item.id === request.stepId)!
     const initialEvents = new Set(domain.trace.read().map(event => event.event_id))
+    progress.initialEvents = initialEvents
     const initialLedger = await domain.budget.getLedgerSnapshot()
-    const initialReservations = new Set(initialLedger.reservations.map(item => item.reservation_id))
+    progress.initialLedger = initialLedger
     const operationId = `single-step-${randomUUID()}`
-    const observed: { callId: string; name: string; ok: boolean; output: string; outputDigest: string }[] = []
+    const observed = progress.observed
     const callIds = new Map<string, string[]>()
-    const modelResponses: ProviderRequestTelemetry[] = []
+    const modelResponses = progress.responses
     let runtimeCompleted = false
     let code = 'STEP_RUNTIME_FAILED'
     let toolCalls = 0
+    const assertToolOutcomeKnown = () => {
+      if (observed.some(tool => tool.executionFact === 'UNKNOWN' || tool.executionOutcome === 'UNKNOWN')) {
+        throw new Error('STEP_TOOL_OUTCOME_UNKNOWN_DO_NOT_REPLAY')
+      }
+    }
     const authorize = async (allowAdmission = false) => {
       const result = await this.authorization.validateExecutionAdmission(candidate, request.approvalRef, domain)
       if (!result.ok) throw new Error(result.code)
+      if (workflow) this.workflow(request)
       domain.assertExecutionAllowed('single-step execution', allowAdmission)
     }
     try {
       await authorize(true)
       const authorizationGuard = this.authorization.createExecutionAuthorizationGuard(candidate, request.approvalRef, domain)
-      const authorizeDispatch = () => { authorizationGuard.prepareCurrent(); authorizationGuard() }
+      const authorizeDispatch = () => {
+        authorizationGuard.prepareCurrent()
+        workflow?.guard.prepareCurrent()
+        workflow?.guard()
+        authorizationGuard()
+      }
       const files = []
       for (const target of candidate.stepResourceTargets[step.id] ?? []) {
         if (!domain.resource_scope) throw new Error('STEP_RESOURCE_SCOPE_MISSING')
@@ -175,20 +398,45 @@ export class ExecutorSingleStepBridge {
           // Preserve the domain's permission gate even after narrowing its visible tool catalog.
           const delegated = definition.resource_policy === 'read_existing_file' || definition.name === 'read_file'
             ? { ...(input as Record<string, unknown>), path: path.resolve(context.cwd, String((input as Record<string, unknown>).path)) } : input
-          const result = await withRuntimeExecutionDispatchGuard(authorizeDispatch, () => domain.tools.execute(definition.name, delegated, context))
           const callId = callIds.get(definition.name)?.shift() ?? 'unlinked'
-          observed.push({ callId, name: definition.name, ok: result.ok,
-            output: String(redactTraceValue(result.output)).slice(0, 4096), outputDigest: sha256Canonical(result.output) })
-          return result
+          const tool: ObservedTool = { callId, name: definition.name, ok: false,
+            output: 'TOOL_OUTCOME_UNKNOWN', outputDigest: sha256Canonical('TOOL_OUTCOME_UNKNOWN'),
+            executionFact: 'UNKNOWN', executionOutcome: 'UNKNOWN' }
+          observed.push(tool)
+          const outcome = await withRuntimeExecutionDispatchGuard(authorizeDispatch,
+            () => domain.tools.executeWithFacts(definition.name, delegated, context))
+          tool.executionFact = outcome.execution.fact
+          tool.executionOutcome = outcome.execution.outcome
+          const rejectionCode = outcome.execution.fact === 'NOT_EXECUTED' ? outcome.execution.rejectionCode : undefined
+          const output = rejectionCode ?? (outcome.returned ? outcome.result.output
+            : outcome.error instanceof Error ? outcome.error.message : 'TOOL_DISPATCH_REJECTED')
+          tool.output = String(redactTraceValue(output)).slice(0, 4096)
+          tool.outputDigest = sha256Canonical(output)
+          if (rejectionCode) {
+            try {
+              await domain.appendTrace({ event_type: 'ERROR_OCCURRED', status: 'FAILED', tool_name: definition.name,
+                tool_call_id: callId, error_metadata: { name: 'ToolDispatchRejected', code: rejectionCode,
+                  message: 'Trusted tool boundary rejected dispatch before body entry' } })
+            } catch { /* Missing telemetry cannot turn a refusal into execution. */ }
+          }
+          if (!outcome.returned) throw outcome.error
+          tool.ok = outcome.result.ok
+          return outcome.result
         },
       }))
       const tools = new ScopedToolRegistry({ base: new ToolRegistry(definitions), context: domain.context,
         trace: domain.trace, permission: createPermissionContext({ ...domain.permission,
           allowed_tools: step.allowedTools.filter(tool => tool !== 'none'), policy_version: 'single-step-v1' }),
-        file_resource_scope: scope, execution_guard: operation => { domain.assertExecutionAllowed(operation); authorizeDispatch() } })
+        file_resource_scope: scope, execution_fact_source: domain.tools,
+        execution_guard: operation => {
+          // Check every tool entry, including later calls in the same model batch,
+          // before Budget reserves or a new pending observation is created.
+          assertToolOutcomeKnown()
+          domain.assertExecutionAllowed(operation); authorizeDispatch()
+        } })
       const route = this.router.routeForAgent('executor')
       const session = createScopedModelSession(tools, scoped => this.router.createModelAdapter(route, domain.runtime.invocationIdentity, scoped))
-      await domain.start()
+      if (domain.status === 'ADMITTED') await domain.start()
       await domain.runtime.runTurn({ model: session.model, tools, cwd: scope?.resolution_base ?? '.',
         maxSteps: this.limits.maxModelRounds,
         messages: [{ role: 'system', content: 'Execute ONLY the selected approved step. Do not change goals, tools, resources, acceptance or budget. Tool evidence is required; a completion claim is insufficient.' },
@@ -196,6 +444,9 @@ export class ExecutorSingleStepBridge {
             taskId: domain.context.run.task_id, planDigest: candidate.planDigest, planRevision: candidate.planRevision,
             handoffDigest: domain.handoff.contract_digest, step, resources: candidate.stepResourceTargets[step.id],
             acceptance: step.successCriteria, attemptId: request.attemptId,
+            ...(workflow ? { dependencyResults: (request.dependencyCompletions ?? []).map(record => ({
+              completion: record, evidence: completionOwners.get(record)!.result.evidence,
+            })) } : {}),
             bounds: this.limits }) }],
         observer: { onEvent: async event => {
           if (event.event_type === 'tool_call_started') {
@@ -208,39 +459,47 @@ export class ExecutorSingleStepBridge {
         validate_model_step: (response: AgentStep) => {
           if (response.provider_telemetry) modelResponses.push(response.provider_telemetry)
           if (response.type === 'tool_calls') {
+            assertToolOutcomeKnown()
             toolCalls += response.calls.length
             if (toolCalls > this.limits.maxToolCalls) throw new Error('STEP_TOOL_CALL_LIMIT_EXCEEDED')
             if (response.calls.some(call => !step.allowedTools.includes(call.toolName))) throw new Error('STEP_TOOL_NOT_AUTHORIZED')
           }
         } })
       runtimeCompleted = true
-      code = observed.some(tool => !tool.ok) ? 'STEP_TOOL_FAILED' : observed.length ? 'STEP_EXECUTED' : 'STEP_EVIDENCE_MISSING'
+      progress.runtimeCompleted = true
+      const facts = summarizeToolExecutionFacts(observed)
+      code = facts.executionFact === 'UNKNOWN' || facts.executionOutcome === 'UNKNOWN' ? 'STEP_TOOL_OUTCOME_UNKNOWN_DO_NOT_REPLAY'
+        : observed.some(tool => !tool.ok) ? 'STEP_TOOL_FAILED' : facts.stepExecuted ? 'STEP_EXECUTED' : 'STEP_EVIDENCE_MISSING'
     } catch (error) {
       const known = ['STEP_TOOL_NOT_AUTHORIZED', 'STEP_TOOL_CALL_LIMIT_EXCEEDED', 'STEP_RESOURCE_OUTSIDE_SCOPE',
-        'APPROVAL_UNAVAILABLE_OR_REVOKED', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE']
+        'APPROVAL_UNAVAILABLE_OR_REVOKED', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE', 'STEP_TOOL_OUTCOME_UNKNOWN_DO_NOT_REPLAY']
       code = error instanceof ExecutionDomainStateError ? error.code
         : error instanceof Error && known.includes(error.message) ? error.message
         : error instanceof Error && ['BudgetExceeded', 'PermissionDenied', 'RuntimeInvocationDispatchError'].includes(error.name) ? error.name : 'STEP_RUNTIME_FAILED'
     }
     const trace = domain.trace.read().filter(event => !initialEvents.has(event.event_id))
     const ledger = await domain.budget.getLedgerSnapshot()
-    const evidenceCore = { taskId: domain.context.run.task_id, runId: domain.context.run.run_id,
-      executorId: domain.context.identity.agent_id, domainAttemptId: domain.record.execution_attempt_id,
-      attemptId: request.attemptId, stepId: step.id, planDigest: candidate.planDigest, planRevision: candidate.planRevision,
-      handoffDigest: domain.handoff.contract_digest, handoffRevision: domain.handoff.handoff_revision,
-      tools: observed, traceEventIds: trace.map(event => event.event_id),
-      requests: modelResponses.length ? modelResponses : trace.flatMap(event => event.provider_metadata ? [event.provider_metadata] : []),
-      ledgerId: ledger.ledger_id,
-      reservationIds: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)).map(item => item.reservation_id),
-      budgetReservations: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)) }
-    const evidence: SingleStepEvidence = frozen({ ...evidenceCore, evidenceDigest: sha256Canonical(evidenceCore) })
-    const evidenceComplete = observed.length > 0 && observed.every(tool => tool.callId !== 'unlinked'
+    const evidence = this.evidenceSnapshot(request, progress, ledger)
+    progress.evidence = evidence
+    const facts = summarizeToolExecutionFacts(observed)
+    const evidenceComplete = facts.executionFact === 'EXECUTED' && facts.executionOutcome === 'RETURNED'
+      && observed.every(tool => tool.callId !== 'unlinked'
       && trace.some(event => event.event_type === 'TOOL_COMPLETED' && event.tool_call_id === tool.callId))
       && evidence.requests.length === trace.filter(event => event.event_type === 'MODEL_REQUESTED').length
       && evidence.requests.length > 0 && evidence.requests.every(request => request.logical_request_id
         && request.physical_attempts.length > 0 && request.physical_attempts.every(attempt => attempt.physical_attempt_id))
       && !domain.trace.health().incomplete && ledger.reservations.every(item => item.state !== 'RESERVED')
     if (code === 'STEP_EXECUTED' && !evidenceComplete) code = 'STEP_EVIDENCE_INCOMPLETE'
+    return this.validateEvidence(request, evidence, runtimeCompleted, evidenceComplete, code, workflow ? 'STEP_LOCAL' : undefined)
+  }
+
+  private async validateEvidence(request: SingleStepRequest, evidence: SingleStepEvidence, runtimeCompleted: boolean,
+    evidenceComplete: boolean, initialCode: string, scope?: 'STEP_LOCAL' | 'TASK_FINAL'): Promise<SingleStepResult> {
+    const { domain, candidate } = request
+    const step = candidate.plan.steps.find(item => item.id === request.stepId)!
+    const observed = evidence.tools
+    const facts = summarizeToolExecutionFacts(observed)
+    let code = initialCode
     const checkpoints: { id: string; status: string; validation?: ValidationResult }[] = []
     const runtimes = new Map<string, CheckpointRuntime>()
     let validationStatus: SingleStepResult['deterministicValidation'] = 'NOT_RUN'
@@ -248,19 +507,26 @@ export class ExecutorSingleStepBridge {
       // Retain settled evidence, but never validate cancelled/failed work as completion.
       domain.assertExecutionAllowed('single-step evidence validation')
       // Handoff mandatory checkpoints are completion boundaries, not automatic pre-step barriers.
-      const checkpointIds = candidate.handoff.mandatory_checkpoints.length ? candidate.handoff.mandatory_checkpoints
+      const workflow = this.authorization.getApprovedWorkflow(candidate)
+      const checkpointIds = scope && workflow ? [scope === 'STEP_LOCAL' ? workflow.stepCheckpoints[step.id] : workflow.finalCheckpointId]
+        : candidate.handoff.mandatory_checkpoints.length ? candidate.handoff.mandatory_checkpoints
         : [`checkpoint-step-${sha256Canonical([domain.record.execution_domain_id, request.attemptId]).slice(0, 24)}`]
-      const stepCriterionIds = ['step-evidence', ...step.successCriteria.map((_, index) => `step-criterion-${index}`)]
-      const baselineCriteria = candidate.plan.successCriteria
+      const localCriteria = scope === 'TASK_FINAL' ? [] : step.successCriteria
+      const prefix = scope ? `workflow-${sha256Canonical([scope, step.id]).slice(0, 16)}` : 'step'
+      const stepCriterionIds = [`${prefix}-evidence`, ...localCriteria.map((_, index) => `${prefix}-criterion-${index}`)]
+      const baselineCriteria = scope === 'STEP_LOCAL' ? [] : candidate.plan.successCriteria
       const criterionIds = [...stepCriterionIds, ...baselineCriteria.map(item => item.id)]
       const evaluate = (criterion: typeof step.successCriteria[number]): boolean | undefined =>
-        criterion.type === 'tool_called' ? observed.some(tool => tool.name === criterion.target && tool.ok)
-          : criterion.type === 'tool_not_called' ? !observed.some(tool => tool.name === criterion.target) : undefined
-      const checks: (boolean | undefined)[] = [runtimeCompleted && evidenceComplete && observed.every(tool => tool.ok),
-        ...step.successCriteria.map(evaluate), ...baselineCriteria.map(evaluate)]
+        criterion.type === 'tool_called' ? observed.some(tool => tool.name === criterion.target && tool.ok
+          && tool.executionFact === 'EXECUTED' && tool.executionOutcome === 'RETURNED')
+          : criterion.type === 'tool_not_called' ? !observed.some(tool => tool.name === criterion.target && tool.executionFact !== 'NOT_EXECUTED') : undefined
+      const checks: (boolean | undefined)[] = [runtimeCompleted && evidenceComplete && facts.executionFact === 'EXECUTED'
+        && facts.executionOutcome === 'RETURNED' && observed.every(tool => tool.ok),
+        ...localCriteria.map(evaluate), ...baselineCriteria.map(evaluate)]
       const assertions = [
         ...stepCriterionIds.map(id => ({ criterion_id: id, description: 'Independent single-step observation', check: 'SCHEMA_VALID' as const, evidence_type: 'STATE_ASSERTION' as const })),
-        ...candidate.handoff.acceptance_criteria.map(item => ({ criterion_id: item.id, description: item.description, check: 'SCHEMA_VALID' as const, evidence_type: 'STATE_ASSERTION' as const })),
+        ...candidate.handoff.acceptance_criteria.filter(item => baselineCriteria.some(criterion => criterion.id === item.id))
+          .map(item => ({ criterion_id: item.id, description: item.description, check: 'SCHEMA_VALID' as const, evidence_type: 'STATE_ASSERTION' as const })),
       ]
       for (const checkpointId of checkpointIds) {
         const checkpoint = new CheckpointRuntime({ execution_domain: domain, handoff: domain.handoff,
@@ -306,8 +572,9 @@ export class ExecutorSingleStepBridge {
       if (domain.status === 'RUNNING') await domain.waitForCheckpoint()
     }
     if (['CANCELLED', 'FAILED', 'BLOCKED', 'COMPLETED'].includes(domain.status)) code = 'EXECUTION_DOMAIN_STATE_FAILURE'
-    const result: SingleStepResult = frozen({ ok: code === 'STEP_EXECUTED' && validationStatus === 'PASS', code,
-      runtimeCompleted, stepExecuted: observed.length > 0, evidenceComplete, deterministicValidation: validationStatus,
+    const result: SingleStepResult = frozen({ ok: code === 'STEP_EXECUTED' && validationStatus === 'PASS'
+      && facts.executionFact === 'EXECUTED' && facts.executionOutcome === 'RETURNED', code,
+      runtimeCompleted, ...facts, evidenceComplete, deterministicValidation: validationStatus,
       supervisorApproval: 'NOT_PERFORMED', checkpointApproved: false, evidence, checkpoints })
     issuedCheckpoints.set(result, { domain, checkpoints: runtimes })
     return result

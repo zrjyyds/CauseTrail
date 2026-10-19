@@ -65,7 +65,8 @@ export class CheckpointControlDecisionBridge {
     const { domain, candidate, result, checkpointId } = request
     const checkpoint = getSingleStepCheckpoint(result, domain, checkpointId)
     const evidence = result.evidence
-    requireControl(checkpoint && evidence && result.stepExecuted, 'INDEPENDENT_STEP_EVIDENCE_REQUIRED')
+    requireControl(checkpoint && evidence && result.stepExecuted && result.executionFact === 'EXECUTED'
+      && result.executionOutcome === 'RETURNED', 'INDEPENDENT_STEP_EVIDENCE_REQUIRED')
     // REQUEST_MORE_EVIDENCE clears the active validation. Its identical replay may
     // reference the already-decided result; a new decision still faces applyDecision's current-result gate.
     const validation = checkpoint.currentValidationResult ?? (checkpoint.status === 'WAITING_FOR_EVIDENCE'

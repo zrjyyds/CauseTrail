@@ -138,6 +138,7 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
     requireCondition(domain && candidate && owner && issued && result === issued
       && getSingleStepCheckpoint(result, domain, 'executor-issued-checkpoint'), 'EXECUTOR_EVIDENCE_NOT_ISSUED')
     requireCondition(domain.status === 'WAITING_FOR_CHECKPOINT' && result.ok && result.runtimeCompleted
+      && result.executionFact === 'EXECUTED' && result.executionOutcome === 'RETURNED' && result.stepExecuted
       && result.evidenceComplete && observation && !domain.trace.health().incomplete, 'EXECUTOR_PROVENANCE_INCOMPLETE')
     const expected = identity(), evidence = result.evidence
     requireCondition(evidence && observation.identity === sha256Canonical(expected), 'EXECUTOR_PROVENANCE_MISMATCH')
@@ -150,7 +151,7 @@ export function createControlledExecutorRunner(dependencies: ControlledExecutorD
     'EXECUTOR_PROVENANCE_MISMATCH')
     requireCondition(evidence.tools.length === 1 && sha256Canonical(evidence.tools[0]) === sha256Canonical({
       callId: observation.callId, name: 'read_file', ok: true, output: observation.output,
-      outputDigest: sha256Canonical(observation.output) }), 'EXECUTOR_TOOL_OBSERVATION_MISMATCH')
+      outputDigest: sha256Canonical(observation.output), executionFact: 'EXECUTED', executionOutcome: 'RETURNED' }), 'EXECUTOR_TOOL_OBSERVATION_MISMATCH')
     const trace = domain.trace.read()
     requireCondition(evidence.traceEventIds.includes(observation.traceId) && evidence.traceEventIds.every(ref => trace.some(event =>
       event.event_id === ref && event.task_id === taskId && event.run_id === runId

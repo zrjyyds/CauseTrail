@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { assertRuntimeExecutionDispatch } from '../context/runtime-invocation-lifecycle.js'
 import type { McpServerSummary } from '../../mcp.js'
 import type { SkillSummary } from '../../skills.js'
@@ -34,6 +35,9 @@ import {
 } from './permission-errors.js'
 import { isToolWithinRoleCeiling } from './role-permissions.js'
 import { ToolScope } from './tool-scope.js'
+import { issueToolExecutionObservation, observeToolDispatchResult,
+  type ToolExecutionObservation } from './tool-execution-facts.js'
+export { getToolExecutionObservation, type ToolExecutionFact, type ToolExecutionObservation } from './tool-execution-facts.js'
 
 export type ToolPermissionDecision = Readonly<
   | { allowed: true; code: 'ALLOWED'; reason: 'ALLOWED' }
@@ -52,6 +56,8 @@ export type ScopedToolRegistryOptions = Readonly<{
   trace: TraceCollector
   file_resource_scope?: FileResourceScope
   execution_guard?: (operation: string) => void
+  /** Explicit trusted underlying body source for budget nonexecution receipts. */
+  execution_fact_source?: ScopedToolRegistry
 }>
 
 type CatalogSnapshot = Readonly<{
@@ -59,6 +65,54 @@ type CatalogSnapshot = Readonly<{
   skills: readonly SkillSummary[]
   mcpServers: readonly McpServerSummary[]
 }>
+
+export type ObservedToolExecution =
+  | Readonly<{ returned: true; result: ToolResult; execution: ToolExecutionObservation }>
+  | Readonly<{ returned: false; error: unknown; execution: ToolExecutionObservation }>
+
+type ToolObservationFrame = {
+  owner: object
+  toolName: string
+  delegated: boolean
+  entered: boolean
+  outcome: ToolExecutionObservation['outcome']
+  rejectionCode?: string
+}
+const catalogOwners = new WeakMap<CatalogSnapshot, object>()
+const registryOwners = new WeakMap<ScopedToolRegistry, object>()
+const toolObservations = new AsyncLocalStorage<ToolObservationFrame>()
+const rejectionCodes = new Set([
+  'PERMISSION_DENIED', 'TOOL_ARGUMENT_INVALID', 'TOOL_NOT_FOUND',
+  'APPROVAL_UNAVAILABLE_OR_REVOKED', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE', 'APPROVAL_BINDING_MISMATCH',
+  'AUTHORIZATION_NOT_PREPARED', 'AUTHORIZATION_UNAVAILABLE_OR_REVOKED', 'AUTHORIZATION_CHANGED_OR_REVOKED',
+  'AUTHORIZATION_PREPARATION_UNSUPPORTED', 'AUTHORIZATION_PREPARATION_NOT_SYNCHRONOUS',
+  'AUTHORIZATION_COMMIT_CONSISTENCY_UNSUPPORTED', 'BUDGET_AUTHORITY_EXPIRED',
+  'EXECUTION_ADMISSION_BINDING_MISMATCH', 'EXECUTION_DOMAIN_TERMINATED', 'EXECUTION_DOMAIN_STATE_FAILURE',
+  'EXECUTION_DOMAIN_BUDGET_FAILURE', 'EXECUTION_DOMAIN_SCOPE_FAILURE', 'CHECKPOINT_BARRIER_ACTIVE',
+])
+
+export function observeScopedToolDispatchResult(source: ScopedToolRegistry, toolName: string,
+  dispatch: () => Promise<ToolResult>): Promise<{ result: ToolResult; execution?: ToolExecutionObservation }> {
+  const owner = registryOwners.get(source)
+  return owner ? observeToolDispatchResult(owner, toolName, dispatch) : dispatch().then(result => ({ result }))
+}
+
+function currentObservation(owner: object, toolName: string): ToolObservationFrame | undefined {
+  const frame = toolObservations.getStore()
+  return frame?.owner === owner && frame.toolName === toolName ? frame : undefined
+}
+
+function recordPreBodyRejection(frame: ToolObservationFrame | undefined, error: unknown): void {
+  if (!frame || frame.entered) return
+  const code = error instanceof Error && 'code' in error ? error.code : undefined
+  frame.rejectionCode = typeof code === 'string' && rejectionCodes.has(code)
+    ? code : 'TOOL_DISPATCH_GUARD_REJECTED'
+}
+
+function cloneFailure(error: unknown): unknown {
+  if (typeof error !== 'object' || error === null) return error
+  return Object.defineProperties(Object.create(Object.getPrototypeOf(error)), Object.getOwnPropertyDescriptors(error))
+}
 
 function cloneAndFreezeJson(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -79,23 +133,39 @@ function cloneAndFreezeJson(value: unknown): unknown {
 
 function snapshotDefinition(
   definition: ToolDefinition<unknown>,
+  owner: object,
   guard?: (operation: string) => void,
 ): ToolDefinition<unknown> {
   return Object.freeze({
     ...definition,
     inputSchema: cloneAndFreezeJson(definition.inputSchema) as Record<string, unknown>,
-    ...(guard === undefined ? {} : {
-      run: async (input: unknown, context: ToolContext) => {
-        assertRuntimeExecutionDispatch()
-        guard('tool body')
-        return definition.run(input, context)
-      },
-    }),
+    run: async (input: unknown, context: ToolContext) => {
+      const observation = currentObservation(owner, definition.name)
+      if (guard !== undefined) {
+        try {
+          assertRuntimeExecutionDispatch()
+          guard('tool body')
+        } catch (error) {
+          recordPreBodyRejection(observation, error)
+          throw error
+        }
+      }
+      if (observation) observation.entered = true
+      try {
+        const result = await definition.run(input, context)
+        if (observation) observation.outcome = 'RETURNED'
+        return result
+      } catch (error) {
+        if (observation) observation.outcome = 'UNKNOWN'
+        throw error
+      }
+    },
   })
 }
 
 function snapshotCatalog(base: ToolRegistry, guard?: (operation: string) => void): CatalogSnapshot {
-  const definitions = base.list().map(definition => snapshotDefinition(definition, guard))
+  const owner = Object.freeze({})
+  const definitions = base.list().map(definition => snapshotDefinition(definition, owner, guard))
   const names = new Set<string>()
   for (const definition of definitions) {
     if (names.has(definition.name)) {
@@ -103,7 +173,7 @@ function snapshotCatalog(base: ToolRegistry, guard?: (operation: string) => void
     }
     names.add(definition.name)
   }
-  return Object.freeze({
+  const catalog = Object.freeze({
     definitions: Object.freeze(definitions),
     skills: Object.freeze(
       base.getSkills().map(skill => Object.freeze({ ...skill })),
@@ -112,6 +182,8 @@ function snapshotCatalog(base: ToolRegistry, guard?: (operation: string) => void
       base.getMcpServers().map(server => Object.freeze({ ...server })),
     ),
   })
+  catalogOwners.set(catalog, owner)
+  return catalog
 }
 
 function createSnapshotExecutor(catalog: CatalogSnapshot): ToolRegistry {
@@ -142,11 +214,13 @@ export class ScopedToolRegistry extends ToolRegistry {
   readonly trace: TraceCollector
   readonly scope: ToolScope
   readonly file_resource_scope?: FileResourceScope
+  readonly executionFactSource?: ScopedToolRegistry
 
   private readonly catalog: CatalogSnapshot
   private readonly executionDelegate: ToolRegistry
   private readonly emitter: TraceEmitter
   private readonly executionGuard?: (operation: string) => void
+  private readonly directCatalogExecutor: boolean
 
   constructor(options: ScopedToolRegistryOptions, catalog?: CatalogSnapshot) {
     assertPermissionContextIdentity(options.permission, options.context.identity)
@@ -173,8 +247,13 @@ export class ScopedToolRegistry extends ToolRegistry {
     this.trace = options.trace
     this.scope = scope
     this.file_resource_scope = options.file_resource_scope
+    if (options.execution_fact_source && (!registryOwners.has(options.execution_fact_source)
+      || !sameContext(options.execution_fact_source.context, options.context)
+      || options.execution_fact_source.trace !== options.trace)) throw new TypeError('Tool execution fact source does not match this scope')
+    this.executionFactSource = options.execution_fact_source
     options.file_resource_scope?.assertOwner(options.context)
     this.catalog = snapshot
+    registryOwners.set(this, catalogOwners.get(snapshot)!)
     // Initial scopes execute the same captured definitions exposed to the
     // Provider. Derived scopes (for example the Budget wrapper) preserve that
     // executor and may only wrap it.
@@ -186,6 +265,7 @@ export class ScopedToolRegistry extends ToolRegistry {
       traceCorrelationFromAgentContext(options.context),
     )
     this.executionGuard = options.execution_guard
+    this.directCatalogExecutor = catalog === undefined
     Object.freeze(this)
   }
 
@@ -263,7 +343,35 @@ export class ScopedToolRegistry extends ToolRegistry {
     if (definition !== undefined && isReadExistingFileTool(definition)) {
       return this.executeReadExistingFile(definition, input, context)
     }
+    const observation = currentObservation(catalogOwners.get(this.catalog)!, toolName)
+    if (observation) observation.delegated = true
     return this.executionDelegate.execute(toolName, input, context)
+  }
+
+  /** Observe this catalog's original body boundary, rather than model output or
+   * a surrounding wrapper. Unknown delegates cannot prove non-execution. */
+  async executeWithFacts(toolName: string, input: unknown, context: ToolContext): Promise<ObservedToolExecution> {
+    const frame: ToolObservationFrame = { owner: catalogOwners.get(this.catalog)!, toolName,
+      delegated: false, entered: false, outcome: 'NOT_STARTED' }
+    return toolObservations.run(frame, async () => {
+      const finish = (): ToolExecutionObservation => Object.freeze({ toolName,
+        fact: frame.entered ? 'EXECUTED' : !frame.delegated || this.directCatalogExecutor ? 'NOT_EXECUTED' : 'UNKNOWN',
+        outcome: frame.entered ? frame.outcome : !frame.delegated || this.directCatalogExecutor ? 'NOT_STARTED' : 'UNKNOWN',
+        ...(frame.rejectionCode ? { rejectionCode: frame.rejectionCode } : {}) })
+      try {
+        const value = await this.execute(toolName, input, context)
+        const execution = finish()
+        const result = { ...value }
+        issueToolExecutionObservation(result, execution, frame.owner)
+        return Object.freeze({ returned: true as const, result, execution })
+      } catch (failure) {
+        recordPreBodyRejection(frame, failure)
+        const execution = finish()
+        const error = cloneFailure(failure)
+        if (typeof error === 'object' && error !== null) issueToolExecutionObservation(error, execution, frame.owner)
+        return Object.freeze({ returned: false as const, error, execution })
+      }
+    })
   }
 
   /** Keep this gate outside wrappers such as BudgetedToolRegistry. */
@@ -276,6 +384,7 @@ export class ScopedToolRegistry extends ToolRegistry {
       permission: this.permission,
       trace: this.trace,
       execution_guard: this.executionGuard,
+      execution_fact_source: this.executionFactSource,
       ...(this.file_resource_scope === undefined
         ? {}
         : { file_resource_scope: this.file_resource_scope }),
@@ -382,6 +491,8 @@ export class ScopedToolRegistry extends ToolRegistry {
       ...context,
       cwd: authorization.execution_cwd,
     }
+    const observation = currentObservation(catalogOwners.get(this.catalog)!, definition.name)
+    if (observation) observation.delegated = true
     const result = await this.executionDelegate.execute(
       definition.name,
       delegatedInput,

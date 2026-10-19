@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { preserveToolExecutionObservation } from './runtime/permission/tool-execution-facts.js'
 import type { PermissionManager } from './permissions.js'
 import type { SkillSummary } from './skills.js'
 import type { McpServerSummary } from './mcp.js'
@@ -142,10 +143,12 @@ export class ToolRegistry {
     try {
       return await tool.run(parsed.data, context)
     } catch (error) {
-      return {
+      const result = {
         ok: false,
         output: error instanceof Error ? error.message : String(error),
       }
+      preserveToolExecutionObservation(error, result)
+      return result
     }
   }
 

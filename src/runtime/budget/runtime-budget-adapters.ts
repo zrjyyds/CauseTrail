@@ -1,6 +1,7 @@
 import { withPhysicalAttemptBudget, PhysicalAttemptAdmissionError, type PhysicalAttemptPermit } from './physical-attempt-budget.js'
 import { BudgetExceeded } from './budget-types.js'
 import type { ToolContext, ToolRegistry, ToolResult } from '../../tool.js'
+import { observeScopedToolDispatchResult, type ScopedToolRegistry } from '../permission/scoped-tool-registry.js'
 import type {
   AgentStep,
   ChatMessage,
@@ -237,6 +238,7 @@ export function createBudgetedToolRegistry(input: {
   sequence: BudgetOperationSequence
   workloadGuard?: WorkloadAdmissionGuard
   executionGuard?: (operation: string) => void
+  executionFactSource?: ScopedToolRegistry
 }): ToolRegistry {
   return new Proxy(input.base, {
     get(target, property, receiver) {
@@ -261,11 +263,16 @@ export function createBudgetedToolRegistry(input: {
         try {
           input.executionGuard?.('tool dispatch')
           dispatched = true
-          const result = await target.execute(toolName, toolInput, context)
-          await input.budget.commit(
-            reservation.reservation_id,
-            { tool_calls: 1 },
-          )
+          const { result, execution } = input.executionFactSource
+            ? await observeScopedToolDispatchResult(input.executionFactSource, toolName, () => target.execute(toolName, toolInput, context))
+            : { result: await target.execute(toolName, toolInput, context), execution: undefined }
+          if (execution?.fact === 'NOT_EXECUTED' && execution.outcome === 'NOT_STARTED') {
+            await input.budget.release(reservation.reservation_id, 'trusted tool boundary confirmed nonexecution')
+          } else {
+            // Missing/unknown facts retain conservative dispatch accounting;
+            // ordinary failures must never imply a refund or replay license.
+            await input.budget.commit(reservation.reservation_id, { tool_calls: 1 })
+          }
           return result
         } catch (error) {
           if (dispatched) {

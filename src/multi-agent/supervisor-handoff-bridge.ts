@@ -30,6 +30,12 @@ export type CheckpointReviewPolicy = Readonly<{
   adoption?: 'AUTOMATIC' | 'HUMAN_REQUIRED'
 }>
 
+/** Optional control-owned two-step workflow; never supplied by the model's plan. */
+export type WorkflowCheckpointPolicy = Readonly<{
+  stepCheckpoints: Readonly<Record<string, string>>
+  finalCheckpointId: string
+}>
+
 export type CandidateHandoff = Readonly<{
   handoff: HandoffContract
   plan: TaskPlan
@@ -41,6 +47,7 @@ export type CandidateHandoff = Readonly<{
   executionAuthorized: false
   checkpointReviewPolicy: readonly CheckpointReviewPolicy[]
   stepResourceTargets: Readonly<Record<string, readonly string[]>>
+  workflow?: WorkflowCheckpointPolicy
 }>
 
 /** Supplied by a trusted control owner, never read from the model's plan. */
@@ -60,6 +67,7 @@ export type SupervisorHandoffBridgeOptions = Readonly<{
   executorModelIdentity: ModelIdentity
   mandatoryCheckpoints: readonly string[]
   checkpointReviewPolicy?: readonly CheckpointReviewPolicy[]
+  workflow?: WorkflowCheckpointPolicy
   baseTools: ToolRegistry
   registry: ExecutionDomainRegistry
   lookupApproval: TrustedExecutionApprovalLookup
@@ -85,7 +93,12 @@ export type HandoffAdmissionResult = HandoffBridgeFailure | Readonly<{
   semanticReview: 'APPROVED_BY_CONTROL'
   executorStarted: false
 }>
-export type ExecutionAuthorizationGuard = (() => void) & Readonly<{ prepareCurrent: () => void }>
+export type ExecutionAuthorizationGuard = (() => void) & Readonly<{
+  prepareCurrent: () => void
+  /** Pure check of the captured lease at prepared time for an issued result.
+   * Does not advance expiry or authorize dispatch. */
+  assertResultCurrent: () => void
+}>
 
 class BridgeRejection extends Error {
   constructor(readonly stage: HandoffBridgeFailure['stage'], readonly code: string) { super(code) }
@@ -121,6 +134,7 @@ export class SupervisorHandoffBridge {
       executorModelIdentity: freeze(structuredClone(options.executorModelIdentity)),
       mandatoryCheckpoints: Object.freeze([...options.mandatoryCheckpoints]),
       checkpointReviewPolicy: freeze(structuredClone(options.checkpointReviewPolicy ?? [])),
+      ...(options.workflow === undefined ? {} : { workflow: freeze(structuredClone(options.workflow)) }),
     })
   }
 
@@ -151,6 +165,28 @@ export class SupervisorHandoffBridge {
     }
   }
 
+  private assertWorkflow(plan: TaskPlan): void {
+    const workflow = this.control.workflow
+    if (workflow === undefined) return
+    const invalid = () => reject('AUTHORITY', 'WORKFLOW_CHECKPOINT_POLICY_INVALID')
+    const entries = plan.steps.filter(step => step.dependsOn.length === 0)
+    if (entries.length !== 1 || plan.steps.some(step => step.id !== entries[0].id
+      && (step.dependsOn.length !== 1 || step.dependsOn[0] !== entries[0].id))) invalid()
+    if (!workflow || typeof workflow !== 'object' || Array.isArray(workflow)
+      || Object.keys(workflow).length !== 2 || !Object.hasOwn(workflow, 'stepCheckpoints')
+      || !Object.hasOwn(workflow, 'finalCheckpointId') || plan.steps.length !== 2
+      || !workflow.stepCheckpoints || typeof workflow.stepCheckpoints !== 'object'
+      || Array.isArray(workflow.stepCheckpoints)) invalid()
+    const stepIds = Object.keys(workflow.stepCheckpoints)
+    if (stepIds.length !== plan.steps.length || plan.steps.some(step => !Object.hasOwn(workflow.stepCheckpoints, step.id))) invalid()
+    const checkpointIds = [...plan.steps.map(step => workflow.stepCheckpoints[step.id]), workflow.finalCheckpointId]
+    try { checkpointIds.forEach(id => assertRuntimeIdentifier('workflow.checkpointId', id)) } catch { invalid() }
+    if (new Set(checkpointIds).size !== checkpointIds.length
+      || this.control.mandatoryCheckpoints.length !== checkpointIds.length
+      || checkpointIds.some(id => !this.control.mandatoryCheckpoints.includes(id))
+      || checkpointIds.some(id => !this.control.checkpointReviewPolicy?.some(policy => policy.checkpointId === id))) invalid()
+  }
+
   async createCandidate(result: SupervisorPlanningResult, assignment: CandidateHandoffAssignment): Promise<HandoffCandidateResult> {
     try {
       this.assertAuthority()
@@ -165,6 +201,7 @@ export class SupervisorHandoffBridge {
       const plan = parsePlannerOutput(JSON.stringify(envelope.plan)).plan
       const errors = new PlanValidator({ registeredTools: b.authorizedTools, maxSteps: b.maxSteps }).validate(plan)
       if (errors.length) reject('PLAN', errors[0].split(':')[0])
+      this.assertWorkflow(plan)
       const expectedBinding = {
         identity: b.identity, baselineRevision: b.baselineRevision,
         baselineDigest: sha256Canonical({ objective: b.objective, constraints: b.requiredConstraints,
@@ -235,13 +272,15 @@ export class SupervisorHandoffBridge {
         mandatory_checkpoints: c.mandatoryCheckpoints,
         context_refs: [`baseline-${envelope.binding.baselineDigest}`, `authority-${envelope.binding.authorityDigest}`,
           `checkpoint-review-${sha256Canonical(c.checkpointReviewPolicy ?? [])}`,
-          `executor-budget-${budgetGrantDigest(c.executorBudgetGrant)}`],
+          `executor-budget-${budgetGrantDigest(c.executorBudgetGrant)}`,
+          ...(c.workflow === undefined ? [] : [`workflow-checkpoints-${sha256Canonical(c.workflow)}`])],
         dependency_refs: [],
         ...(previous ? { previous_contract_digest: previous.contract_digest,
           supersedes_handoff_id: previous.handoff_id, revision_reason: assignment.revisionReason } : {}),
       })
       const candidate = freeze({ handoff, plan, planDigest, planRevision: plan.revision, binding: envelope.binding,
         checkpointReviewPolicy: c.checkpointReviewPolicy ?? [],
+        ...(c.workflow === undefined ? {} : { workflow: c.workflow }),
         stepResourceTargets: Object.fromEntries(envelope.stepResources.map(claim =>
           [claim.stepId, claim.resourceIds.map(id => resources.get(id)!)])),
         approvalRequestId: `approval-${sha256Canonical({ handoff: handoff.contract_digest, planDigest, planRevision: plan.revision,
@@ -337,16 +376,18 @@ export class SupervisorHandoffBridge {
       if (!Number.isFinite(now)) reject('APPROVAL', 'APPROVAL_EXPIRED_OR_NOT_EFFECTIVE')
       preparedNow = now
     }
-    const check = () => {
+    const check = (readback: boolean) => {
       if (!Number.isFinite(preparedNow)) reject('APPROVAL', 'AUTHORIZATION_NOT_PREPARED')
       lease.assertCurrent()
       this.validateApproval(candidate, approvalRef, lease.value, preparedNow)
       this.assertAuthority(preparedNow)
-      this.assertAdmissionBinding(candidate, domain, allowTerminalResult)
+      this.assertAdmissionBinding(candidate, domain, readback)
     }
     prepareCurrent()
-    check()
-    return Object.freeze(Object.assign(check, { prepareCurrent }))
+    check(allowTerminalResult)
+    return Object.freeze(Object.assign(() => check(allowTerminalResult), {
+      prepareCurrent, assertResultCurrent: () => check(true),
+    }))
   }
 
   private assertAdmissionBinding(candidate: CandidateHandoff, domain: ExecutionDomain, allowTerminalResult = false): void {
@@ -367,6 +408,23 @@ export class SupervisorHandoffBridge {
   getApprovedPlanningBaseline(candidate: CandidateHandoff): SupervisorPlanningInput {
     if (!this.issued.has(candidate)) reject('APPROVAL', 'CANDIDATE_NOT_ISSUED_BY_CONTROL')
     return this.control.baseline
+  }
+
+  /** Reads only workflow configuration issued and digest-bound by this control owner. */
+  getApprovedWorkflow(candidate: CandidateHandoff): WorkflowCheckpointPolicy | undefined {
+    if (!this.issued.has(candidate)) reject('APPROVAL', 'CANDIDATE_NOT_ISSUED_BY_CONTROL')
+    parseHandoffContract(candidate.handoff)
+    const workflow = this.control.workflow
+    const refs = candidate.handoff.context_refs.filter(ref => ref.startsWith('workflow-checkpoints-'))
+    if (workflow === undefined) {
+      if (candidate.workflow !== undefined || refs.length) reject('APPROVAL', 'WORKFLOW_CHECKPOINT_POLICY_BINDING_MISMATCH')
+      return undefined
+    }
+    if (candidate.workflow === undefined || sha256Canonical(candidate.workflow) !== sha256Canonical(workflow)
+      || refs.length !== 1 || refs[0] !== `workflow-checkpoints-${sha256Canonical(workflow)}`) {
+      reject('APPROVAL', 'WORKFLOW_CHECKPOINT_POLICY_BINDING_MISMATCH')
+    }
+    return workflow
   }
 
   /** Final synchronous check after awaited preflight or before result readback.

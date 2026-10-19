@@ -21,6 +21,7 @@
     "test/supervisor-*-service*.test.ts",
     "test/supervisor-handoff-bridge*.test.ts",
     "test/executor-single-step-bridge*.test.ts",
+    "test/controlled-workflow-coordinator*.test.ts",
     "test/checkpoint-*.test.ts",
     "test/semantic-review-control-adoption*.test.ts",
     "test/execution-*.test.ts",

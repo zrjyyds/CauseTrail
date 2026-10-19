@@ -220,6 +220,8 @@ export async function setup(options: Options = {}) {
     assert.equal(sha256Canonical(executionIdentity()), identityDigest, 'Execution context changed')
     assert.ok(getSingleStepCheckpoint(result, domain, candidate.handoff.mandatory_checkpoints[0]), 'Result not issued for this Domain')
     assert.equal(result.runtimeCompleted, true, 'Execution incomplete')
+    assert.equal(result.executionFact, 'EXECUTED', 'Original body execution not confirmed')
+    assert.equal(result.executionOutcome, 'RETURNED', 'Tool outcome is uncertain')
     assert.equal(result.evidenceComplete, true, 'Evidence incomplete')
     assert.equal(domain.status, 'WAITING_FOR_CHECKPOINT', 'Execution not eligible for content review')
     assert.equal(domain.trace.health().incomplete, false)
@@ -235,7 +237,8 @@ export async function setup(options: Options = {}) {
     assert.equal(observation.ok, true, 'Tool did not succeed')
     assert.equal(evidence.tools.length, observations.length)
     assert.deepEqual(evidence.tools[0], { callId: observation.callId, name: 'read_file', ok: observation.ok,
-      output: observation.output, outputDigest: sha256Canonical(observation.output) })
+      output: observation.output, outputDigest: sha256Canonical(observation.output),
+      executionFact: 'EXECUTED', executionOutcome: 'RETURNED' })
     const trace = domain.trace.read()
     assert.ok(evidence.traceEventIds.includes(observation.traceId))
     // Budget events carry run identity but may omit Domain metadata.

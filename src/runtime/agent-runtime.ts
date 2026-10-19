@@ -293,6 +293,7 @@ export class AgentRuntime {
       identity: this.context.identity,
       parent_operation_id: turnOperationId,
     })
+    const executionFactSource = args.tools instanceof ScopedToolRegistry ? args.tools.executionFactSource : undefined
     const tools = args.tools instanceof ScopedToolRegistry
       ? args.tools.withExecutionDelegate(base => createBudgetedToolRegistry({
           base,
@@ -300,6 +301,7 @@ export class AgentRuntime {
           sequence,
           workloadGuard: this.workloadGuard,
           executionGuard: this.executionGuard,
+          executionFactSource,
         }))
       : createBudgetedToolRegistry({
           base: args.tools,
