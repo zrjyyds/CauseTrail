@@ -1,215 +1,129 @@
-# MiniCode
+# CauseTrail — 证据驱动的 AI Coding Harness
 
 <p align="center">
-  <img src="./docs/logo.svg" alt="MiniCode Logo" width="180" />
+  <strong>确定性优先 · 证据驱动 · 独立可验收的 AI Coding 框架</strong>
 </p>
-
-<h2 align="center">MiniCode</h2>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Editor-Minicode-D97757?style=for-the-badge" alt="Editor: Minicode" />
-  <img src="https://img.shields.io/badge/%23minicode-Project-B85C3F?style=for-the-badge" alt="#minicode" />
-  <img src="https://img.shields.io/badge/%23lightweight-Focus-F0EBE1?style=for-the-badge&labelColor=8B8B8B" alt="#lightweight" />
-  <a href="https://deepwiki.com/LiuMengxuan04/MiniCode">
-    <img src="https://img.shields.io/badge/Ask-DeepWiki-0F7BBF?style=for-the-badge&labelColor=2B2B2B" alt="Ask DeepWiki" />
-  </a>
+  <a href="#许可证"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT"></a>
+  <a href="#七从-minicode-演进"><img src="https://img.shields.io/badge/Evolution-MiniCode→CauseTrail-orange.svg"></a>
 </p>
+
+**CauseTrail** 是一个面向真实工程场景的**证据驱动 AI Coding Harness**：它不满足于「模型生成了代码」，而是把每一次模型决策都置于**可独立核验的证据链**之下——从任务发起到最终验收，每一步都留下可追踪、可诊断、可回放的证据。
 
 ---
 
-<p align="center">
-  一个轻量且高效的编码工具。为速度而生，为简洁而建。
-</p>
+## 一、项目背景与核心创新
 
-[English](./README.md) | [详细使用指南](./USAGE_ZH.md) | [DeepWiki](https://deepwiki.com/LiuMengxuan04/MiniCode) | [架构说明](./ARCHITECTURE_ZH.md) | [贡献规范](./CONTRIBUTING_ZH.md) | [路线图](./ROADMAP_ZH.md) | [License](./LICENSE)
+LLM 辅助编码面临三个长期痛点：① 模型输出无法独立验收；② 失败难以归因；③ 修复不可控。CauseTrail 把**可信执行**与**证据驱动诊断**统一到一条链上：
 
-MiniCode 是一个面向本地开发工作流的轻量级终端编码助手。
+- **可信执行链**：Supervisor → Executor → Trusted Host → Docker Independent Validator → Checkpoint → Coordinator，候选代码在独立隔离环境被独立测试验收，候选不能自行宣告 PASS。
+- **证据驱动诊断**：失败先做确定性规则分类（无需模型），仅在证据不足时才生成 AI 假设，并对每条假设做引用真实性 + 阶段归属 + 任务身份 + 因果支持的独立核验。
+- **受控自主修复**：修复建立新候选身份与新验收证据，原始失败证据不变；越权/重放/预算超限/模型自验收均被拒绝。
 
-它用更小的实现体量，提供类 Claude Code 的工作流体验和架构思路，因此很适合学习、实验，以及继续做自己的定制化开发。
+---
 
-## 项目简介
+## 二、整体架构
 
-MiniCode 围绕一个 terminal-first agent loop 构建：
+```mermaid
+flowchart LR
+  U[统一用户入口] --> S[Supervisor<br/>gpt-6.1-sol]
+  S --> E[Executor<br/>deepseek-v4-pro-0813]
+  E --> H[Trusted Host<br/>受控文件/工具白名单]
+  H --> V[Docker Independent Validator<br/>独立编译 + 行为验收]
+  V --> C[Checkpoint]
+  C --> CO[Coordinator]
+  CO --> D[Shadow Diagnosis<br/>证据驱动根因诊断]
+  D --> R[Controlled Repair<br/>受控自主修复]
+```
 
-- 接收用户请求
-- 检查当前工作区
-- 在需要时调用工具
-- 修改文件前先 review
-- 在同一个终端会话里返回最终结果
+### 双模型协同与联合 E2E
 
-整个项目有意保持紧凑，让主控制流、工具模型和 TUI 行为更容易理解和扩展。
+Supervisor 受限规划 + Executor 候选生成，经 Task–Run–Attempt 身份与预算账本绑定。**通用多文件 Coding Task 部署候选已冻结（Controller + 通用 Validator 资产 + shipment label 多文件 Task + 完整合同摘要），执行交接完成；正式双模型 Docker 联合 E2E 已就绪，待分阶段授权执行。**
 
-## 核心作者
+### Docker Sandbox 与 Independent Validator
 
-<table>
-  <tr>
-    <td align="center" valign="top" width="20%">
-      <a href="https://github.com/LiuMengxuan04">
-        <img src="https://github.com/LiuMengxuan04.png?size=160" width="96" height="96" alt="LiuMengxuan04" /><br />
-        <strong>Liu Mengxuan</strong>
-      </a>
-      <br />
-      <sub><strong>发起者</strong></sub>
-      <br />
-      <sub>主导 TypeScript 主仓库、核心工作流、MCP/Skills、TUI 与文档。</sub>
-    </td>
-    <td align="center" valign="top" width="20%">
-      <a href="https://github.com/GateJustice">
-        <img src="https://github.com/GateJustice.png?size=160" width="96" height="96" alt="GateJustice" /><br />
-        <strong>GateJustice</strong>
-      </a>
-      <br />
-      <sub><strong>共同发起者</strong></sub>
-      <br />
-      <sub>贡献长会话上下文系统，包括 usage 记账、自动压缩和 context collapse。</sub>
-    </td>
-    <td align="center" valign="top" width="20%">
-      <a href="https://github.com/harkerhand">
-        <img src="https://github.com/harkerhand.png?size=160" width="96" height="96" alt="harkerhand" /><br />
-        <strong>harkerhand</strong>
-      </a>
-      <br />
-      <sub><strong>MiniCode-rs</strong></sub>
-      <br />
-      <sub>Rust 版本主要作者。</sub>
-    </td>
-    <td align="center" valign="top" width="20%">
-      <a href="https://github.com/QUSETIONS">
-        <img src="https://github.com/QUSETIONS.png?size=160" width="96" height="96" alt="QUSETIONS" /><br />
-        <strong>QUSETIONS</strong>
-      </a>
-      <br />
-      <sub><strong>MiniCode-Python</strong></sub>
-      <br />
-      <sub>Python 版本主要作者。</sub>
-    </td>
-    <td align="center" valign="top" width="20%">
-      <a href="https://github.com/GoDiao">
-        <img src="https://github.com/GoDiao.png?size=160" width="96" height="96" alt="GoDiao" /><br />
-        <strong>GoDiao</strong>
-      </a>
-      <br />
-      <sub><strong>核心贡献者</strong></sub>
-      <br />
-      <sub>贡献分层 memory、/init、会话恢复和 TUI 交互改进。</sub>
-    </td>
-  </tr>
-</table>
+候选在 Docker 隔离容器独立编译 + 独立行为验证。核心不变量：**可信控制面独立决定验收**——候选不能控制测试、不能伪造 stdout/PASS、退出码 0 但行为错误仍被拒绝。
 
-简介根据主仓库与多语言分支提交记录归纳。更多贡献者请以仓库提交历史为准。
+### Task–Run–Attempt 执行溯源
 
-## 多语言版本
+每次执行绑定 taskId/runId/attemptId + 候选摘要 + 测试摘要 + 镜像身份，形成不可变证据链。
 
-- TypeScript（本仓库）：[MiniCode](https://github.com/LiuMengxuan04/MiniCode)
-- Rust 版本：[MiniCode-rs](https://github.com/harkerhand/MiniCode-rs/tree/master)
-- Python 版本：[MiniCode-Python](https://github.com/QUSETIONS/MiniCode-Python)
-- Go 版本：[MiniCode-go](https://github.com/ssbsunshengbo/MiniCode)
-- Java 版本：[MiniCode4j](https://github.com/hobbescalvin414-tech/minicode4j/tree/feat/default-ts-ui)
+---
 
-## 产品展示页
+## 三、确定性优先的证据驱动根因诊断
 
-- 在浏览器中打开 [docs/index.html](./docs/index.html)，即可查看可视化产品介绍页面。
-- GitHub Pages 推荐访问地址：`https://liumengxuan04.github.io/MiniCode/`
+1. **确定性分类**：从冻结 T0 证据区分外层异常 / 第一条底层错误 / 已验证根因 / 未验证假设，无需模型即可归类故障族。
+2. **AI 假设（仅证据不足时）**：候选根因假设明确标注 `HYPOTHESIS`。
+3. **独立验证**：引用真实性、内容一致性、阶段归属、任务身份、因果支持由控制侧独立核验——**引用存在 ≠ 根因已验证**，根因保持 `NOT_VERIFIED` 直到独立证据闭环。
 
-## 为什么选择 MiniCode
+### Shadow Diagnosis（只读）
 
-MiniCode 适合你，如果你想要：
+默认只读，不修改正式工作区；诊断证据固定时间点，避免「事后聪明」数据泄漏。
 
-- 一个轻量级 coding assistant，而不是庞大的平台
-- 一个带 tool calling、transcript 和命令工作流的终端 UI
-- 一个很适合阅读和二次开发的小代码库
-- 一个可用于学习类 Claude Code agent 架构的参考实现
+### 受控自主修复
 
-## 核心能力
+修复建立新候选身份 + 新验收证据；越权/重放/预算超限/自验收均拒绝；生产路径 `retryAllowed=false`。
 
-- 单轮支持多步工具执行，形成 `model -> tool -> model` 闭环。
-- 提供全屏终端交互界面，支持输入历史、transcript 滚动、slash 命令菜单和审批交互。
-- 会话按项目隔离持久化，支持恢复、重命名、分叉和压缩。
-- 上下文统计优先使用 provider usage，并支持 tail estimate、自动压缩、上下文折叠和裁剪压缩。
-- 内置文件、搜索、编辑、命令执行、Web fetch/search、澄清提问等工具。
-- 支持通过 `SKILL.md` 发现本地 skills，也支持通过 stdio 或远程 HTTP 接入 MCP tools/resources/prompts。
-- 文件修改前先 review diff，并对路径和命令执行做权限检查。
-- 超大工具结果会落盘保存，并在上下文里替换成短预览和文件路径，减少长输出对对话空间的挤占。
+---
 
-完整命令、配置示例、会话机制和 Skills/MCP 用法已经移到 [详细使用指南](./USAGE_ZH.md)。
+## 四、真实故障数据集与多基线评测
 
-## 安装
+- **73 个真实工程故障案例、88 次故障记录、72 道诊断题、216 个评价槽位**。
+- 相比完整上下文 LLM 基线：**证据引用正确率 +4.8pp，无支持假设比例 −5.1pp**。
+- 历史诊断响应离线协议通过率 **14.4% → 78.4%**。
+- **C2 确定性诊断**确认 5 个历史故障机制，无需新增模型调用；**主动证据核验**已实现。
+- 真实开源项目 **Signal K 切片修复后 6/6 项独立行为测试通过**。
+
+### 实验阶段严格区分
+
+| 标签 | 内容 | 状态 |
+| --- | --- | --- |
+| E1 | 真实双模型 Coding + Trusted Host + Docker Independent Validator + Checkpoint + Coordinator 联合 E2E（限定范围） | **已完成（普通任务兼容性仍有限制）** |
+| E2/E3 | 诊断评价轮次（72 题 / 216 槽） | 已执行（离线协议） |
+| C1 | 确定性诊断 | 已执行 |
+| C2 development/capture-eval | 混合诊断开发 + 证据采集评价 | 已执行（2026-11-28） |
+| **C2 independent** | **C2 独立实验** | **尚未执行（不宣称完成）** |
+| 开发回归 / 离线协议回放 | 历史回归 + 离线回放 | 与正式实验严格区分 |
+
+---
+
+## 五、Workbench（证据控制台）
+
+Web 证据控制台提供 Task/Run/Attempt 溯源、故障 Capture/Shadow/Reference、诊断结果与五层评价可视化（`src/web/` + `web/`，截图见 `docs/`）。
+
+---
+
+## 六、安装与运行
 
 ```bash
-cd mini-code
 npm install
-npm run install-local
+npm run check && npm run check:tests
+node test/run-tests.mjs
+
+# 统一用户入口（PREPARE / START / QUERY）
+node --import tsx src/multi-agent/unified-user-cli.ts prepare --workspace <path> --task "..." --supervisor gpt-6.1-sol --executor deepseek-v4-pro-0813
 ```
 
-安装器会询问模型名称、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_AUTH_TOKEN`。默认配置保存在：
+---
 
-- `~/.mini-code/settings.json`
-- `~/.mini-code/mcp.json`
+## 七、从 MiniCode 演进
 
-可通过 `MINI_CODE_HOME` 自定义配置目录，通过 `MINI_CODE_BIN_DIR` 自定义启动器目录。更多安装细节见 [详细使用指南](./USAGE_ZH.md#安装细节)。
+CauseTrail 源自 [MiniCode](https://github.com/LiuMengxuan04/MiniCode)（MIT），在 `study/phase-8-real-agent-e2e` 分支演进：
 
-## 快速开始
+- **MiniCode（Phase 1–7）**：轻量终端编码助手（Planner/Executor、Docker 沙箱抽象、离线 Trace、真实 Planner 接入）。
+- **Phase 8（CauseTrail 起点）**：gated 双模型工作流、Trusted Host、受控修复、可信编码工具、独立审计受控多步工作流。
+- **P0/P1/P2（证据驱动诊断 + 产品化）**：确定性优先诊断、Shadow Diagnosis、C2 混合诊断、真实故障数据集、五层评价、通用多文件 Coding + 独立 Validator、统一用户入口（2026-11 未提交成果）。
 
-运行安装后的命令：
+演进主线：**从「模型生成代码」到「每次决策可被证据独立验收」**。
 
-```bash
-minicode
-```
+---
 
-本地开发模式：
+## 八、许可证与当前限制
 
-```bash
-npm run dev
-```
+- **License**：MIT（Copyright (c) 2026 Liu Mengxuan），保留原始署名。
+- **当前限制**：E1 联合 E2E 已在限定范围完成，但普通任务兼容性仍有限制；C2 独立实验尚未执行；动态假设验证、通用项目支持为**部分实现**（不宣称完全）；普通 Coding Task 恢复待后续阶段。
 
-离线演示模式：
+---
 
-```bash
-MINI_CODE_MODEL_MODE=mock npm run dev
-```
-
-## 常用入口
-
-- `/help`：查看交互帮助。
-- `/tools`：查看当前可用工具。
-- `/skills`：查看当前可发现的 skills。
-- `/mcp`：查看当前 MCP 连接状态。
-- `/status`：查看会话和上下文状态。
-- `/init`：为当前项目生成 `.mini-code/` 与 `MINI.md` 初始化文件。
-- `/memory`：查看本轮实际加载的分层 memory 文件。
-- `/model` / `/model <name>`：查看或切换模型。
-- `/resume`：打开会话选择器。
-- `/compact`：手动压缩上下文。
-
-管理命令包括 `minicode mcp ...` 和 `minicode skills ...`，详见 [命令说明](./USAGE_ZH.md#命令)。
-
-## 文档导航
-
-- [详细使用指南](./USAGE_ZH.md)
-- [Architecture Overview](./ARCHITECTURE.md)
-- [中文架构说明](./ARCHITECTURE_ZH.md)
-- [中文贡献规范](./CONTRIBUTING_ZH.md)
-- [Contribution Guidelines](./CONTRIBUTING.md)
-- [路线图](./ROADMAP_ZH.md)
-- [Roadmap](./ROADMAP.md)
-- [通过 MiniCode 学习 Claude Code 设计](./CLAUDE_CODE_PATTERNS_ZH.md)
-
-## Star 趋势
-
-<p align="center">
-  <a href="https://star-history.com/#LiuMengxuan04/MiniCode&Date">
-    <img
-      alt="Star History Chart"
-      src="https://api.star-history.com/image?repos=LiuMengxuan04/MiniCode&style=landscape1"
-    />
-  </a>
-</p>
-
-## 开发
-
-```bash
-npm run check
-npm test
-```
-
-MiniCode 有意保持小而实用。目标是让整体架构足够清晰、易改造、易扩展。
+*CauseTrail — 让每一次 AI 编码决策都可被证据独立验收。*
