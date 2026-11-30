@@ -5,6 +5,7 @@ import { buildDockerRunSpec, defaultDockerSandboxConfig, validateDockerRunArgs }
 import { SandboxExecutionError, errorMessage } from './errors.js'
 import { OutputLimiter } from './output-limiter.js'
 import { cleanupSnapshot, createWorkspaceSnapshot } from './workspace-snapshot.js'
+import { executeLinuxDockerCandidate } from './linux-docker-candidate.js'
 import type {
   CommandExecutionRequest,
   CommandExecutionResult,
@@ -16,6 +17,7 @@ import type {
 
 export class DockerSandboxExecutor implements CommandExecutor {
   readonly backend = 'docker' as const
+  get supportsDispatchGuard(): true | undefined { return this.config.linuxProfile ? true : undefined }
 
   constructor(
     private readonly config: DockerSandboxConfig = defaultDockerSandboxConfig(),
@@ -23,6 +25,8 @@ export class DockerSandboxExecutor implements CommandExecutor {
   ) {}
 
   async execute(request: CommandExecutionRequest): Promise<CommandExecutionResult> {
+    if (this.config.linuxProfile) return executeLinuxDockerCandidate(this.config, request, this.runner, this.runner === runDockerCli)
+    if (request.beforeDispatch) throw new Error('DISPATCH_GUARD_REQUIRES_HOST_BACKEND')
     const startedAt = Date.now()
     const runId = request.runId ?? randomUUID()
     const timeoutMs = bounded(request.timeoutMs ?? this.config.defaultTimeoutMs, this.config.maxTimeoutMs, 'timeout')
@@ -217,9 +221,10 @@ function failureResult(
 
 export async function runDockerCli(
   args: string[],
-  options: { cwd?: string; timeoutMs: number; maxOutputBytes: number },
+  options: { cwd?: string; timeoutMs: number; maxOutputBytes: number; signal?: AbortSignal },
 ): Promise<DockerCliResult> {
   return new Promise((resolve, reject) => {
+    options.signal?.throwIfAborted()
     const startedAt = Date.now()
     const stdout = new OutputLimiter(options.maxOutputBytes)
     const stderr = new OutputLimiter(options.maxOutputBytes)
@@ -228,20 +233,31 @@ export async function runDockerCli(
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let timedOut = false
+    let killTimer: ReturnType<typeof setTimeout> | undefined
+    const terminate = () => {
+      child.kill('SIGTERM')
+      killTimer ??= setTimeout(() => child.kill('SIGKILL'), 2_000)
+      killTimer.unref()
+    }
+    const abort = () => terminate()
+    options.signal?.addEventListener('abort', abort, { once: true })
     const timer = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
-      setTimeout(() => child.kill('SIGKILL'), 2_000).unref()
+      terminate()
     }, options.timeoutMs)
 
     child.stdout.on('data', chunk => stdout.push(chunk))
     child.stderr.on('data', chunk => stderr.push(chunk))
     child.on('error', error => {
       clearTimeout(timer)
+      clearTimeout(killTimer)
+      options.signal?.removeEventListener('abort', abort)
       reject(error)
     })
     child.on('close', (exitCode, signal) => {
       clearTimeout(timer)
+      clearTimeout(killTimer)
+      options.signal?.removeEventListener('abort', abort)
       const out = stdout.result()
       const err = stderr.result()
       resolve({

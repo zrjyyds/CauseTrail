@@ -1,0 +1,5 @@
+.live-output { border: 1px solid #407b69; background: #0c1917; margin: 24px 0; padding: 24px; }
+.live-output h2 { font-size: 18px; color: #a5e8c9; }
+.live-states { display: flex; flex-wrap: wrap; gap: 12px; color: #a5e8c9; font: 12px/1.6 Consolas, monospace; }
+.live-output p { font: 12px monospace; color: #a0b4ab; }
+.live-output pre { max-height: 440px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: #d0e8dd; font: 12px/1.7 Consolas, monospace; }

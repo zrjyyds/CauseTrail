@@ -1,6 +1,4 @@
-import { spawn } from 'node:child_process'
 import { z } from 'zod'
-import { registerBackgroundShellTask } from '../background-tasks.js'
 import { createCommandExecutor } from '../execution/index.js'
 import type { ToolDefinition } from '../tool.js'
 import { resolveToolPath } from '../workspace.js'
@@ -239,31 +237,27 @@ export const runCommandTool: ToolDefinition<Input> = {
       await context.permissions?.ensureCommand(command, args, effectiveCwd)
     }
 
-    if (useShell && backgroundShell) {
-      const child = spawn(command, args, {
-        cwd: effectiveCwd,
-        env: process.env,
-        detached: true,
-        stdio: 'ignore',
-      })
-      child.unref()
-
-      const backgroundTask = registerBackgroundShellTask({
-        command: stripTrailingBackgroundOperator(input.command),
-        pid: child.pid ?? -1,
-        cwd: effectiveCwd,
-      })
-
-      return {
-        ok: true,
-        output: `Background command started.\nTASK: ${backgroundTask.taskId}\nPID: ${backgroundTask.pid}`,
-        backgroundTask,
-      }
-    }
-
-    const executor = createCommandExecutor({ name: context.command_options?.backend })
+    // No currently admitted backend proves strict S1, including caller-supplied executors.
+    if (context.command_options?.requireStrictWorkspaceWrite) createCommandExecutor({
+      name: context.command_options.backend, requireStrictWorkspaceWrite: true,
+    })
+    const commandOptions = context.command_options
+    const executor = commandOptions?.executor ?? createCommandExecutor({ name: commandOptions?.backend,
+      runtimeRoot: commandOptions?.runtimeRoot, linuxProfile: commandOptions?.linuxProfile })
+    if (commandOptions?.linuxProfile && executor.backend !== 'docker') throw new Error('COMMAND_EXECUTOR_BACKEND_MISMATCH')
     assertRuntimeExecutionDispatch()
+    if (commandOptions?.beforeDispatch && executor.backend !== 'host' && !executor.supportsDispatchGuard) {
+      throw new Error('DISPATCH_GUARD_REQUIRES_HOST_BACKEND')
+    }
+    if (useShell && backgroundShell) {
+      // Detached spawn bypasses the selected executor's token, environment and process ownership.
+      return { ok: false, output: 'BACKGROUND_COMMAND_REQUIRES_SUPERVISED_EXECUTOR' }
+    }
     const result = await executor.execute({
+      beforeDispatch: context.command_options?.beforeDispatch,
+      taskId: commandOptions?.taskId,
+      runId: commandOptions?.runId,
+      signal: commandOptions?.signal,
       command,
       args,
       workingDirectory: effectiveCwd,
@@ -274,7 +268,7 @@ export const runCommandTool: ToolDefinition<Input> = {
       trace: context.observer,
       turnIndex: context.turnIndex,
     })
-    context.observe_command_result?.(Object.freeze({ ...result }))
+    context.observe_command_result?.(Object.freeze(result))
 
     if (result.errorCode) {
       return {

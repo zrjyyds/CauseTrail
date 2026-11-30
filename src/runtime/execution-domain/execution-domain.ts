@@ -101,6 +101,7 @@ export type ExecutionDomainCheckpointGuard = Readonly<{
   active: () => boolean
   approved?: () => boolean
   assertCompletionCurrent?: () => void
+  requiredForCompletion?: boolean
 }>
 
 export class ExecutionDomainError extends Error {
@@ -647,6 +648,9 @@ export class ExecutionDomain {
     // Check after every approval predicate; transition writes status before its first await.
     for (const checkpointId of this.handoff.mandatory_checkpoints) {
       this.checkpointGuards.get(checkpointId)?.assertCompletionCurrent?.()
+    }
+    for (const [checkpointId, guard] of this.checkpointGuards) {
+      if (guard.requiredForCompletion === true && !this.handoff.mandatory_checkpoints.includes(checkpointId)) guard.assertCompletionCurrent?.()
     }
     await this.transition('COMPLETED')
   }

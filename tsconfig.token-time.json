@@ -1,0 +1,18 @@
+{
+  "extends": "./tsconfig.test.json",
+  "compilerOptions": { "skipLibCheck": true, "lib": ["ES2022", "ES2023.Array", "DOM", "DOM.Iterable"] },
+  "include": [
+    "src/**/*.ts",
+    "scripts/prepare-causetrail-formal-live.ts",
+    "scripts/read-causetrail-run-metrics.ts",
+    "test/trial-token-*.ts",
+    "test/trial-joint-controller.test.ts",
+    "test/trial-local-process.test.ts",
+    "test/trial-formal-live-contract.test.ts",
+    "test/trial-bounded-fee.test.ts",
+    "test/execution-same-process-trial-launcher.test.ts",
+    "test/execution-independent-validator-checkpoint.test.ts",
+    "test/execution-final-joint-readiness.test.ts",
+    "test/execution-coding-v2-completion-adapter.test.ts"
+  ]
+}

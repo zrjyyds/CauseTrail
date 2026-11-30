@@ -1,4 +1,8 @@
 export type ProviderUsage = {
+  cachedInputTokens?: number
+  reasoningTokens?: number
+  totalTokensSource?: 'PROVIDER_REPORTED' | 'SUM_OF_REPORTED_COMPONENTS'
+  responsesRaw?: { input_tokens: number; output_tokens: number; total_tokens: number }
   inputTokens: number
   outputTokens: number
   totalTokens: number

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createHash, generateKeyPairSync } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { budgetAllocationForLimits, sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
@@ -16,15 +16,30 @@ import { RuntimeContextFactory, ExecutionDomainRegistry, createBudgetGrant, crea
   createCheckpointDecision } from '../src/runtime/index.js'
 import { FileResourceScope } from '../src/runtime/permission/file-resource-scope.js'
 import { ToolRegistry } from '../src/tool.js'
-import { createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
+import { createLegacyCodingEvidenceTools as createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
 import type { AgentStep } from '../src/types.js'
 import { trustedLookup } from './trusted-authorization-fixture.js'
+import { createOfflineCodingV2Host } from '../src/multi-agent/trusted-executor-host.js'
+import { signOfflineCodingV2 } from '../src/multi-agent/coding-authorization-v2.js'
 
 export const BEFORE_SOURCE = 'export function add(a, b) { return a - b }\n'
 export const AFTER_SOURCE = 'export function add(a, b) { return a + b }\n'
 export const codingSha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
 const model = { provider_id: 'coding-offline', model_id: 'scripted-coding-executor', model_version: 'offline' }
 export type CodingFixtureOptions = {
+  commandTimeoutMs?: number
+  attemptIds?: Readonly<{ A: string; B: string }>
+  candidateExecution?: (root: string) => NonNullable<Parameters<typeof createOfflineCodingV2Host>[0]['candidateExecution']>
+  workspaceParent?: string
+  registerCleanup?: (cleanup: () => Promise<void>) => void
+  identity?: { taskId: string; runId: string; sessionId: string }
+  preserveWorkspace?: boolean
+  beforeCodingAuthorization?: (input: { proposal: Extract<SupervisorPlanningResult, { ok: true }>;
+    workspaceRoot: string; sourcePath: string; testPath: string; initialSource: string; testSource: string }) => Promise<void>
+  bridgeFactory?: (input: { handoffBridge: SupervisorHandoffBridge; router: ExplicitModelRouter;
+    coding: ConstructorParameters<typeof ExecutorSingleStepBridge>[3]; base: Omit<SingleStepRequest, 'stepId' | 'attemptId'>;
+    v2Host: Awaited<ReturnType<typeof createOfflineCodingV2Host>> | undefined }) => ExecutorSingleStepBridge
+  codingV2?: { sourceFile: string; initial: string; fixed: string; runner: string }
   patch?: string; requestedPath?: string; noWrite?: boolean; testMode?: 'FAIL' | 'PASS_TEXT_FAIL' | 'LARGE_OUTPUT'
   reviewAll?: boolean; finalReview?: boolean; failFinalCriterion?: boolean; toolBudget?: number; providerBudget?: number
   afterWrite?: () => Promise<void>; unknownAfterWrite?: boolean
@@ -41,10 +56,23 @@ function response(step: AgentStep, sequence: number, now: string): AgentStep {
 export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
   const now = new Date().toISOString()
   const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString()
-  const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), 'minicode-p0-b-coding-'))
-  const sourcePath = path.join(workspaceRoot, 'add.mjs')
+  const workspaceParent = options.workspaceParent ?? os.tmpdir()
+  const workspaceRoot = await mkdtemp(path.join(workspaceParent, 'minicode-p0-b-coding-'))
+  const workspaceCleanupState: { host?: Awaited<ReturnType<typeof createOfflineCodingV2Host>> } = {}
+  let cleanupPromise: Promise<void> | undefined
+  const cleanupWorkspace = () => cleanupPromise ??= (async () => {
+    workspaceCleanupState.host?.close()
+    assert.equal(path.dirname(path.resolve(workspaceRoot)), path.resolve(workspaceParent))
+    assert.ok(path.basename(workspaceRoot).startsWith('minicode-p0-b-coding-'))
+    if (!options.preserveWorkspace) await rm(workspaceRoot, { recursive: true, force: true })
+  })()
+  options.registerCleanup?.(cleanupWorkspace)
+  const sourceFile = options.codingV2?.sourceFile ?? 'add.mjs'
+  const initialSource = options.codingV2?.initial ?? BEFORE_SOURCE
+  const fixedSource = options.codingV2?.fixed ?? AFTER_SOURCE
+  const sourcePath = path.join(workspaceRoot, sourceFile)
   const testPath = path.join(workspaceRoot, 'check.mjs')
-  const testSource = [
+  const testSource = options.codingV2?.runner ?? [
     "import assert from 'node:assert/strict'",
     "import { add } from './add.mjs'",
     "assert.equal(add(2, 3), 5)",
@@ -53,10 +81,12 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
         : options.testMode === 'LARGE_OUTPUT' ? "console.log('x'.repeat(16384))" : "console.log('real add test passed')",
     '',
   ].join('\n')
-  await writeFile(sourcePath, BEFORE_SOURCE)
+  await mkdir(path.dirname(sourcePath), { recursive: true })
+  await writeFile(sourcePath, initialSource)
   await writeFile(testPath, testSource)
-  const context = new RuntimeContextFactory({ namespace: 'coding-offline' }).create({ task_id: 'coding-task', run_id: 'coding-run',
-    session_id: 'coding-session', agent_id: 'coding-supervisor', agent_role: 'supervisor' })
+  const context = new RuntimeContextFactory({ namespace: 'coding-offline' }).create({ task_id: options.identity?.taskId ?? 'coding-task',
+    run_id: options.identity?.runId ?? 'coding-run', session_id: options.identity?.sessionId ?? 'coding-session',
+    agent_id: 'coding-supervisor', agent_role: 'supervisor' })
   const limits = { max_turns: 8, max_tool_calls: options.toolBudget ?? 2, max_input_tokens: 100000,
     max_output_tokens: 2000, max_provider_attempts: options.providerBudget ?? 4, max_agent_attempts: 4, max_revisions: 4 }
   const rootLimits = { max_turns: 40, max_tool_calls: 20, max_input_tokens: 1000000, max_output_tokens: 20000,
@@ -94,12 +124,27 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
     stepResources: [{ stepId: 'A', resourceIds: ['coding-source'] }, { stepId: 'B', resourceIds: ['coding-source', 'coding-test'] }],
     semanticReview: 'PENDING_REVIEW', executionAuthorized: false,
     evidence: { purpose: 'INITIAL_PLAN', operationId: 'coding-fixture-plan', traceEventIds: [], reservationIds: [], validation: 'PASSED' } }
-  const authority = createCodingEvidenceAuthority()
+  await options.beforeCodingAuthorization?.({ proposal, workspaceRoot, sourcePath, testPath, initialSource, testSource })
   const guardUri = process.env.MINICODE_P0_B_TEST_GUARD
   assert.ok(guardUri?.startsWith('file:'), 'MINICODE_P0_B_TEST_GUARD must identify the reviewed strict offline guard')
-  const codingTools = await createCodingWorkspaceTools({ workspaceRoot, writableFiles: ['add.mjs'], observedFiles: ['add.mjs', 'check.mjs'],
+  const keys = options.codingV2 ? generateKeyPairSync('ed25519') : undefined
+  const command = { command: process.execPath, args: ['check.mjs'], cwd: '.' as const, timeoutMs: options.commandTimeoutMs ?? 5000, maxOutputBytes: 8192,
+    requiredFileSha256: [{ path: sourceFile, sha256: codingSha256(fixedSource) }] }
+  const v2Host = keys && await createOfflineCodingV2Host({ workspaceRoot, taskId: context.run.task_id, runId: context.run.run_id,
+    candidateExecution: options.candidateExecution?.(workspaceRoot),
+    planDigest: sha256Canonical(proposal.plan), planRevision: 1, reviewerKeyId: 'offline-coding-v2-reviewer', reviewerPublicKey: keys.publicKey,
+    files: [{ path: sourceFile, access: 'WRITE', sha256: codingSha256(initialSource) },
+      { path: 'check.mjs', access: 'READ', sha256: codingSha256(testSource) }],
+    budget: { maxOperations: 2, maxMutations: 1, maxTestRuns: 1, maxExecutions: 1, maxRepairs: 0,
+      maxFileBytes: 65536, maxDurationMs: 60000, maxProviderRequests: 0 }, command, nodeOptions: `--import=${guardUri}` })
+  workspaceCleanupState.host = v2Host
+  const v2Authorization = v2Host && keys ? { signed: signOfflineCodingV2(v2Host.request, 'offline-coding-v2-reviewer', keys.privateKey,
+    'APPROVED', 'Fixed offline plan and exact files'), publicKeySpki: keys.publicKey.export({ type: 'spki', format: 'pem' }).toString() } : undefined
+  if (v2Host && v2Authorization) v2Host.authorize(v2Authorization.signed)
+  const authority = v2Host?.authority ?? createCodingEvidenceAuthority()
+  const codingTools = v2Host ?? await createCodingWorkspaceTools({ workspaceRoot, writableFiles: [sourceFile], observedFiles: [sourceFile, 'check.mjs'],
     authority, command: { command: process.execPath, args: ['check.mjs'], cwd: '.', timeoutMs: 5000, maxOutputBytes: 8192,
-      requiredFileSha256: [{ path: 'add.mjs', sha256: codingSha256(AFTER_SOURCE) }] }, nodeOptions: `--import=${guardUri}` })
+      requiredFileSha256: [{ path: sourceFile, sha256: codingSha256(fixedSource) }] }, nodeOptions: `--import=${guardUri}` })
   const calls = { write: 0, test: 0, order: [] as string[] }
   const attempts = { write: 0, test: 0 }
   const tools = new ToolRegistry(codingTools.definitions.map(definition => ({ ...definition,
@@ -135,6 +180,7 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
   const prepared = await handoffBridge.createCandidate(proposal, { handoffId: 'coding-handoff', assignmentId: 'coding-assignment' })
   assert.ok(prepared.ok, JSON.stringify(prepared))
   const candidate = prepared.candidate
+  if (v2Host) assert.equal(candidate.planDigest, v2Host.request.scope.planDigest)
   const approvalRef = 'coding-approval'
   approvals.set(approvalRef, { expiresAt, decision: { schema_version: INTEGRATION_SCHEMA_VERSION,
     review_id: approvalRef, request_id: candidate.approvalRequestId, task_id: context.run.task_id, run_id: context.run.run_id,
@@ -164,7 +210,7 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
   }
   const first: AgentStep = options.noWrite ? { type: 'assistant', content: 'I changed the file successfully', kind: 'final' }
     : { type: 'tool_calls', calls: [{ id: 'coding-write-call', toolName: 'write_file',
-      input: { path: options.requestedPath ?? 'add.mjs', content: options.patch ?? AFTER_SOURCE } }] }
+      input: { path: options.requestedPath ?? sourceFile, content: options.patch ?? fixedSource } }] }
   const provider = new CodingProvider({ provider_id: model.provider_id,
     models: [{ identity: model, capabilities: createModelCapability({ chat: true, stream: false, tool_calling: true, vision: false, context_window: null }) }],
     responses: [response(first, 1, now), response({ type: 'assistant', content: 'The source step finished; tests have not run', kind: 'final' }, 2, now),
@@ -173,13 +219,15 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
       response({ type: 'assistant', content: 'The test command returned; independent approval is still required', kind: 'final' }, 4, now)] })
   const providers = new ProviderRegistry(); providers.registerProvider(provider)
   const router = new ExplicitModelRouter(providers, { executor: model })
-  const policy = { workspaceRoot, targetPath: 'add.mjs', expectedBeforeSha256: codingSha256(BEFORE_SOURCE),
-    expectedAfterSha256: codingSha256(AFTER_SOURCE), testCommand: { command: process.execPath, args: ['check.mjs'], cwd: '.' },
+  const policy = { workspaceRoot, targetPath: sourceFile, expectedBeforeSha256: codingSha256(initialSource),
+    expectedAfterSha256: codingSha256(fixedSource), testCommand: { command: process.execPath, args: ['check.mjs'], cwd: '.' },
     testFiles: [{ path: 'check.mjs', sha256: codingSha256(testSource) }] }
-  const bridge = new ExecutorSingleStepBridge(handoffBridge, router, undefined, { authority, policy })
   const base = { domain, candidate, approvalRef, executorId: domain.context.identity.agent_id,
     budgetGrantId: child.grant_id, budgetGrantDigest: budgetGrantDigest(child) }
-  const coordinator = new ControlledWorkflowCoordinator(bridge, handoffBridge, { ...base, attempts: { A: 'coding-attempt-A', B: 'coding-attempt-B' } })
+  const bridge = options.bridgeFactory?.({ handoffBridge, router, coding: { authority, policy }, base, v2Host })
+    ?? new ExecutorSingleStepBridge(handoffBridge, router, undefined, { authority, policy })
+  const attemptIds = options.attemptIds ?? { A: 'coding-attempt-A', B: 'coding-attempt-B' }
+  const coordinator = new ControlledWorkflowCoordinator(bridge, handoffBridge, { ...base, attempts: attemptIds })
   const records = new Map<string, TrustedCheckpointControlRecord>()
   const control = new CheckpointControlDecisionBridge(handoffBridge, trustedLookup(records), () => new Date(now))
   async function approve(result: SingleStepResult, checkpointId: string) {
@@ -196,18 +244,18 @@ export async function setupCodingFixture(options: CodingFixtureOptions = {}) {
     return accepted
   }
   return { now, context, baseline, parent, child, authority, candidate, handoffBridge, bridge, domain, provider, requests, calls, attempts,
-    base, coordinator, approvals, records, control, approve, policy, workspaceRoot, sourcePath, testPath, testSource,
+    base, coordinator, approvals, records, control, approve, policy, workspaceRoot, sourcePath, testPath, testSource, v2Host, v2Authorization,
     consumedCompletionId: () => consumedCompletionId,
     request: (stepId: 'A' | 'B', additions: Partial<SingleStepRequest> = {}): SingleStepRequest => ({ ...base,
-      stepId, attemptId: `coding-attempt-${stepId}`, ...additions }),
+      stepId, attemptId: attemptIds[stepId], ...additions }),
     checkpoint: (result: SingleStepResult, checkpointId: string) => getSingleStepCheckpoint(result, domain, checkpointId),
     source: async () => readFile(sourcePath, 'utf8'),
     dispose: async () => {
-      assert.equal(path.dirname(path.resolve(workspaceRoot)), path.resolve(os.tmpdir()))
+      assert.equal(path.dirname(path.resolve(workspaceRoot)), path.resolve(workspaceParent))
       assert.ok(path.basename(workspaceRoot).startsWith('minicode-p0-b-coding-'))
       console.log('P0_B_FIXTURE_METRICS=' + JSON.stringify({ workspaceRoot, mockProviderRequests: requests.length,
         toolBodyAttempts: attempts, codingOperations: calls, status: coordinator.readCurrent().status }))
-      await rm(workspaceRoot, { recursive: true, force: true })
+      await cleanupWorkspace()
     } }
 }
 

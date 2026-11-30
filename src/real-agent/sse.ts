@@ -35,10 +35,15 @@ async function readJsonError(response: Response): Promise<string> {
 
 export type SseJsonEvent = {
   data: unknown
+  event?: string
 }
 
 export type SseReadOptions = {
   onEvent?: (event: SseJsonEvent) => void
+  requireDone?: boolean
+  collect?: boolean
+  maxBytes?: number
+  signal?: AbortSignal
 }
 
 function parseSseEvent(rawEvent: string): SseJsonEvent | 'done' | null {
@@ -54,9 +59,10 @@ function parseSseEvent(rawEvent: string): SseJsonEvent | 'done' | null {
   const data = dataLines.join('\n').trim()
   if (data === '[DONE]') return 'done'
   try {
-    return { data: JSON.parse(data) as unknown }
-  } catch (error) {
-    throw new SseStreamError(`Invalid SSE JSON event: ${redactError(error instanceof Error ? error.message : String(error))}`, 'MALFORMED_STREAM')
+    const name = rawEvent.split('\n').filter(line => line.startsWith('event:')).at(-1)?.slice(6).trim()
+    return { data: JSON.parse(data) as unknown, ...(name ? { event: name } : {}) }
+  } catch {
+    throw new SseStreamError('Invalid SSE JSON event', 'MALFORMED_STREAM')
   }
 }
 
@@ -73,6 +79,10 @@ export async function readSseJsonEvents(
   options: SseReadOptions = {},
 ): Promise<SseJsonEvent[]> {
   if (!response.ok) {
+    if (options.requireDone === false) {
+      void response.body?.cancel().catch(() => {})
+      throw new SseStreamError(`SSE HTTP ${response.status}`, 'HTTP_ERROR', response.status)
+    }
     throw new SseStreamError(`SSE request failed: ${await readJsonError(response)}`, 'HTTP_ERROR', response.status)
   }
   const contentType = response.headers.get('content-type') ?? ''
@@ -84,15 +94,23 @@ export async function readSseJsonEvents(
   }
 
   const reader = response.body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
   const events: SseJsonEvent[] = []
   let buffer = ''
   let sawDone = false
+  let bytes = 0
+  let count = 0
+  const interrupted = () => { void reader.cancel().catch(() => {}) }
+  options.signal?.addEventListener('abort', interrupted, { once: true })
+  if (options.signal?.aborted) interrupted()
 
   try {
     while (true) {
       const { done, value } = await reader.read()
+      if (options.signal?.aborted) throw new SseStreamError('Stream aborted', 'STREAM_ABORTED')
       if (done) break
+      bytes += value.byteLength
+      if (bytes > (options.maxBytes ?? 8 * 1024 * 1024)) throw new SseStreamError('Stream limit exceeded', 'STREAM_LIMIT')
       buffer += decoder.decode(value, { stream: true })
       buffer = normalizeSseBuffer(buffer)
 
@@ -103,28 +121,30 @@ export async function readSseJsonEvents(
         const event = parseSseEvent(rawEvent)
         if (event === 'done') {
           sawDone = true
-          break
-        }
-        if (event) {
-          events.push(event)
+          if (options.requireDone !== false) break
+        } else if (event) {
+          if (++count > 8192 || (sawDone && options.requireDone === false)) throw new SseStreamError('Invalid trailing stream', 'MALFORMED_STREAM')
+          if (options.collect !== false) events.push(event)
           options.onEvent?.(event)
         }
         boundary = buffer.indexOf('\n\n')
       }
-      if (sawDone) break
+      if (sawDone && options.requireDone !== false) break
     }
   } catch (error) {
     if (error instanceof SseStreamError) throw error
     if (error instanceof Error && error.name === 'AbortError') throw error
     throw new SseStreamError('SSE stream read failed', 'STREAM_INTERRUPTED')
   } finally {
+    options.signal?.removeEventListener('abort', interrupted)
     // A cloned/teed Response can defer cancellation until the other branch ends.
     // Request cancellation without blocking the consumer on that unrelated branch.
     void reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 
-  if (!sawDone) {
+  if (options.requireDone === false && (decoder.decode() || buffer.trim())) throw new SseStreamError('Unterminated SSE frame', 'STREAM_INTERRUPTED')
+  if (!sawDone && options.requireDone !== false) {
     throw new SseStreamError('SSE stream ended before [DONE]', 'STREAM_INTERRUPTED')
   }
   return events

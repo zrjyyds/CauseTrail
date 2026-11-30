@@ -176,11 +176,14 @@ export class SupervisorHandoffBridge {
     if (workflow === undefined) return
     const invalid = () => reject('AUTHORITY', 'WORKFLOW_CHECKPOINT_POLICY_INVALID')
     const entries = plan.steps.filter(step => step.dependsOn.length === 0)
-    if (entries.length !== 1 || plan.steps.some(step => step.id !== entries[0].id
-      && (step.dependsOn.length !== 1 || step.dependsOn[0] !== entries[0].id))) invalid()
+    if (entries.length !== 1 || (plan.steps.length === 2
+      ? plan.steps.some(step => step.id !== entries[0].id
+        && (step.dependsOn.length !== 1 || step.dependsOn[0] !== entries[0].id))
+      : plan.steps.some((step, index) => index > 0
+        && (step.dependsOn.length !== 1 || step.dependsOn[0] !== plan.steps[index - 1].id)))) invalid()
     if (!workflow || typeof workflow !== 'object' || Array.isArray(workflow)
       || Object.keys(workflow).length !== 2 || !Object.hasOwn(workflow, 'stepCheckpoints')
-      || !Object.hasOwn(workflow, 'finalCheckpointId') || plan.steps.length !== 2
+      || !Object.hasOwn(workflow, 'finalCheckpointId') || plan.steps.length < 2 || plan.steps.length > 10
       || !workflow.stepCheckpoints || typeof workflow.stepCheckpoints !== 'object'
       || Array.isArray(workflow.stepCheckpoints)) invalid()
     const stepIds = Object.keys(workflow.stepCheckpoints)

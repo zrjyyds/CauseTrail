@@ -42,6 +42,8 @@ function cloneUsage(value: ProviderUsage): ProviderUsage {
     || !Number.isInteger(value.totalTokens)
     || value.totalTokens < 0
     || typeof value.source !== 'string'
+    || (value.cachedInputTokens !== undefined && (!Number.isSafeInteger(value.cachedInputTokens) || value.cachedInputTokens < 0 || value.cachedInputTokens > value.inputTokens))
+    || (value.reasoningTokens !== undefined && (!Number.isSafeInteger(value.reasoningTokens) || value.reasoningTokens < 0 || value.reasoningTokens > value.outputTokens))
   ) {
     throw new TypeError('usage must contain non-negative token counts and source')
   }
@@ -50,6 +52,9 @@ function cloneUsage(value: ProviderUsage): ProviderUsage {
     outputTokens: value.outputTokens,
     totalTokens: value.totalTokens,
     source: value.source,
+    ...(value.cachedInputTokens === undefined ? {} : { cachedInputTokens: value.cachedInputTokens }),
+    ...(value.reasoningTokens === undefined ? {} : { reasoningTokens: value.reasoningTokens }),
+    ...(value.totalTokensSource === undefined ? {} : { totalTokensSource: value.totalTokensSource }),
   })
 }
 

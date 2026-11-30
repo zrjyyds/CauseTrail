@@ -9,7 +9,7 @@ import { budgetAllocationForLimits, sha256Canonical } from '../src/integration/s
 import { CheckpointControlDecisionBridge, type TrustedCheckpointControlRecord } from '../src/multi-agent/checkpoint-control-decision-bridge.js'
 import { codingSha256, createCodingEvidenceAuthority, type CodingEvidenceAuthority,
   type CodingEvidencePolicy } from '../src/multi-agent/coding-execution-evidence.js'
-import { createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
+import { createLegacyCodingEvidenceTools as createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
 import { ControlledRepairCoordinator, createRepairWorkflowAttempt,
   type RepairWorkflowAttempt } from '../src/multi-agent/controlled-repair-coordinator.js'
 import { ExecutorSingleStepBridge, getSingleStepCodingEvidence,

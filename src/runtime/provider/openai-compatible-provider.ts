@@ -53,6 +53,7 @@ export type OpenAICompatibleProviderOptions = Readonly<{
   sourcePath?: string
   /** Trusted runner guard, called before every physical HTTP dispatch, including retries. */
   beforePhysicalAttempt?: () => void
+  onInternalTimeout?: () => void
 }>
 
 function normalizedRegistrations(
@@ -100,6 +101,7 @@ function adapterConfig(
     streamIncludeUsage: options.stream_include_usage ?? false,
     streamToolCallIdPrefix: options.stream_tool_call_id_prefix,
     chatCompletionsPath: options.chat_completions_path ?? '/v1/chat/completions',
+    chatOutputLimitParameter: options.chat_output_limit_parameter,
     mcpServers: {},
     sourcePath,
   }
@@ -186,6 +188,7 @@ export class OpenAICompatibleProvider extends BaseModelProvider {
           config,
           tools,
           fetchImpl,
+          onInternalTimeout: options.onInternalTimeout,
           sleep,
           }),
         })

@@ -25,6 +25,8 @@
     "test/controlled-repair*.test.ts",
     "test/repair-*.test.ts",
     "test/dual-model-*.test.ts",
+    "test/reviewer-*.test.ts",
+    "test/scoped-reviewer-request.test.ts",
     "test/supervisor-repair-planning.test.ts",
     "test/checkpoint-*.test.ts",
     "test/semantic-review-control-adoption*.test.ts",

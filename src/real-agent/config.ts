@@ -34,6 +34,7 @@ export type ResolvedRealAgentConfig = {
   model: string
   requestTimeoutMs: number
   maxOutputTokens: number
+  chatOutputLimitParameter?: 'max_tokens' | 'max_completion_tokens'
   temperature?: number
   responseFormat?: Record<string, unknown>
   maxRetries: number

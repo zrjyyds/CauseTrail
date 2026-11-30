@@ -8,7 +8,7 @@ import type { LeaseToken } from './runtime/durable-state/workflow-state-store.js
 import type { DurableSideEffectStore } from './runtime/durable-state/workspace-side-effects.js'
 import type { DurableWorkflowStateStore } from './runtime/durable-state/workflow-state-store.js'
 import type { WorkloadAdmissionGuard } from './runtime/durable-state/process-lifecycle.js'
-import type { CommandExecutionResult } from './execution/types.js'
+import type { CommandExecutionResult, CommandExecutor, DockerSandboxConfig } from './execution/types.js'
 import type { CodingArtifact } from './multi-agent/coding-execution-evidence.js'
 
 export type ExactWriteMutationContext = Readonly<{
@@ -34,10 +34,18 @@ export type ToolContext = {
   side_effects?: ExactWriteMutationContext
   /** Trusted host configuration; never exposed in a model tool schema. */
   command_options?: Readonly<{
-    backend: 'host'
+    backend: 'host' | 'docker'
+    linuxProfile?: DockerSandboxConfig['linuxProfile']
+    runtimeRoot?: string
+    taskId?: string
+    runId?: string
+    signal?: AbortSignal
     timeoutMs: number
     maxOutputBytes: number
     environment: Readonly<Record<string, string>>
+    beforeDispatch?: () => void
+    requireStrictWorkspaceWrite?: boolean
+    executor?: CommandExecutor
   }>
   observe_command_result?: (result: Readonly<CommandExecutionResult>) => void
 }

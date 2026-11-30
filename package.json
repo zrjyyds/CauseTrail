@@ -7,6 +7,14 @@
     "minicode": "./bin/minicode"
   },
   "scripts": {
+    "live:metrics": "tsx scripts/read-causetrail-run-metrics.ts",
+    "diagnostic:demo": "tsx scripts/run-diagnostic-demo.ts",
+    "streaming:demo": "tsx scripts/run-streaming-demo.ts",
+    "streaming:test": "tsx --test test/responses-streaming.test.ts",
+    "web:build": "npm --prefix web run build",
+    "web": "tsx scripts/serve-web.ts",
+    "web:check": "tsc --noEmit -p web/tsconfig.json",
+    "web:test": "tsx --test test/web-console.test.ts",
     "dev": "tsx src/index.ts",
     "live-a:production": "tsx src/multi-agent/live-a-production-cli.ts",
     "check": "tsc --noEmit",

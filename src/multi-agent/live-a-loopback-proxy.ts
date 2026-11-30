@@ -1,7 +1,7 @@
 import type { Dispatcher } from 'undici'
 
 /** Strict spelling avoids URL normalization accepting alternate IPs or hidden credentials. */
-function proxyURL(value: unknown): string | undefined {
+export function parseLiveALoopbackProxyURL(value: unknown): string | undefined {
   if (value === undefined) return undefined
   if (typeof value !== 'string' || value !== value.trim()
     || !/^http:\/\/(?:127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}\/?$/.test(value)) {
@@ -19,7 +19,7 @@ function proxyURL(value: unknown): string | undefined {
 
 /** Session-private adapter. No environment, global dispatcher, credential or network probing. */
 export async function createLiveALoopbackProxyFetch(nativeFetch: typeof fetch, configured: unknown) {
-  const uri = proxyURL(configured)
+  const uri = parseLiveALoopbackProxyURL(configured)
   if (uri === undefined) return Object.freeze({ fetchImpl: nativeFetch, dispose() {} })
   let dispatcher: Dispatcher
   try {

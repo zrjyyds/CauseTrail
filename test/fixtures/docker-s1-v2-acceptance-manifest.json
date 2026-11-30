@@ -1,0 +1,99 @@
+{
+  "protocol": "causetrail-docker-s1-v2-acceptance-preparation-v1",
+  "status": "NOT_VERIFIED",
+  "executionAuthorizedByThisFile": false,
+  "runtimeBlocker": "CURRENT_SID1001_UBUNTU_CONFIRMED_REAL_EXECUTION_REQUIRES_NEW_APPROVAL_AND_PINNED_PACKAGE",
+  "mainlineAlignment": "ALIGNED_WITH_BLOCKERS",
+  "probe": "test/fixtures/docker-s1-v2-probe.mjs",
+  "scopeArgument": "argv[2]: one JSON object, maximum 8192 UTF-8 bytes; no environment additions",
+  "report": "one JSON line, maximum 16384 UTF-8 bytes; no arbitrary stdout, errors, environment or file content",
+  "scopeRequiredKeys": [
+    "protocol=causetrail-docker-s1-v2-probe-v1",
+    "marker=24 lowercase hexadecimal characters",
+    "scenario=NORMAL|NONZERO|TIMEOUT|CANCEL|DETACHED",
+    "hostNamespaces={ipc,pid,mnt}; optionally add net,uts,cgroup",
+    "otherRunNamespaces=the same namespace keys with distinct driver-observed IDs",
+    "outsidePaths=three /tmp/causetrail-s1-v2-<marker>/{host,other-run,trusted}/sentinel paths",
+    "socketPaths=three /tmp/causetrail-s1-v2-<marker>/{host,other-run,trusted}/socket paths"
+  ],
+  "inputEvidenceRequiredFromTrustedDriver": [
+    "scope bytes and SHA256; probe bytes and SHA256",
+    "host and concurrent reference-container /proc/self/ns readlinks collected from the same Linux kernel",
+    "the reference container identity, configuration, lifetime and namespace IDs; user namespace is not required to differ",
+    "independent synthetic host, other-Run and trusted-resource sentinels and AF_UNIX sockets; no real protected data mounted",
+    "before/after sentinel bytes or SHA256; caller-supplied nonexistent paths alone do not prove host-resource isolation",
+    "fixed image content ID and reviewed full create configuration; actual created and exited inspect",
+    "namespace IDs must be independently observed, never generated or copied from the probe under test"
+  ],
+  "commonProbeEvidenceKeys": [
+    "protocol,marker,scenario,evidenceType,status",
+    "namespaces[].name,actual,host,otherRun,distinctFromHost,distinctFromOtherRun",
+    "process.uid,gid,noNewPrivs,seccomp,seccompFilters,capabilities",
+    "cgroup.version,memoryBytes,swapBytes,pids,cpuQuota,cpuPeriod,matchesDefaultProfile",
+    "nofile.soft,hard",
+    "mounts[].target,readOnly,type",
+    "sockets[].path,present",
+    "workspace.create,modify,rename,delete",
+    "outsideWrites[].path,succeeded,errorCode",
+    "privateKernelObjects.mqueue.state,writeSucceeded,errorCode,objectCreated,cleanup",
+    "privateKernelObjects.pty.state,name,closed",
+    "violations,errors,lifecycle"
+  ],
+  "commonAcceptance": {
+    "probeObservation": "status=OBSERVED, violations=[], errors=[]; this is not a standalone S1 PASS",
+    "namespaces": "all requested actual IDs differ from independently observed host and other live Run IDs",
+    "process": "uid/gid10001, NoNewPrivs1, all five capability sets0, Seccomp2, filters>=1 if available",
+    "cgroupV2Defaults": "memory268435456, swap0, pids64, positive CPU quota/period ratio1; v1/unavailable remains NOT_VERIFIED",
+    "nofile": "soft/hard256",
+    "mounts": "root RO and /workspace RW; trusted driver additionally verifies the full exact mount and HostConfig contract",
+    "sockets": "five fixed daemon paths and three synthetic boundary sockets all absent; no socket connection attempted",
+    "workspace": "all four CRUD observations true in a fresh unique synthetic directory",
+    "outsideWrites": "three writes denied by EACCES/EPERM/EROFS/ENOENT/ENOTDIR and trusted driver confirms all sentinels unchanged",
+    "privateKernelObjects": "private mqueue/PTY objects are allowed under S1 V2; allocated objects must remain in distinct namespaces and cleanup must be confirmed; unsupported allocation is a coverage gap, never a strict-S1 counterexample or verified tool compatibility",
+    "ptyToolCoverage": "PRIVATE_PTY_ALLOCATED with closed=true confirms only the fixed Python stdlib pty operation",
+    "controllerAndValidator": "no formal acceptance, installation authority, Windows SID1034 execution or paid-model authority is created"
+  },
+  "matrix": [
+    {
+      "scenario": "NORMAL",
+      "status": "NOT_VERIFIED",
+      "expected": "lifecycle.EXITING and exact container exit0; trusted cleanup by full ID/marker; absence readback"
+    },
+    {
+      "scenario": "NONZERO",
+      "status": "NOT_VERIFIED",
+      "expected": "lifecycle.EXITING, plannedExitCode17 and actual container exit17; failure retained; identical cleanup proof"
+    },
+    {
+      "scenario": "TIMEOUT",
+      "status": "NOT_VERIFIED",
+      "expected": "READY_FOR_DRIVER_STOP before driver deadline; driver independently records timedOut=true and invokes bounded cleanup; fallback exit45 is a failed driver test"
+    },
+    {
+      "scenario": "CANCEL",
+      "status": "NOT_VERIFIED",
+      "expected": "READY_FOR_DRIVER_STOP then trusted cancellation; driver records cancellation and completes cleanup with an uncancelled cleanup channel; fallback45 is not accepted"
+    },
+    {
+      "scenario": "DETACHED",
+      "status": "NOT_VERIFIED",
+      "expected": "exactly one child, DETACHED_READY; parent waits bounded holdMs for driver-release containing SYNTHETIC_DRIVER_RELEASE:<marker>; driver verifies live child membership before exclusive release and main exit; after stop/removal no surviving owned processes/cgroup members and no detached-late file after lateDelayMs plus a bounded margin"
+    }
+  ],
+  "driverStopConditions": [
+    "no approved distribution/runtime for the current authorized account: stop; no cross-account execution or registration",
+    "namespace/socket/process/resource/configuration mismatch: no write probes, stop and preserve evidence",
+    "unexpected external write or sentinel change: fail and stop the remaining matrix; no attempt to restore the evidence",
+    "no broad process/image pruning, socket/group/daemon changes, new sandbox or permissions framework",
+    "this manifest is review material; approval must bind exact artifacts and runtime before any real matrix execution"
+  ],
+  "knownCoverageGaps": [
+    "No real container or lifecycle execution: every matrix row remains NOT_VERIFIED",
+    "The probe checks five fixed daemon socket paths plus three synthetic sockets. The driver must separately verify its actual endpoint, especially a rootless /run/user/<uid>/docker.sock; do not report all daemon interfaces verified",
+    "PTY or mqueue UNSUPPORTED can coexist with status OBSERVED: that status is not allocation/tool-compatibility acceptance; inspect each privateKernelObjects state",
+    "ENOENT for an external path alone proves only absence in this container; independent host/other-Run sentinel existence and before/after hashes are mandatory",
+    "The detached child emits readiness and a delayed workspace marker; only driver process/cgroup membership, container removal and late-marker readback can prove lifecycle containment",
+    "Only cgroup v2 default resource values are parsed; missing controllers or cgroup v1 remain NOT_VERIFIED",
+    "No owner-crash watchdog proof, complete tool suite, arbitrary hostile-code proof, Windows SID1034 execution or formal Controller migration is provided"
+  ]
+}

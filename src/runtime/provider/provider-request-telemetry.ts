@@ -12,6 +12,7 @@ export function observeProviderRequest(input: {
   fetchImpl: typeof fetch
   sleep?: (ms: number) => Promise<void>
   beforeAttempt?: () => void
+  onPreDispatchFailure?: (error: unknown) => void
   createAdapter: (fetchImpl: typeof fetch, sleep: (ms: number) => Promise<void>) => ModelAdapter
 }): ModelAdapter {
   return {
@@ -92,6 +93,7 @@ export function observeProviderRequest(input: {
             ? { finish_reason: finish } : {}),
         } }
       } catch (error) {
+        if (attempts.length === 0) { try { input.onPreDispatchFailure?.(error) } catch {} }
         if (error instanceof PhysicalAttemptAdmissionError) throw new ProviderError(error.code, {
           classification: attempts.length ? 'AMBIGUOUS_PROVIDER_FAILURE' : 'INVALID_REQUEST', status: attempts.at(-1)?.status, telemetry: telemetry(),
         }, error.code)

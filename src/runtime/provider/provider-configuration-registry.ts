@@ -43,6 +43,7 @@ export type ProviderConfigurationOptions = Readonly<{
   stream_include_usage?: boolean
   stream_tool_call_id_prefix?: string
   chat_completions_path?: string
+  chat_output_limit_parameter?: 'max_tokens' | 'max_completion_tokens'
 }>
 
 export type ProviderConfiguration = Readonly<{
@@ -78,6 +79,7 @@ const ProviderConfigurationSchema = z.object({
     stream_include_usage: z.boolean().optional(),
     stream_tool_call_id_prefix: z.string().min(1).max(128).optional(),
     chat_completions_path: z.string().regex(/^\/[A-Za-z0-9._~!$&'()*+,;=:@%\/-]*$/).optional(),
+    chat_output_limit_parameter: z.enum(['max_tokens', 'max_completion_tokens']).optional(),
   }).strict().optional(),
 }).strict()
 

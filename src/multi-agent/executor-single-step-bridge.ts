@@ -5,6 +5,10 @@ import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics
 import { redactTraceValue } from '../debug/trace-redaction.js'
 import { budgetGrantDigest } from '../runtime/budget/index.js'
 import type { BudgetReservationRecord } from '../runtime/budget/budget-ledger-store.js'
+import { createBudgetedToolRegistry, createBudgetOperationSequence } from '../runtime/budget/runtime-budget-adapters.js'
+import { assertApprovedCandidateApplication, consumeApprovedCandidateOperation, readApprovedCandidateApplicationReceipt,
+  type ApprovedCandidateApplication, type ApprovedCandidateApplicationReceipt } from './approved-candidate-application.js'
+import { assertControlledCodingV2CompletionBound } from './coding-v2-completion-adapter.js'
 import {
   CheckpointRuntime, DeterministicEvidenceValidator, ExecutionDomainStateError, createCheckpointContract,
   createEvidenceRef, createValidationRequest, type ExecutionDomain, type EvidenceRef,
@@ -61,6 +65,7 @@ export type SingleStepEvidence = Readonly<{
     executionFact: ToolExecutionFact; executionOutcome: ToolExecutionObservation['outcome'] }>[]
   traceEventIds: readonly string[]
   requests: readonly ProviderRequestTelemetry[]
+  approvedCandidateApplication?: ApprovedCandidateApplicationReceipt
   ledgerId: string; reservationIds: readonly string[]
   budgetReservations: readonly BudgetReservationRecord[]
   evidenceDigest: string
@@ -139,7 +144,7 @@ export class ExecutorSingleStepBridge {
   private readonly codingContract?: TrustedCodingContract
   constructor(private readonly authorization: SupervisorHandoffBridge, private readonly router: ModelRouter,
     private readonly limits: Readonly<{ maxModelRounds: number; maxToolCalls: number }> = { maxModelRounds: 2, maxToolCalls: 1 },
-    private readonly coding?: CodingEvidenceIntegration) {
+    private readonly coding?: CodingEvidenceIntegration, private readonly application?: ApprovedCandidateApplication) {
     if (!Number.isInteger(limits.maxModelRounds) || limits.maxModelRounds < 1 || limits.maxModelRounds > 4
       || !Number.isInteger(limits.maxToolCalls) || limits.maxToolCalls < 1 || limits.maxToolCalls > 8) throw new TypeError('Invalid single-step limits')
     this.limits = Object.freeze({ ...limits })
@@ -153,6 +158,7 @@ export class ExecutorSingleStepBridge {
       }
       this.codingContract = Object.freeze({ policy: this.coding.policy, authorityIdentity })
     }
+    if (application) assertApprovedCandidateApplication(application, this.coding)
   }
 
   /** Control-side projection; exposes neither the issuer capability nor model-provided identity. */
@@ -333,8 +339,8 @@ export class ExecutorSingleStepBridge {
       if (step.allowedTools.some(tool => tool !== 'none'
         && (!candidate.handoff.allowed_tools.includes(tool) || !domain.tools.checkPermission(tool).allowed))) return rejected('STEP_TOOL_NOT_AUTHORIZED')
       const remaining = await domain.budget.remaining()
-      if ((remaining.turns ?? Infinity) < 1 || (remaining.provider_attempts ?? Infinity) < 1
-        || (remaining.output_tokens ?? Infinity) < 1 || (remaining.input_tokens ?? Infinity) < 1
+      if ((!this.application && ((remaining.turns ?? Infinity) < 1 || (remaining.provider_attempts ?? Infinity) < 1
+        || (remaining.output_tokens ?? Infinity) < 1 || (remaining.input_tokens ?? Infinity) < 1))
         || (step.allowedTools.some(tool => tool !== 'none') && (remaining.tool_calls ?? Infinity) < 1)) return rejected('STEP_BUDGET_INSUFFICIENT')
       // Recheck after asynchronous preflight, then synchronously claim this domain's one-step slot.
       const current = workflow ? workflow.attempts.get(step.id) : attempts.get(domain)
@@ -364,6 +370,7 @@ export class ExecutorSingleStepBridge {
       handoffDigest: domain.handoff.contract_digest, handoffRevision: domain.handoff.handoff_revision,
       tools: progress.observed, traceEventIds: trace.map(event => event.event_id),
       requests: progress.responses.length ? progress.responses : trace.flatMap(event => event.provider_metadata ? [event.provider_metadata] : []),
+      ...(this.application ? { approvedCandidateApplication: readApprovedCandidateApplicationReceipt(this.application) } : {}),
       ledgerId: ledger.ledger_id,
       reservationIds: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)).map(item => item.reservation_id),
       budgetReservations: ledger.reservations.filter(item => !initialReservations.has(item.reservation_id)),
@@ -495,37 +502,59 @@ export class ExecutorSingleStepBridge {
           assertToolOutcomeKnown()
           domain.assertExecutionAllowed(operation); authorizeDispatch()
         } })
-      const route = this.router.routeForAgent('executor')
-      const session = createScopedModelSession(tools, scoped => this.router.createModelAdapter(route, domain.runtime.invocationIdentity, scoped))
-      if (domain.status === 'ADMITTED') await domain.start()
-      await domain.runtime.runTurn({ model: session.model, tools, cwd: scope?.resolution_base ?? '.',
-        maxSteps: this.limits.maxModelRounds,
-        messages: [{ role: 'system', content: 'Execute ONLY the selected approved step. Do not change goals, tools, resources, acceptance or budget. Tool evidence is required; a completion claim is insufficient.' },
-          { role: 'user', content: JSON.stringify({ objective: candidate.plan.objective, constraints: candidate.plan.constraints,
-            taskId: domain.context.run.task_id, planDigest: candidate.planDigest, planRevision: candidate.planRevision,
-            handoffDigest: domain.handoff.contract_digest, step, resources: candidate.stepResourceTargets[step.id],
-            acceptance: step.successCriteria, attemptId: request.attemptId,
-            ...(workflow ? { dependencyResults: (request.dependencyCompletions ?? []).map(record => ({
-              completion: record, evidence: completionOwners.get(record)!.result.evidence,
-            })) } : {}),
-            bounds: this.limits }) }],
-        observer: { onEvent: async event => {
-          if (event.event_type === 'tool_call_started') {
-            const name = String(event.tool_name)
-            const ids = callIds.get(name) ?? []
-            ids.push(String(event.tool_call_id)); callIds.set(name, ids)
-          }
-        } },
-      }, { operation_id: operationId, before_model_request: authorize, execution_authorization: authorizeDispatch,
-        validate_model_step: (response: AgentStep) => {
-          if (response.provider_telemetry) modelResponses.push(response.provider_telemetry)
-          if (response.type === 'tool_calls') {
-            assertToolOutcomeKnown()
-            toolCalls += response.calls.length
-            if (toolCalls > this.limits.maxToolCalls) throw new Error('STEP_TOOL_CALL_LIMIT_EXCEEDED')
-            if (response.calls.some(call => !step.allowedTools.includes(call.toolName))) throw new Error('STEP_TOOL_NOT_AUTHORIZED')
-          }
-        } })
+      if (this.application) {
+        assertControlledCodingV2CompletionBound(domain)
+        const operation = consumeApprovedCandidateOperation(this.application, request, this.coding)
+        if (!step.allowedTools.includes(operation.name)) throw new Error('STEP_TOOL_NOT_AUTHORIZED')
+        if (domain.status === 'ADMITTED') await domain.start()
+        const localTools = tools.withExecutionDelegate(base => createBudgetedToolRegistry({ base, budget: domain.budget,
+          sequence: createBudgetOperationSequence({ run_id: domain.context.run.run_id,
+            identity: domain.context.identity, parent_operation_id: operationId }), executionFactSource: domain.tools,
+          executionGuard: authorizeDispatch }))
+        const callId = `approved-tool-${randomUUID()}`
+        callIds.set(operation.name, [callId])
+        await domain.appendTrace({ event_type: 'TOOL_CALLED', status: 'STARTED', tool_name: operation.name, tool_call_id: callId })
+        let returned = false
+        try {
+          const result = await localTools.execute(operation.name, operation.input, { cwd: scope?.resolution_base ?? '.' })
+          returned = result.ok
+        } finally {
+          await domain.appendTrace({ event_type: 'TOOL_COMPLETED', status: returned ? 'SUCCEEDED' : 'FAILED',
+            tool_name: operation.name, tool_call_id: callId })
+        }
+      } else {
+        const route = this.router.routeForAgent('executor')
+        const session = createScopedModelSession(tools, scoped => this.router.createModelAdapter(route, domain.runtime.invocationIdentity, scoped))
+        if (domain.status === 'ADMITTED') await domain.start()
+        await domain.runtime.runTurn({ model: session.model, tools, cwd: scope?.resolution_base ?? '.',
+          maxSteps: this.limits.maxModelRounds,
+          messages: [{ role: 'system', content: 'Execute ONLY the selected approved step. Do not change goals, tools, resources, acceptance or budget. Tool evidence is required; a completion claim is insufficient.' },
+            { role: 'user', content: JSON.stringify({ objective: candidate.plan.objective, constraints: candidate.plan.constraints,
+              taskId: domain.context.run.task_id, planDigest: candidate.planDigest, planRevision: candidate.planRevision,
+              handoffDigest: domain.handoff.contract_digest, step, resources: candidate.stepResourceTargets[step.id],
+              acceptance: step.successCriteria, attemptId: request.attemptId,
+              ...(workflow ? { dependencyResults: (request.dependencyCompletions ?? []).map(record => ({
+                completion: record, evidence: completionOwners.get(record)!.result.evidence,
+              })) } : {}),
+              bounds: this.limits }) }],
+          observer: { onEvent: async event => {
+            if (event.event_type === 'tool_call_started') {
+              const name = String(event.tool_name)
+              const ids = callIds.get(name) ?? []
+              ids.push(String(event.tool_call_id)); callIds.set(name, ids)
+            }
+          } },
+        }, { operation_id: operationId, before_model_request: authorize, execution_authorization: authorizeDispatch,
+          validate_model_step: (response: AgentStep) => {
+            if (response.provider_telemetry) modelResponses.push(response.provider_telemetry)
+            if (response.type === 'tool_calls') {
+              assertToolOutcomeKnown()
+              toolCalls += response.calls.length
+              if (toolCalls > this.limits.maxToolCalls) throw new Error('STEP_TOOL_CALL_LIMIT_EXCEEDED')
+              if (response.calls.some(call => !step.allowedTools.includes(call.toolName))) throw new Error('STEP_TOOL_NOT_AUTHORIZED')
+            }
+          } })
+      }
       runtimeCompleted = true
       progress.runtimeCompleted = true
       const facts = summarizeToolExecutionFacts(observed)
@@ -547,8 +576,8 @@ export class ExecutorSingleStepBridge {
       && observed.every(tool => tool.callId !== 'unlinked'
       && trace.some(event => event.event_type === 'TOOL_COMPLETED' && event.tool_call_id === tool.callId))
       && evidence.requests.length === trace.filter(event => event.event_type === 'MODEL_REQUESTED').length
-      && evidence.requests.length > 0 && evidence.requests.every(request => request.logical_request_id
-        && request.physical_attempts.length > 0 && request.physical_attempts.every(attempt => attempt.physical_attempt_id))
+      && (this.application ? evidence.requests.length === 0 : evidence.requests.length > 0 && evidence.requests.every(request => request.logical_request_id
+        && request.physical_attempts.length > 0 && request.physical_attempts.every(attempt => attempt.physical_attempt_id)))
       && !domain.trace.health().incomplete && ledger.reservations.every(item => item.state !== 'RESERVED')
     if (code === 'STEP_EXECUTED' && !evidenceComplete) code = 'STEP_EVIDENCE_INCOMPLETE'
     return this.validateEvidence(request, evidence, runtimeCompleted, evidenceComplete, code, workflow ? 'STEP_LOCAL' : undefined)

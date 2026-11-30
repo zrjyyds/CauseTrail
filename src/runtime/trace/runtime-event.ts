@@ -223,6 +223,9 @@ const ProviderTelemetrySchema = z.object({
   tool_call_count: z.number().int().nonnegative().optional(),
   finish_reason: z.string().max(128).optional(),
   usage: z.object({
+    cachedInputTokens: z.number().int().nonnegative().optional(),
+    reasoningTokens: z.number().int().nonnegative().optional(),
+    totalTokensSource: z.enum(['PROVIDER_REPORTED', 'SUM_OF_REPORTED_COMPONENTS']).optional(),
     inputTokens: z.number().int().nonnegative(),
     outputTokens: z.number().int().nonnegative(),
     totalTokens: z.number().int().nonnegative(),

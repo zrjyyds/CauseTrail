@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, symlink, writeFile, mkdir } from 'node:fs/promis
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
-import { createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
+import { createLegacyCodingEvidenceTools as createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
 import { createCodingEvidenceAuthority, withCodingBinding, type CodingBinding } from '../src/multi-agent/coding-execution-evidence.js'
 
 const sha = (value: string) => createHash('sha256').update(value).digest('hex')

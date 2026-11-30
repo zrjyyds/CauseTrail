@@ -37,10 +37,11 @@ export class ControlledWorkflowCoordinator {
     const request = Object.freeze({ ...raw, attempts: Object.freeze({ ...raw.attempts }) })
     const policy = authorization.getApprovedWorkflow(request.candidate)
     if (!policy) throw new Error('APPROVED_WORKFLOW_REQUIRED')
-    const validator = new PlanValidator({ registeredTools: request.domain.tools.list().map(tool => tool.name), maxSteps: 2 })
+    const validator = new PlanValidator({ registeredTools: request.domain.tools.list().map(tool => tool.name),
+      maxSteps: Object.keys(policy.stepCheckpoints).length })
     validator.validateOrThrow(request.candidate.plan)
     const order = validator.topologicalOrder(request.candidate.plan).map(step => step.id)
-    if (order.length !== 2 || Object.keys(request.attempts).length !== order.length
+    if (order.length < 2 || order.length > 10 || Object.keys(request.attempts).length !== order.length
       || order.some(id => !request.attempts[id]) || new Set(Object.values(request.attempts)).size !== order.length) {
       throw new Error('WORKFLOW_ATTEMPTS_INVALID')
     }
@@ -58,6 +59,13 @@ export class ControlledWorkflowCoordinator {
         results: new Map(), completions: new Map(), cancelled: false }
       sessions.set(request.domain, this.session)
     }
+  }
+
+  matchesCompletionContext(request: WorkflowExecutionRequest): boolean {
+    const current = this.session.request
+    return current.domain === request.domain && current.candidate === request.candidate
+      && current.approvalRef === request.approvalRef && current.executorId === request.executorId
+      && current.budgetGrantId === request.budgetGrantId && current.budgetGrantDigest === request.budgetGrantDigest
   }
 
   /** Historical state only: no clock, authority lookup, state transition or notification. */

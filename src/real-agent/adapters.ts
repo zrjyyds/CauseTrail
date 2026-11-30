@@ -11,6 +11,8 @@ import type {
 } from '../types.js'
 import type { ResolvedRealAgentConfig, RealAgentProtocol } from './config.js'
 import { readSseJsonEvents, SseStreamError } from './sse.js'
+import { readResponsesStream, safeDisplay, type ResponsesProgress } from './responses-stream.js'
+import { parseResponsesUsage } from './responses-usage.js'
 import { InvalidToolCallError, ProviderError } from '../runtime/provider/provider-errors.js'
 
 type FetchLike = typeof fetch
@@ -22,9 +24,14 @@ type AdapterOptions = {
   sleep?: (ms: number) => Promise<void>
   /** Opt-in Runtime Supervisor contract; legacy tool-capable adapters retain their behavior. */
   responsesTextOnly?: boolean
+  omitNonStreamingResponsesOutputLimit?: boolean
   /** Strict completed output and allowlisted tool proposals for the controlled Runtime binding. */
   responsesControlledTools?: boolean
   responsesOutputValidator?: (value: unknown) => boolean
+  onInternalTimeout?: () => void
+  onResponsesProgress?: (event: ResponsesProgress) => void
+  onResponsesValidated?: (response: unknown) => void
+  onResponsesProtocolEvent?: (event: import('./responses-stream.js').ResponsesProtocolEvent) => void
 }
 
 type JsonObject = Record<string, unknown>
@@ -136,13 +143,17 @@ async function postJsonWithRetries(args: {
   maxRetries: number
   fetchImpl: FetchLike
   sleepImpl: (ms: number) => Promise<void>
+  onInternalTimeout?: () => void
 }): Promise<{ status: number; ok: boolean; data: unknown }> {
   let last: { status: number; ok: boolean; data: unknown } | null = null
   for (let attempt = 0; attempt <= args.maxRetries; attempt += 1) {
     if (attempt > 0 && !hasPhysicalAttemptBudget()) throw new PhysicalAttemptAdmissionError(
       'PHYSICAL_ATTEMPT_BUDGET_UNAVAILABLE')
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), args.timeoutMs)
+    const timeout = setTimeout(() => {
+      try { args.onInternalTimeout?.() } catch {}
+      controller.abort()
+    }, args.timeoutMs)
     try {
       const response = await dispatchPhysicalFetch(args.fetchImpl, args.url, {
         method: 'POST',
@@ -303,6 +314,7 @@ export class AnthropicMessagesRealAdapter implements ModelAdapter {
         max_tokens: this.options.config.maxOutputTokens,
       },
       timeoutMs: this.options.config.requestTimeoutMs,
+      onInternalTimeout: this.options.onInternalTimeout,
       maxRetries: this.options.config.maxRetries,
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
@@ -403,10 +415,11 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
         model: this.options.config.model,
         messages: toOpenAiChatMessages(messages),
         tools: openAiToolDefinitions(this.options.tools),
-        max_tokens: this.options.config.maxOutputTokens,
+        [this.options.config.chatOutputLimitParameter ?? 'max_tokens']: this.options.config.maxOutputTokens,
         ...openAiGenerationOptions(this.options.config),
       },
       timeoutMs: this.options.config.requestTimeoutMs,
+      onInternalTimeout: this.options.onInternalTimeout,
       maxRetries: this.options.config.maxRetries,
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
@@ -450,7 +463,7 @@ export class OpenAIChatCompletionsRealAdapter implements ModelAdapter {
       model: this.options.config.model,
       messages: toOpenAiChatMessages(messages),
       tools: openAiToolDefinitions(this.options.tools),
-      max_tokens: this.options.config.maxOutputTokens,
+      [this.options.config.chatOutputLimitParameter ?? 'max_tokens']: this.options.config.maxOutputTokens,
       stream: true,
       ...openAiGenerationOptions(this.options.config),
     }
@@ -685,15 +698,11 @@ function validateResponsesText(data: unknown): string {
 }
 
 function completeResponsesUsage(usage: unknown): ProviderUsage | undefined {
-  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined
-  const value = usage as JsonObject
-  const input = value.input_tokens
-  const output = value.output_tokens
-  if (typeof input !== 'number' || typeof output !== 'number'
-    || ![input, output].every(n => Number.isSafeInteger(n) && n >= 0)) return undefined
-  const total = value.total_tokens === undefined ? input + output : value.total_tokens
-  if (typeof total !== 'number' || !Number.isSafeInteger(total) || total !== input + output) return undefined
-  return { inputTokens: input, outputTokens: output, totalTokens: total, source: 'openai-responses' }
+  const parsed = parseResponsesUsage(usage)
+  if (!parsed) return undefined
+  // Keep the legacy AgentStep shape; the Run journal records the total's source.
+  const { totalTokensSource: _totalSource, ...counts } = parsed
+  return counts
 }
 
 function validateControlledResponses(data: unknown, tools: ToolRegistry): void {
@@ -746,8 +755,48 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
     this.sleepImpl = options.sleep ?? sleep
   }
 
-  async next(messages: ChatMessage[]): Promise<AgentStep> {
-    const response = await postJsonWithRetries({
+  private async streamed(messages: ChatMessage[], options?: ModelRequestOptions) {
+    const config = this.options.config
+    if (config.maxRetries !== 0) throw new SseStreamError('Streaming requires zero retries', 'STREAM_RETRY_FORBIDDEN')
+    const controller = new AbortController()
+    const notify = (event: ResponsesProgress) => { try { this.options.onResponsesProgress?.(event) } catch {} }
+    const displays = new Map<string, ReturnType<typeof safeDisplay>>()
+    const timer = setTimeout(() => { try { this.options.onInternalTimeout?.() } catch {}; controller.abort() }, config.requestTimeoutMs)
+    notify({ phase: 'started' })
+    try {
+      const result = await dispatchPhysicalFetch(this.fetchImpl, responsesEndpoint(config.baseUrl), {
+        method: 'POST', headers: { 'content-type': 'application/json', Authorization: `Bearer ${config.apiKey}` },
+        body: JSON.stringify({ model: config.model, input: toOpenAiResponsesInput(messages), tools: openAiResponsesToolDefinitions(this.options.tools),
+          stream: true, max_output_tokens: config.maxOutputTokens }), signal: controller.signal,
+      })
+      const data = await readResponsesStream(result, { model: config.model, signal: controller.signal,
+        onProtocolEvent: this.options.onResponsesProtocolEvent, onDelta: (text, outputIndex, contentIndex) => {
+        const key = `${outputIndex}:${contentIndex}`
+        let display = displays.get(key)
+        if (!display) {
+          display = safeDisplay(config.apiKey, safeText => {
+            try { options?.onTextDelta?.(safeText) } catch {}
+            notify({ phase: 'delta', text: safeText, outputIndex, contentIndex })
+          })
+          displays.set(key, display)
+        }
+        notify({ phase: 'delta', receivedChars: text.length, outputIndex, contentIndex }); display.push(text)
+      } })
+      this.options.onResponsesValidated?.(structuredClone(data))
+      for (const display of displays.values()) display.finish()
+      return { ok: true, status: result.status, data }
+    } catch (error) {
+      const code = controller.signal.aborted ? 'STREAM_TIMEOUT' : error instanceof Error && error.name === 'AbortError' ? 'STREAM_ABORTED'
+        : error instanceof SseStreamError ? error.provider_code : 'STREAM_TRANSPORT_FAILED'
+      notify({ phase: 'failed', code })
+      throw new ProviderError(code, { classification: controller.signal.aborted ? 'TIMEOUT'
+        : error instanceof SseStreamError ? 'MALFORMED_STREAM' : 'AMBIGUOUS_PROVIDER_FAILURE', retryable: false,
+        ...(error instanceof SseStreamError ? { status: error.status } : {}) }, code)
+    } finally { clearTimeout(timer) }
+  }
+
+  async next(messages: ChatMessage[], options?: ModelRequestOptions): Promise<AgentStep> {
+    const response = this.options.config.stream ? await this.streamed(messages, options) : await postJsonWithRetries({
       url: responsesEndpoint(this.options.config.baseUrl),
       headers: {
         'content-type': 'application/json',
@@ -758,9 +807,10 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
         input: toOpenAiResponsesInput(messages),
         tools: openAiResponsesToolDefinitions(this.options.tools),
         stream: false,
-        max_output_tokens: this.options.config.maxOutputTokens,
+        ...(this.options.omitNonStreamingResponsesOutputLimit ? {} : { max_output_tokens: this.options.config.maxOutputTokens }),
       },
       timeoutMs: this.options.config.requestTimeoutMs,
+      onInternalTimeout: this.options.onInternalTimeout,
       maxRetries: this.options.config.maxRetries,
       fetchImpl: this.fetchImpl,
       sleepImpl: this.sleepImpl,
@@ -776,10 +826,14 @@ export class OpenAIResponsesRealAdapter implements ModelAdapter {
       }
       // Completed Supervisor text is data, never an Agent Loop progress directive.
       // Preserve exactly the text that was locally validated, including split JSON strings.
+      const usage = completeResponsesUsage((response.data as JsonObject).usage)
       return {
         type: 'assistant', content: text, kind: 'final',
         diagnostics: { stopReason: 'completed' },
-        usage: completeResponsesUsage((response.data as JsonObject).usage),
+        usage: usage && {
+          ...usage,
+          ...(this.options.config.stream ? { responsesRaw: { input_tokens: usage.inputTokens, output_tokens: usage.outputTokens, total_tokens: usage.totalTokens } } : {}),
+        },
       }
     }
     const data = response.data as { output?: JsonObject[]; status?: string; usage?: unknown }

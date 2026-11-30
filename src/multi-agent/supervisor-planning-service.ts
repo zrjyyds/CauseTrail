@@ -12,6 +12,8 @@ import { parsePlannerOutput } from './planner-output-parser.js'
 import { PlanValidator } from './plan-validator.js'
 import type { TaskPlan } from './types.js'
 import type { ChatMessage } from '../types.js'
+import { runSupervisorDiagnosis } from './supervisor-diagnosis-service.js'
+import type { DiagnosisTurnInput } from './supervisor-diagnosis-contract.js'
 
 const text = z.string().min(1).max(8192)
 const criterion = z.object({
@@ -240,6 +242,13 @@ export function validateRepairPlanProposal(rawInput: SupervisorPlanningInput, ra
 export class SupervisorPlanningService {
   private busy = false
   constructor(private readonly runtime: AgentRuntime) {}
+
+  async diagnose(input: DiagnosisTurnInput) {
+    if (this.busy) return { ok: false as const, mode: 'DIAGNOSIS' as const, code: 'SUPERVISOR_BUSY', executionAuthorized: false as const }
+    this.busy = true
+    try { return await runSupervisorDiagnosis(this.runtime, input) }
+    finally { this.busy = false }
+  }
 
   async createPlan(rawInput: SupervisorPlanningInput): Promise<SupervisorPlanningResult> {
     return this.createPlanningOperation(rawInput, 'INITIAL_PLAN')

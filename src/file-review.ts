@@ -5,6 +5,7 @@ import type { ToolContext, ToolResult } from './tool.js'
 import { isEnoentError } from './utils/errors.js'
 import { atomicReplace } from './runtime/durable-state/local-io.js'
 import { executeExactFileWrite } from './runtime/durable-state/workspace-side-effects.js'
+import { currentPinnedCodingFiles } from './multi-agent/pinned-coding-files.js'
 
 export function buildUnifiedDiff(
   filePath: string,
@@ -51,7 +52,8 @@ export async function applyReviewedFileChange(
   targetPath: string,
   nextContent: string,
 ): Promise<ToolResult> {
-  const previousContent = await loadExistingFile(targetPath)
+  const pinned = currentPinnedCodingFiles()
+  const previousContent = pinned ? pinned.read(targetPath) : await loadExistingFile(targetPath)
   if (previousContent === nextContent) {
     return {
       ok: true,
@@ -62,7 +64,9 @@ export async function applyReviewedFileChange(
   const diff = buildUnifiedDiff(filePath, previousContent, nextContent)
   await context.permissions?.ensureEdit(targetPath, diff)
 
-  if (context.side_effects !== undefined) {
+  if (pinned) {
+    pinned.write(targetPath, nextContent)
+  } else if (context.side_effects !== undefined) {
     await executeExactFileWrite({
       store: context.side_effects.store,
       target_path: targetPath,

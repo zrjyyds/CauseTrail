@@ -5,6 +5,9 @@ import { lstat, readFile, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { buildUnifiedDiff } from '../file-review.js'
 import { sha256Canonical } from '../integration/supervisor-contract-v1/semantics.js'
+import { isCodingV2Admission, type CodingV2Admission } from './coding-authorization-v2.js'
+import { isTrustedDockerCandidateReceipt, type CandidateExecutionReceipt } from './trusted-candidate-execution.js'
+import type { WindowsLinuxDockerExecutionReceipt } from '../execution/windows-linux-docker-bridge.js'
 
 export type CodingBinding = Readonly<{
   taskId: string; runId: string; domainAttemptId: string; planDigest: string; planRevision: number
@@ -12,14 +15,19 @@ export type CodingBinding = Readonly<{
 }>
 export type CodingFileSnapshot = Readonly<{ sha256: string; content: string }>
 type CodingArtifactBase = Readonly<{
+  authorization?: Readonly<{ protocol: 'coding-authorization-v2'; requestDigest: string; authorizationId: string }>
   evidenceId: string; binding: CodingBinding; workspaceRoot: string
   startedAt: string; endedAt: string; executionOutcome: 'RETURNED' | 'UNKNOWN'
 }>
 export type CodingFileEvidence = CodingArtifactBase & Readonly<{
   kind: 'FILE_CHANGE'; path: string; before: CodingFileSnapshot; after?: CodingFileSnapshot; diff?: string
+  dockerMutationReceipt?: WindowsLinuxDockerExecutionReceipt
 }>
 export type CodingTestEvidence = CodingArtifactBase & Readonly<{
   kind: 'TEST_COMMAND'; command: string; args: readonly string[]; cwd: string; exitCode: number | null
+  candidateExecution?: CandidateExecutionReceipt
+  snapshotInvocation?: Readonly<{ args: readonly string[]; runnerSha256: string; fileSnapshotsSha256: string }>
+  inputFileSnapshots?: readonly Readonly<{ path: string; content: string; sha256: string }>[]
   stdout: string; stderr: string; stdoutSha256: string; stderrSha256: string
   stdoutTruncated: boolean; stderrTruncated: boolean; timedOut: boolean; signal?: string | null
   diagnostic?: string
@@ -31,9 +39,14 @@ type UnissuedArtifact = Omit<CodingFileEvidence, 'evidenceId'> | Omit<CodingTest
 export type CodingEvidenceAuthority = Readonly<{ issue(record: UnissuedArtifact): CodingArtifact }>
 export type CodingEvidencePolicy = Readonly<{
   workspaceRoot: string; targetPath: string; expectedBeforeSha256: string; expectedAfterSha256: string
+  writes?: readonly Readonly<{ path: string; stepId: string; beforeSha256: string; afterSha256: string }>[]
+  candidateSha256?: string
   testCommand: Readonly<{ command: string; args: readonly string[]; cwd: string }>
   testFiles?: readonly Readonly<{ path: string; sha256: string }>[]
 }>
+export function codingPolicyWrites(policy: CodingEvidencePolicy) {
+  return policy.writes ?? [{ path: policy.targetPath, stepId: '', beforeSha256: policy.expectedBeforeSha256, afterSha256: policy.expectedAfterSha256 }]
+}
 export type CodingEvidenceIntegration = Readonly<{ authority: CodingEvidenceAuthority; policy: CodingEvidencePolicy }>
 export type CodingValidationIdentity = Readonly<{
   policyDigest: string; artifactDigest: string
@@ -48,13 +61,35 @@ export class CodingArtifactVersionError extends Error {
 const bindingStorage = new AsyncLocalStorage<CodingBinding>()
 const owners = new WeakMap<CodingArtifact, CodingEvidenceAuthority>()
 const authorities = new WeakSet<CodingEvidenceAuthority>()
+const v2Admissions = new WeakMap<CodingEvidenceAuthority, CodingV2Admission>()
+export function assertCodingV2EvidenceAuthorityCurrent(authority: CodingEvidenceAuthority, requestDigest: string): void {
+  const admission = v2Admissions.get(authority)
+  if (!admission || admission.request.digest !== requestDigest) throw new Error('CODING_V2_EVIDENCE_AUTHORITY_REQUIRED')
+  admission.assertCurrent()
+}
+export function readCodingV2EvidenceAuthorization(authority: CodingEvidenceAuthority, requestDigest: string): string {
+  assertCodingV2EvidenceAuthorityCurrent(authority, requestDigest)
+  const authorizationId = v2Admissions.get(authority)!.readState().authorizationId
+  if (!authorizationId) throw new Error('CODING_V2_EVIDENCE_AUTHORITY_REQUIRED')
+  return authorizationId
+}
+export function bindCodingV2EvidenceAuthority(authority: CodingEvidenceAuthority, admission: CodingV2Admission): void {
+  if (!authorities.has(authority) || !isCodingV2Admission(admission) || v2Admissions.has(authority)) throw new Error('CODING_V2_EVIDENCE_BINDING_INVALID')
+  v2Admissions.set(authority, admission)
+}
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value) }
   return value
 }
 export function createCodingEvidenceAuthority(): CodingEvidenceAuthority {
   const authority: CodingEvidenceAuthority = Object.freeze({ issue(record: UnissuedArtifact) {
-    const artifact = freeze({ ...structuredClone(record), evidenceId: `coding-${randomUUID()}` }) as CodingArtifact
+    const admission = v2Admissions.get(authority)
+    if (admission) admission.assertCurrent()
+    const privateCandidate = record.kind === 'TEST_COMMAND' && isTrustedDockerCandidateReceipt(record.candidateExecution)
+      ? record.candidateExecution : undefined
+    const artifact = freeze({ ...structuredClone(record), ...(privateCandidate ? { candidateExecution: privateCandidate } : {}), evidenceId: `coding-${randomUUID()}`,
+      ...(admission ? { authorization: { protocol: 'coding-authorization-v2', requestDigest: admission.request.digest,
+        authorizationId: admission.readState().authorizationId! } } : {}) }) as CodingArtifact
     owners.set(artifact, authority)
     return artifact
   } })
@@ -93,14 +128,17 @@ async function currentIdentity(root: string, file: string): Promise<string> {
 /** Retains the tested snapshots as the approval object, including the fixed runner.
  * The issuer capability and its frozen policy remain owner-held by the Bridge. */
 export function createCodingValidationIdentity(artifacts: readonly CodingArtifact[],
-  integration: CodingEvidenceIntegration): CodingValidationIdentity {
+  integration: Pick<CodingEvidenceIntegration, 'policy'>): CodingValidationIdentity {
   const files = new Map<string, string>()
   const add = (file: Readonly<{ path: string; sha256: string }>) => {
     if (!logicalPath(file.path) || !/^[a-f0-9]{64}$/.test(file.sha256)
       || (files.has(file.path) && files.get(file.path) !== file.sha256)) throw new CodingArtifactVersionError()
     files.set(file.path, file.sha256)
   }
-  add({ path: integration.policy.targetPath, sha256: integration.policy.expectedAfterSha256 })
+  const localChange = artifacts.length === 1 && artifacts[0].kind === 'FILE_CHANGE' ? artifacts[0] : undefined
+  for (const write of codingPolicyWrites(integration.policy)) {
+    if (!integration.policy.writes || !localChange || write.path === localChange.path) add({ path: write.path, sha256: write.afterSha256 })
+  }
   for (const file of integration.policy.testFiles ?? []) add(file)
   for (const artifact of artifacts) if (artifact.kind === 'TEST_COMMAND') for (const file of artifact.filesAfter) add(file)
   return freeze({ policyDigest: sha256Canonical(integration.policy), artifactDigest: sha256Canonical(artifacts),
@@ -111,8 +149,14 @@ export function createCodingValidationIdentity(artifacts: readonly CodingArtifac
  * and preparation callbacks. This is not an OS lock against external writers. */
 export function assertCodingValidationCurrent(artifacts: readonly CodingArtifact[], integration: CodingEvidenceIntegration,
   identity: CodingValidationIdentity): void {
+  if (!artifacts.every(artifact => isTrustedCodingArtifact(artifact, integration.authority))) throw new CodingArtifactVersionError()
+  assertCodingSnapshotCurrent(artifacts, integration, identity)
+}
+
+export function assertCodingSnapshotCurrent(artifacts: readonly CodingArtifact[], integration: Pick<CodingEvidenceIntegration, 'policy'>,
+  identity: CodingValidationIdentity): void {
   try {
-    if (!artifacts.length || !artifacts.every(artifact => isTrustedCodingArtifact(artifact, integration.authority))
+    if (!artifacts.length
       || sha256Canonical(createCodingValidationIdentity(artifacts, integration)) !== sha256Canonical(identity)) {
       throw new CodingArtifactVersionError()
     }
@@ -149,13 +193,32 @@ export async function evaluateCodingCriterion(target: string, artifacts: readonl
   if (artifacts.some(artifact => artifact.executionOutcome === 'UNKNOWN')) return undefined
   const changes = artifacts.filter((artifact): artifact is CodingFileEvidence => artifact.kind === 'FILE_CHANGE')
   const tests = artifacts.filter((artifact): artifact is CodingTestEvidence => artifact.kind === 'TEST_COMMAND')
-  const fileValid = changes.length === 1 && changes.every(change => change.path === policy.targetPath
-    && !!change.after && change.before.sha256 === codingSha256(change.before.content)
-    && change.after.sha256 === codingSha256(change.after.content)
-    && change.before.sha256 === policy.expectedBeforeSha256 && change.after.sha256 === policy.expectedAfterSha256
-    && change.before.sha256 !== change.after.sha256
-    && change.diff === buildUnifiedDiff(change.path, change.before.content, change.after.content))
-  const requiredFiles = [{ path: policy.targetPath, sha256: policy.expectedAfterSha256 }, ...(policy.testFiles ?? [])]
+  const admission = v2Admissions.get(authority)
+  if (admission) {
+    try { admission.assertCurrent() } catch { return false }
+    const { request } = admission, { scope } = request, state = admission.readState()
+    if (scope.taskId !== expected.taskId || scope.runId !== expected.runId || scope.planDigest !== expected.planDigest
+      || scope.workspace.root !== policy.workspaceRoot || state.operations > scope.budget.maxOperations
+      || state.mutations > scope.budget.maxMutations || state.executions > scope.budget.maxExecutions
+      || state.executions > scope.budget.maxTestRuns || state.repairs !== 0
+      || (final && (changes.length !== state.mutations || tests.length !== state.executions))
+      || artifacts.some(artifact => artifact.authorization?.protocol !== 'coding-authorization-v2'
+        || artifact.authorization.requestDigest !== request.digest || artifact.authorization.authorizationId !== state.authorizationId)
+      || changes.some(change => !scope.files.some(file => file.path === change.path && file.access === 'WRITE'))
+      || tests.some(test => test.command !== scope.command.program || sha256Canonical(test.args) !== sha256Canonical(scope.command.args)
+        || test.snapshotInvocation?.runnerSha256 !== scope.command.runnerSha256)) return false
+  }
+  const writes = codingPolicyWrites(policy)
+  const selectedWrites = policy.writes && !final && target === 'coding:file-changed'
+    ? writes.filter(write => write.stepId === expected.stepId) : writes
+  const fileValid = changes.length === selectedWrites.length && selectedWrites.length > 0 && selectedWrites.every(write =>
+    changes.some(change => change.path === write.path && (!write.stepId || change.binding.stepId === write.stepId)
+      && !!change.after && change.before.sha256 === codingSha256(change.before.content)
+      && change.after.sha256 === codingSha256(change.after.content)
+      && change.before.sha256 === write.beforeSha256 && change.after.sha256 === write.afterSha256
+      && (policy.writes !== undefined || change.before.sha256 !== change.after.sha256)
+      && change.diff === buildUnifiedDiff(change.path, change.before.content, change.after.content)))
+  const requiredFiles = [...writes.map(write => ({ path: write.path, sha256: write.afterSha256 })), ...(policy.testFiles ?? [])]
   const testValid = tests.length === 1 && tests.every(test => test.command === policy.testCommand.command
     && sha256Canonical(test.args) === sha256Canonical(policy.testCommand.args)
     && path.resolve(test.cwd) === path.resolve(policy.workspaceRoot, policy.testCommand.cwd)
@@ -165,10 +228,11 @@ export async function evaluateCodingCriterion(target: string, artifacts: readonl
       files.filter(item => item.path === file.path).length === 1 && files.some(item => item.path === file.path && item.sha256 === file.sha256)))
     && sha256Canonical(test.filesBefore) === sha256Canonical(test.filesAfter))
   try {
-    if (await currentIdentity(policy.workspaceRoot, policy.targetPath) !== policy.expectedAfterSha256) return false
+    for (const write of selectedWrites) if (await currentIdentity(policy.workspaceRoot, write.path) !== write.afterSha256) return false
     for (const file of policy.testFiles ?? []) if (await currentIdentity(policy.workspaceRoot, file.path) !== file.sha256) return false
   } catch { return undefined }
   if (target === 'coding:file-changed') return fileValid
   if (target === 'coding:test-passed') return testValid
-  return fileValid && testValid && Date.parse(tests[0].startedAt) >= Date.parse(changes[0].endedAt)
+  return fileValid && testValid && changes.some(change => change.before.sha256 !== change.after?.sha256)
+    && changes.every(change => Date.parse(tests[0].startedAt) >= Date.parse(change.endedAt))
 }

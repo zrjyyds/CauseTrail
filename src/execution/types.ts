@@ -6,6 +6,9 @@ export type CommandExecutionBackend = 'host' | 'docker'
 export type CleanupStatus = 'not_required' | 'success' | 'failed' | 'skipped'
 
 export type CommandExecutionRequest = {
+  beforeDispatch?: () => void
+  taskId?: string
+  signal?: AbortSignal
   command: string
   args: string[]
   workingDirectory: string
@@ -37,10 +40,21 @@ export type CommandExecutionResult = {
   workspacePath?: string
   cleanupStatus: CleanupStatus
   errorCode?: SandboxErrorCode
+  sandbox?: Readonly<{
+    profile: 'causetrail-linux-docker-candidate-v1'
+    taskId: string
+    runId: string
+    imageId: string
+    configurationDigest: string
+    proof: 'OFFLINE_DOCKER_PROTOCOL' | 'LINUX_DOCKER_RUNTIME_NOT_ACCEPTED'
+    formalAcceptance: 'NOT_VERIFIED'
+    failure?: Readonly<{ stage: string; primaryErrorCode?: string; cleanupErrorCode?: 'CLEANUP_FAILED' }>
+  }>
 }
 
 export type CommandExecutor = {
   readonly backend: CommandExecutionBackend
+  readonly supportsDispatchGuard?: true
   execute(request: CommandExecutionRequest): Promise<CommandExecutionResult>
 }
 
@@ -54,6 +68,7 @@ export type DockerResourceLimits = {
 }
 
 export type DockerSandboxConfig = {
+  linuxProfile?: Readonly<{ protocol: 'causetrail-linux-docker-candidate-v1'; imageId: string }>
   image: string
   runtimeRoot: string
   defaultTimeoutMs: number
@@ -94,5 +109,6 @@ export type DockerCliRunner = (
     cwd?: string
     timeoutMs: number
     maxOutputBytes: number
+    signal?: AbortSignal
   },
 ) => Promise<DockerCliResult>

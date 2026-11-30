@@ -10,6 +10,7 @@ import { createControlledExecutorTerminalRunner, EXECUTOR_TRIAL_POLICY as policy
 import { createExecutorHttpClient, executorRoute, type ExecutorRoute } from './trusted-executor-http.js'
 import type { CandidateHandoff, TrustedExecutionApprovalLookup } from './supervisor-handoff-bridge.js'
 import type { LiveANodeTerminalIO } from './live-a-node-terminal.js'
+export { createOfflineCodingV2Host } from './coding-v2-trusted-host.js'
 
 type Approval = NonNullable<Awaited<ReturnType<TrustedExecutionApprovalLookup>>>
 export type IndependentExecutorReview = Readonly<{

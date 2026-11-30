@@ -104,14 +104,16 @@ export class HostCommandExecutor implements CommandExecutor {
     const maxOutputBytes = request.maxOutputBytes ?? 1024 * 1024
     const env: NodeJS.ProcessEnv = request.environment ?? process.env
     const invocation = hostInvocation(request, env)
+    const options = {
+      cwd: request.workingDirectory,
+      maxBuffer: maxOutputBytes,
+      env,
+      timeout: request.timeoutMs,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+    }
+    request.beforeDispatch?.()
     try {
-      const result = await execFileAsync(invocation.command, invocation.args, {
-        cwd: request.workingDirectory,
-        maxBuffer: maxOutputBytes,
-        env,
-        timeout: request.timeoutMs,
-        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-      })
+      const result = await execFileAsync(invocation.command, invocation.args, options)
       const stdout = limitOutput(result.stdout ?? '', maxOutputBytes)
       const stderr = limitOutput(result.stderr ?? '', maxOutputBytes)
       return {

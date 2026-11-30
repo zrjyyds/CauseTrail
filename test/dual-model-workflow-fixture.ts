@@ -7,7 +7,7 @@ import { INTEGRATION_SCHEMA_VERSION, createReviewIdempotencyKey, type ReviewDeci
 import { budgetAllocationForLimits, sha256Canonical } from '../src/integration/supervisor-contract-v1/semantics.js'
 import { type TrustedCheckpointControlRecord } from '../src/multi-agent/checkpoint-control-decision-bridge.js'
 import { codingSha256, createCodingEvidenceAuthority } from '../src/multi-agent/coding-execution-evidence.js'
-import { createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
+import { createLegacyCodingEvidenceTools as createCodingWorkspaceTools } from '../src/multi-agent/coding-workspace-tools.js'
 import { createOfflineDualModelProviders } from '../src/multi-agent/dual-model-providers.js'
 import { createDualModelWorkflow, type DualModelWorkflowOptions } from '../src/multi-agent/dual-model-workflow.js'
 import { BudgetManager, ExecutionDomainRegistry, FileResourceScope, InMemoryBudgetLedgerStore,
